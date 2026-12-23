@@ -25,7 +25,7 @@ pub use frame::{
 pub use key::KeyCode;
 pub use message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg,
-    ClipboardRichMsg, DisplayInfo,
+    ClipboardRichMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo,
     DisplayMsg, DownloadStart, FILE_CHUNK_HEADER_LEN, FileAccept, FileCancel, FileDone, FileOffer,
     FilePullRequest, FileResult, IMAGE_PAYLOAD_HEADER_LEN, ImagePayloadData, InputEvent,
     MAX_FILE_CHUNK_DATA, MouseButton, OwnedClipboardImage, OwnedVideoFrame, PermissionKind,

@@ -1395,3 +1395,62 @@ fn 富文本剪贴板可双向同步html与rtf() {
     assert!(wait_until(Duration::from_secs(4), || !_state.is_busy()));
     host.stop();
 }
+
+#[test]
+fn 文件管理器可列目录新建删除并受文件传输权限限制() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let tmp = TempDir::new("fm");
+    std::fs::create_dir(tmp.path().join("docs")).unwrap();
+    std::fs::write(tmp.path().join("a.txt"), b"hello world").unwrap();
+    std::fs::write(tmp.path().join(".hidden"), b"x").unwrap();
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let base = tmp.path().to_string_lossy().to_string();
+
+    let resp = session.list_remote_dir(&base).expect("列目录应成功");
+    assert_eq!(resp.path, base);
+    assert_eq!(resp.home.len() > 0, true);
+    let names: Vec<&str> = resp.entries.iter().map(|e| e.name.as_str()).collect();
+    // 文件夹优先；隐藏文件仍返回，由主控端界面开关过滤
+    assert_eq!(names, vec!["docs", ".hidden", "a.txt"]);
+    let a = resp.entries.iter().find(|e| e.name == "a.txt").unwrap();
+    assert!(!a.is_dir);
+    assert_eq!(a.size, 11);
+    assert!(!a.hidden);
+    assert!(resp.entries.iter().any(|e| e.name == ".hidden" && e.hidden));
+
+    // 新建目录
+    let sub = tmp.path().join("new").join("dir");
+    std::fs::create_dir_all(tmp.path().join("new")).unwrap();
+    session
+        .create_remote_dir(&sub.to_string_lossy())
+        .expect("新建目录应成功");
+    assert!(sub.is_dir());
+    // 重复创建失败
+    assert!(session.create_remote_dir(&sub.to_string_lossy()).is_err());
+
+    // 删除文件与递归删除目录
+    session
+        .delete_remote_path(&tmp.path().join("a.txt").to_string_lossy())
+        .expect("删除文件应成功");
+    assert!(!tmp.path().join("a.txt").exists());
+    session
+        .delete_remote_path(&tmp.path().join("docs").to_string_lossy())
+        .expect("删除目录应成功");
+    assert!(!tmp.path().join("docs").exists());
+
+    // 相对路径被拒绝
+    assert!(session.list_remote_dir("relative").is_err());
+
+    // 被控端关闭文件传输权限后立即拒绝所有文件管理器操作
+    assert!(state.set_active_permission(PermissionKind::FileTransfer, false));
+    let err = session.list_remote_dir(&base).unwrap_err();
+    assert!(err.contains("权限"), "应提示权限不足: {err}");
+    assert!(session.delete_remote_path(&base).is_err());
+    assert!(state.set_active_permission(PermissionKind::FileTransfer, true));
+    assert!(session.list_remote_dir(&base).is_ok());
+
+    session.close();
+    host.stop();
+}

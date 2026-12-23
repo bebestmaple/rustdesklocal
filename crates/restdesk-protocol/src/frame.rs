@@ -76,6 +76,10 @@ pub enum FrameKind {
     ClipboardRemoteFiles = 23,
     /// 双向：剪贴板富文本（HTML / RTF / 纯文本回退）
     ClipboardRich = 24,
+    /// 客户端 -> 服务端：独立文件管理器的目录/文件操作请求
+    DirRequest = 25,
+    /// 服务端 -> 客户端：目录/文件操作结果
+    DirResponse = 26,
 }
 
 impl FrameKind {
@@ -106,6 +110,8 @@ impl FrameKind {
             22 => Some(Self::DownloadStart),
             23 => Some(Self::ClipboardRemoteFiles),
             24 => Some(Self::ClipboardRich),
+            25 => Some(Self::DirRequest),
+            26 => Some(Self::DirResponse),
             _ => None,
         }
     }
@@ -278,11 +284,13 @@ mod tests {
             FrameKind::DownloadStart,
             FrameKind::ClipboardRemoteFiles,
             FrameKind::ClipboardRich,
+            FrameKind::DirRequest,
+            FrameKind::DirResponse,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(25), None);
+        assert_eq!(FrameKind::from_u8(27), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

@@ -22,7 +22,7 @@ use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
     ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg,
-    DisplayInfo,
+    DirOp, DirRequest, DirResponse, DisplayInfo,
     DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
     FileResult, InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
@@ -33,6 +33,8 @@ use restdesk_transport::Conn;
 
 /// 心跳探测间隔（读取超时即触发一次 Ping）。
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
+/// 独立文件管理器单次等待被控端响应的超时时间。
+pub const DIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// 超过该时长未收到被控端任何数据（帧/心跳应答/剪贴板）则判定连接断开。
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
 /// 握手阶段读超时。
@@ -371,6 +373,10 @@ pub struct ClientSession {
     reader: Option<JoinHandle<()>>,
     /// 下一个文件传输编号（从 1 开始，上传/下载共用）
     next_file_id: Arc<AtomicU32>,
+    /// 下一个文件管理器请求编号（从 1 开始）
+    next_dir_id: Arc<AtomicU32>,
+    /// 文件管理器请求编号 -> 等待被控端响应的发送者
+    dir_waiters: Arc<Mutex<HashMap<u32, Sender<DirResponse>>>>,
     /// 文件传输编号 -> 等待被控端回复的发送者
     file_waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
     /// 文件传输编号 -> 下载事件接收端
@@ -480,11 +486,14 @@ impl ClientSession {
         let events_tx = tx.clone();
         let file_waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let dir_waiters: Arc<Mutex<HashMap<u32, Sender<DirResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let thread_writer = Arc::clone(&writer);
         let thread_stop = Arc::clone(&stop);
         let thread_waiters = Arc::clone(&file_waiters);
+        let thread_dirs = Arc::clone(&dir_waiters);
         let thread_downloads = Arc::clone(&download_waiters);
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
@@ -495,6 +504,7 @@ impl ClientSession {
                     tx,
                     thread_stop,
                     thread_waiters,
+                    thread_dirs,
                     thread_downloads,
                 );
             })?;
@@ -509,6 +519,8 @@ impl ClientSession {
             stop,
             reader: Some(reader),
             next_file_id: Arc::new(AtomicU32::new(1)),
+            next_dir_id: Arc::new(AtomicU32::new(1)),
+            dir_waiters,
             file_waiters,
             download_waiters,
             cancelled: Arc::new(Mutex::new(HashSet::new())),
@@ -743,6 +755,61 @@ impl ClientSession {
         Ok(id)
     }
 
+    /// 向被控端发送文件管理器请求并等待对应响应。
+    fn dir_request(&self, op: DirOp, path: &str) -> Result<DirResponse, String> {
+        let id = self.next_dir_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        lock_dir_waiters(&self.dir_waiters).insert(id, tx);
+        let req = DirRequest::new(id, op, path);
+        let payload = match encode_json(&req) {
+            Ok(p) => p,
+            Err(e) => {
+                lock_dir_waiters(&self.dir_waiters).remove(&id);
+                return Err(format!("编码文件管理器请求失败：{e}"));
+            }
+        };
+        if let Err(e) = write_locked(&self.writer, FrameKind::DirRequest, &payload) {
+            lock_dir_waiters(&self.dir_waiters).remove(&id);
+            return Err(format!("发送文件管理器请求失败：{e}"));
+        }
+        match rx.recv_timeout(DIR_REQUEST_TIMEOUT) {
+            Ok(resp) if resp.ok => Ok(resp),
+            Ok(resp) => Err(resp
+                .error
+                .unwrap_or_else(|| "远程文件操作失败".to_string())),
+            Err(_) => {
+                lock_dir_waiters(&self.dir_waiters).remove(&id);
+                Err("等待被控端文件管理器响应超时".to_string())
+            }
+        }
+    }
+
+    /// 获取被控端用户主目录并列出其内容。
+    pub fn remote_home(&self) -> Result<DirResponse, String> {
+        self.dir_request(DirOp::Home, "")
+    }
+
+    /// 列出被控端指定绝对路径目录。
+    pub fn list_remote_dir(&self, path: &str) -> Result<DirResponse, String> {
+        self.dir_request(DirOp::List, path)
+    }
+
+    /// 在被控端创建目录（`path` 为完整目标路径）。
+    pub fn create_remote_dir(&self, path: &str) -> Result<DirResponse, String> {
+        if path.trim().is_empty() {
+            return Err("目录路径不能为空".to_string());
+        }
+        self.dir_request(DirOp::CreateDir, path)
+    }
+
+    /// 删除被控端文件或目录（`path` 为完整目标路径）。
+    pub fn delete_remote_path(&self, path: &str) -> Result<DirResponse, String> {
+        if path.trim().is_empty() {
+            return Err("目标路径不能为空".to_string());
+        }
+        self.dir_request(DirOp::Delete, path)
+    }
+
     /// 主动断开连接（发送 Bye、关闭套接字并等待读线程退出），幂等。
     pub fn close(&mut self) {
         if self.stop.swap(true, Ordering::Relaxed) {
@@ -750,6 +817,7 @@ impl ClientSession {
         }
         // 清空等待表：正在等待被控端回复的上传/下载线程会立即收到“通道关闭”并退出
         lock_waiters(&self.file_waiters).clear();
+        lock_dir_waiters(&self.dir_waiters).clear();
         lock_download_waiters(&self.download_waiters).clear();
         if let Ok(payload) = encode_json(&ByeMsg {
             reason: "主控端主动断开".to_string(),
@@ -781,6 +849,12 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn write_locked(writer: &Mutex<Conn>, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
     let mut w = lock_conn(writer);
     w.write_frame(kind, payload)
+}
+
+fn lock_dir_waiters(
+    waiters: &Mutex<HashMap<u32, Sender<DirResponse>>>,
+) -> MutexGuard<'_, HashMap<u32, Sender<DirResponse>>> {
+    waiters.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_waiters(
@@ -1371,6 +1445,7 @@ fn reader_loop(
     tx: Sender<ClientEvent>,
     stop: Arc<AtomicBool>,
     waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
+    dir_waiters: Arc<Mutex<HashMap<u32, Sender<DirResponse>>>>,
     download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
 ) {
     let mut last_data = Instant::now();
@@ -1444,6 +1519,13 @@ fn reader_loop(
                             let info = msg.to_info();
                             if info.width > 0 && info.height > 0 {
                                 let _ = tx.send(ClientEvent::Display(info));
+                            }
+                        }
+                    }
+                    FrameKind::DirResponse => {
+                        if let Ok(msg) = decode_json::<DirResponse>(&payload) {
+                            if let Some(tx_reply) = lock_dir_waiters(&dir_waiters).remove(&msg.id) {
+                                let _ = tx_reply.send(msg);
                             }
                         }
                     }

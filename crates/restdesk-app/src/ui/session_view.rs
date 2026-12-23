@@ -15,8 +15,8 @@ use eframe::egui::{
 use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDirection};
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
-    DisplayInfo, InputEvent, KeyCode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo,
-    merged_display_info,
+    DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, MouseButton, PrivacyMode,
+    RemoteFileEntry, SessionInfo, merged_display_info,
 };
 
 use crate::file_dialog;
@@ -303,6 +303,98 @@ struct RemoteClipboardState {
 // 会话视图
 // ============================================================
 
+/// 独立远程文件管理器的界面状态。
+struct RemoteFileManager {
+    /// 当前远端目录
+    path: String,
+    /// 被控端用户主目录
+    home: String,
+    /// 上级目录（根目录时为 None）
+    parent: Option<String>,
+    entries: Vec<DirEntryInfo>,
+    /// 后退历史
+    history: Vec<String>,
+    /// 当前选中的远端条目完整路径
+    selected: Option<String>,
+    /// 是否显示隐藏文件
+    show_hidden: bool,
+    /// 是否正在输入新建文件夹名称
+    new_folder: bool,
+    new_folder_name: String,
+    /// 是否已进入删除确认状态
+    confirm_delete: bool,
+    /// 地址栏输入内容
+    path_input: String,
+    /// 状态栏消息（文案，是否成功）
+    status: Option<(String, bool)>,
+}
+
+impl RemoteFileManager {
+    fn from_listing(resp: DirResponse) -> Self {
+        let mut fm = Self {
+            path: String::new(),
+            home: resp.home.clone(),
+            parent: None,
+            entries: Vec::new(),
+            history: Vec::new(),
+            selected: None,
+            show_hidden: false,
+            new_folder: false,
+            new_folder_name: String::new(),
+            confirm_delete: false,
+            path_input: String::new(),
+            status: None,
+        };
+        fm.apply_listing(resp);
+        fm
+    }
+
+    /// 应用一次目录列表响应，重置选择与确认状态。
+    fn apply_listing(&mut self, resp: DirResponse) {
+        self.path = resp.path.clone();
+        if !resp.home.is_empty() {
+            self.home = resp.home;
+        }
+        self.parent = resp.parent;
+        self.entries = resp.entries;
+        self.path_input = self.path.clone();
+        self.selected = None;
+        self.confirm_delete = false;
+        self.new_folder = false;
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, ok: bool) {
+        self.status = Some((text.into(), ok));
+    }
+
+    /// 根据“显示隐藏文件”开关过滤后的条目。
+    fn visible_entries(&self) -> impl Iterator<Item = &DirEntryInfo> {
+        self.entries
+            .iter()
+            .filter(move |e| self.show_hidden || !e.hidden)
+    }
+
+    fn selected_entry(&self) -> Option<&DirEntryInfo> {
+        let selected = self.selected.as_deref()?;
+        self.entries.iter().find(|e| e.path == selected)
+    }
+}
+
+/// 文件管理器窗口内产生的操作（绘制结束后统一执行，避免借用冲突）。
+enum FmAction {
+    Back,
+    Up,
+    Home,
+    Refresh,
+    Go(String),
+    CreateDir,
+    AskDelete,
+    ConfirmDelete,
+    Cancel,
+    Download(String),
+    SendLocal,
+}
+
 /// 一次远程控制会话的界面状态。
 pub struct SessionView {
     session: ClientSession,
@@ -380,6 +472,8 @@ pub struct SessionView {
     transfers: Vec<TransferRow>,
     /// 工具条上的短暂提示（文案 + 到期时间）
     notice: Option<(String, Instant)>,
+    /// 独立远程文件管理器窗口状态（关闭时为 None）
+    file_manager: Option<RemoteFileManager>,
 }
 
 impl SessionView {
@@ -456,6 +550,7 @@ impl SessionView {
             download_path: String::new(),
             transfers: Vec::new(),
             notice: None,
+            file_manager: None,
         }
     }
 
@@ -680,6 +775,462 @@ impl SessionView {
             Err(e) => {
                 log::warn!("下载远端文件失败: {e}");
                 self.set_notice(format!("下载远端文件失败：{e}"));
+            }
+        }
+    }
+
+    /// 打开独立远程文件管理器窗口（首次打开时请求被控端主目录）。
+    fn open_file_manager(&mut self) {
+        if self.file_manager.is_some() {
+            return;
+        }
+        match self.session.remote_home() {
+            Ok(resp) => {
+                log::info!("已打开远程文件管理器：{}", resp.path);
+                self.file_manager = Some(RemoteFileManager::from_listing(resp));
+            }
+            Err(e) => {
+                log::warn!("打开远程文件管理器失败: {e}");
+                self.set_notice(format!("打开远程文件管理器失败：{e}"));
+            }
+        }
+    }
+
+    /// 加载指定远端目录；成功时替换列表，失败时仅更新窗口状态栏。
+    fn fm_load(&mut self, path: &str, push_history: bool) {
+        let previous = self.file_manager.as_ref().map(|f| f.path.clone());
+        match self.session.list_remote_dir(path) {
+            Ok(resp) => {
+                if let Some(fm) = self.file_manager.as_mut() {
+                    if push_history {
+                        if let Some(prev) = previous {
+                            if !prev.is_empty() && prev != resp.path {
+                                fm.history.push(prev);
+                            }
+                        }
+                    }
+                    fm.apply_listing(resp);
+                    fm.status = None;
+                }
+            }
+            Err(e) => {
+                log::warn!("打开远程目录失败: {e}");
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("打开目录失败：{e}"), false);
+                }
+            }
+        }
+    }
+
+    /// 返回上一级目录。
+    fn fm_up(&mut self) {
+        let Some(parent) = self.file_manager.as_ref().and_then(|f| f.parent.clone()) else {
+            return;
+        };
+        self.fm_load(&parent, true);
+    }
+
+    /// 返回被控端主目录。
+    fn fm_home(&mut self) {
+        let previous = self.file_manager.as_ref().map(|f| f.path.clone());
+        match self.session.remote_home() {
+            Ok(resp) => {
+                if let Some(fm) = self.file_manager.as_mut() {
+                    if let Some(prev) = previous {
+                        if !prev.is_empty() && prev != resp.path {
+                            fm.history.push(prev);
+                        }
+                    }
+                    fm.apply_listing(resp);
+                    fm.status = None;
+                }
+            }
+            Err(e) => {
+                log::warn!("返回远程主目录失败: {e}");
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("返回主目录失败：{e}"), false);
+                }
+            }
+        }
+    }
+
+    /// 后退到历史目录。
+    fn fm_back(&mut self) {
+        let Some(target) = self.file_manager.as_ref().and_then(|f| f.history.last().cloned())
+        else {
+            return;
+        };
+        match self.session.list_remote_dir(&target) {
+            Ok(resp) => {
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.history.pop();
+                    fm.apply_listing(resp);
+                    fm.status = None;
+                }
+            }
+            Err(e) => {
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("返回上级失败：{e}"), false);
+                }
+            }
+        }
+    }
+
+    /// 刷新当前目录。
+    fn fm_refresh(&mut self) {
+        let Some(path) = self.file_manager.as_ref().map(|f| f.path.clone()) else {
+            return;
+        };
+        self.fm_load(&path, false);
+    }
+
+    /// 在当前远端目录下新建文件夹。
+    fn fm_create_dir(&mut self, name: &str) {
+        let Some((current, target)) = self.file_manager.as_ref().map(|f| {
+            (
+                f.path.clone(),
+                Path::new(&f.path)
+                    .join(name.trim())
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        }) else {
+            return;
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            if let Some(fm) = self.file_manager.as_mut() {
+                fm.set_status("请输入文件夹名称", false);
+            }
+            return;
+        }
+        match self.session.create_remote_dir(&target) {
+            Ok(_) => {
+                log::info!("已在被控端创建目录：{target}");
+                self.fm_refresh_to(&current);
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.new_folder = false;
+                    fm.new_folder_name.clear();
+                    fm.selected = Some(target);
+                    fm.set_status(format!("已创建文件夹：{name}"), true);
+                }
+            }
+            Err(e) => {
+                log::warn!("新建远端文件夹失败: {e}");
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("新建文件夹失败：{e}"), false);
+                }
+            }
+        }
+    }
+
+    /// 刷新指定目录但不清空调用方随后要设置的状态栏。
+    fn fm_refresh_to(&mut self, path: &str) {
+        if let Ok(resp) = self.session.list_remote_dir(path) {
+            if let Some(fm) = self.file_manager.as_mut() {
+                fm.apply_listing(resp);
+            }
+        }
+    }
+
+    /// 删除当前选中的远端文件或目录（界面已完成二次确认）。
+    fn fm_delete_selected(&mut self) {
+        let Some((path, name, current)) = self.file_manager.as_ref().and_then(|f| {
+            f.selected_entry()
+                .map(|e| (e.path.clone(), e.name.clone(), f.path.clone()))
+        }) else {
+            return;
+        };
+        match self.session.delete_remote_path(&path) {
+            Ok(_) => {
+                log::info!("已删除被控端条目：{path}");
+                self.fm_refresh_to(&current);
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.confirm_delete = false;
+                    fm.set_status(format!("已删除：{name}"), true);
+                }
+            }
+            Err(e) => {
+                log::warn!("删除远端条目失败: {e}");
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.confirm_delete = false;
+                    fm.set_status(format!("删除失败：{e}"), false);
+                }
+            }
+        }
+    }
+
+    /// 从文件管理器下载选中文件到本机接收目录。
+    fn fm_download(&mut self, path: &str) {
+        self.download_remote_path(path);
+        if let Some(fm) = self.file_manager.as_mut() {
+            fm.set_status(format!("已开始下载：{path}"), true);
+        }
+    }
+
+    /// 从文件管理器选择本地文件发送到被控端（沿用现有接收目录上传流程）。
+    fn fm_send_local(&mut self) {
+        let paths = file_dialog::pick_files();
+        if paths.is_empty() {
+            return;
+        }
+        self.start_send_files(&paths);
+        if let Some(fm) = self.file_manager.as_mut() {
+            fm.set_status("已提交发送（保存到被控端接收目录）", true);
+        }
+    }
+
+    /// 绘制独立远程文件管理器窗口。
+    fn show_file_manager(&mut self, ctx: &egui::Context) {
+        let Some(mut fm) = self.file_manager.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut actions: Vec<FmAction> = Vec::new();
+        egui::Window::new("远程文件管理器（被控端）")
+            .open(&mut open)
+            .default_size([840.0, 540.0])
+            .min_size([600.0, 360.0])
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                // 第一行：历史导航、主页、刷新与地址栏
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!fm.history.is_empty(), egui::Button::new("← 返回"))
+                        .clicked()
+                    {
+                        actions.push(FmAction::Back);
+                    }
+                    if ui
+                        .add_enabled(fm.parent.is_some(), egui::Button::new("↑ 上级"))
+                        .clicked()
+                    {
+                        actions.push(FmAction::Up);
+                    }
+                    if ui.button("🏠 主目录").clicked() {
+                        actions.push(FmAction::Home);
+                    }
+                    if ui.button("刷新").clicked() {
+                        actions.push(FmAction::Refresh);
+                    }
+                    ui.separator();
+                    ui.label(theme::muted("路径"));
+                    let path_edit = ui.add(
+                        egui::TextEdit::singleline(&mut fm.path_input)
+                            .hint_text("输入被控端绝对路径")
+                            .desired_width(360.0),
+                    );
+                    let enter = path_edit.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("跳转").clicked() || enter {
+                        let path = fm.path_input.trim().to_string();
+                        if !path.is_empty() && path != fm.path {
+                            actions.push(FmAction::Go(path));
+                        }
+                    }
+                });
+
+                // 第二行：文件操作
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("新建文件夹").clicked() {
+                        fm.new_folder = !fm.new_folder;
+                        fm.new_folder_name.clear();
+                        fm.confirm_delete = false;
+                    }
+                    let selected = fm.selected_entry().map(|e| (e.path.clone(), e.is_dir));
+                    if !fm.confirm_delete {
+                        if ui
+                            .add_enabled(selected.is_some(), egui::Button::new("删除"))
+                            .clicked()
+                        {
+                            actions.push(FmAction::AskDelete);
+                        }
+                    } else {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("确认删除").color(Color32::WHITE),
+                                )
+                                .fill(colors::DANGER),
+                            )
+                            .clicked()
+                        {
+                            actions.push(FmAction::ConfirmDelete);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(FmAction::Cancel);
+                        }
+                    }
+                    let can_download = selected
+                        .as_ref()
+                        .map(|(_, dir)| !*dir)
+                        .unwrap_or(false);
+                    if ui
+                        .add_enabled(can_download, egui::Button::new("下载选中文件"))
+                        .on_hover_text("保存到本机接收目录")
+                        .clicked()
+                    {
+                        if let Some((path, _)) = selected {
+                            actions.push(FmAction::Download(path));
+                        }
+                    }
+                    if ui
+                        .button("发送本地文件…")
+                        .on_hover_text("发送到被控端接收目录")
+                        .clicked()
+                    {
+                        actions.push(FmAction::SendLocal);
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut fm.show_hidden, "显示隐藏文件")
+                        .on_hover_text("参照 RustDesk 文件管理器的“Show Hidden Files”");
+                });
+
+                // 删除二次确认提示
+                if fm.confirm_delete {
+                    if let Some(entry) = fm.selected_entry() {
+                        let warn = if entry.is_dir {
+                            format!("确认递归删除目录“{}”及其全部内容？此操作不可撤销。", entry.name)
+                        } else {
+                            format!("确认删除文件“{}”？此操作不可撤销。", entry.name)
+                        };
+                        ui.label(RichText::new(warn).color(colors::DANGER));
+                    }
+                }
+
+                // 新建文件夹输入行
+                if fm.new_folder {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("文件夹名称"));
+                        let name_edit = ui.add(
+                            egui::TextEdit::singleline(&mut fm.new_folder_name)
+                                .hint_text("例如 资料")
+                                .desired_width(220.0),
+                        );
+                        let enter = name_edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.add(theme::primary_button("创建")).clicked() || enter {
+                            actions.push(FmAction::CreateDir);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(FmAction::Cancel);
+                        }
+                    });
+                }
+
+                // 状态栏
+                if let Some((text, ok)) = &fm.status {
+                    let color = if *ok { colors::SUCCESS } else { colors::DANGER };
+                    ui.label(RichText::new(text).color(color).small());
+                }
+
+                ui.separator();
+
+                // 文件列表：名称 / 修改时间 / 大小（文件夹优先）
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("restdesk-remote-file-grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .min_col_width(180.0)
+                            .show(ui, |ui| {
+                                ui.strong("名称");
+                                ui.strong("修改时间");
+                                ui.strong("大小");
+                                ui.end_row();
+
+                                // “..” 返回上级条目
+                                if fm.parent.is_some() {
+                                    let resp = ui.selectable_label(false, "📁 ..");
+                                    if resp.clicked() {
+                                        actions.push(FmAction::Up);
+                                    }
+                                    ui.label("--");
+                                    ui.label("--");
+                                    ui.end_row();
+                                }
+
+                                let selected_path = fm.selected.clone();
+                                // 先复制可见条目，避免循环内修改选中状态时与不可变借用冲突
+                                let rows: Vec<DirEntryInfo> =
+                                    fm.visible_entries().cloned().collect();
+                                if rows.is_empty() {
+                                    ui.label(theme::muted("（空目录）"));
+                                    ui.label("");
+                                    ui.label("");
+                                    ui.end_row();
+                                }
+                                for entry in &rows {
+                                    let is_selected =
+                                        selected_path.as_deref() == Some(entry.path.as_str());
+                                    let icon = if entry.is_dir { "📁" } else { "📄" };
+                                    let label = format!("{icon} {}", entry.name);
+                                    let resp = ui
+                                        .selectable_label(is_selected, label)
+                                        .on_hover_text(&entry.path);
+                                    if resp.clicked() {
+                                        fm.selected = Some(entry.path.clone());
+                                        fm.confirm_delete = false;
+                                    }
+                                    if resp.double_clicked() && entry.is_dir {
+                                        actions.push(FmAction::Go(entry.path.clone()));
+                                    }
+                                    let modified = crate::logger::format_file_time_ms(
+                                        entry.modified_ms,
+                                    );
+                                    ui.label(RichText::new(modified).small());
+                                    let size = if entry.is_dir {
+                                        "--".to_string()
+                                    } else {
+                                        theme::format_bytes(entry.size)
+                                    };
+                                    ui.label(RichText::new(size).small());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+
+        if open {
+            self.file_manager = Some(fm);
+        }
+        // 统一执行窗口内产生的操作
+        for action in actions {
+            if !open {
+                break;
+            }
+            match action {
+                FmAction::Back => self.fm_back(),
+                FmAction::Up => self.fm_up(),
+                FmAction::Home => self.fm_home(),
+                FmAction::Refresh => self.fm_refresh(),
+                FmAction::Go(path) => self.fm_load(&path, true),
+                FmAction::CreateDir => {
+                    let name = self
+                        .file_manager
+                        .as_ref()
+                        .map(|f| f.new_folder_name.clone())
+                        .unwrap_or_default();
+                    self.fm_create_dir(&name);
+                }
+                FmAction::AskDelete => {
+                    if let Some(fm) = self.file_manager.as_mut() {
+                        fm.confirm_delete = true;
+                        fm.new_folder = false;
+                    }
+                }
+                FmAction::ConfirmDelete => self.fm_delete_selected(),
+                FmAction::Cancel => {
+                    if let Some(fm) = self.file_manager.as_mut() {
+                        fm.confirm_delete = false;
+                        fm.new_folder = false;
+                        fm.new_folder_name.clear();
+                    }
+                }
+                FmAction::Download(path) => self.fm_download(&path),
+                FmAction::SendLocal => self.fm_send_local(),
             }
         }
     }
@@ -1102,6 +1653,7 @@ impl SessionView {
         let mut privacy_change: Option<(bool, bool)> = None;
         let mut toggle_sticky_meta = false;
         let mut pull_one: Option<(u32, u32)> = None;
+        let mut open_file_manager = false;
 
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
@@ -1267,6 +1819,13 @@ impl SessionView {
                     if ui.button("发送目录").clicked() {
                         let paths = file_dialog::pick_folder();
                         self.start_send_files(&paths);
+                    }
+                    if ui
+                        .button("文件管理器")
+                        .on_hover_text("打开独立远程文件管理器：浏览、新建、删除、下载")
+                        .clicked()
+                    {
+                        open_file_manager = true;
                     }
                     let path_label = if self.download_panel {
                         "收起远端下载"
@@ -1464,6 +2023,9 @@ impl SessionView {
         if let Some((batch, index)) = pull_one {
             self.pull_remote_clipboard_one(batch, index);
         }
+        if open_file_manager {
+            self.open_file_manager();
+        }
 
         // ---------- 中央远程画面 ----------
         let tex_id = self.texture.as_ref().map(|t| t.id());
@@ -1646,6 +2208,9 @@ impl SessionView {
                     );
                 }
             });
+
+        // 独立远程文件管理器窗口（打开时显示在远程画面之上）
+        self.show_file_manager(ui.ctx());
 
         action
     }
@@ -1860,5 +2425,59 @@ mod tests {
         assert_eq!(files_signature(&[ghost.clone()]), files_signature(&[ghost]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 远程文件管理器状态过滤隐藏项并重置选择() {
+        let resp = DirResponse {
+            id: 1,
+            ok: true,
+            path: r"C:\Users\test".into(),
+            home: r"C:\Users\test".into(),
+            parent: None,
+            entries: vec![
+                DirEntryInfo {
+                    name: "docs".into(),
+                    path: r"C:\Users\test\docs".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_ms: 0,
+                    hidden: false,
+                },
+                DirEntryInfo {
+                    name: ".secret".into(),
+                    path: r"C:\Users\test\.secret".into(),
+                    is_dir: false,
+                    size: 3,
+                    modified_ms: 1_709_210_096_000,
+                    hidden: true,
+                },
+            ],
+            error: None,
+        };
+        let mut fm = RemoteFileManager::from_listing(resp);
+        assert_eq!(fm.visible_entries().count(), 1);
+        fm.show_hidden = true;
+        assert_eq!(fm.visible_entries().count(), 2);
+        fm.selected = Some(r"C:\Users\test\docs".into());
+        assert!(fm.selected_entry().unwrap().is_dir);
+        fm.confirm_delete = true;
+        fm.new_folder = true;
+        // 重新加载列表后选择、确认删除与新建输入状态被重置
+        fm.apply_listing(DirResponse {
+            id: 2,
+            ok: true,
+            path: r"C:\Users\test\docs".into(),
+            home: r"C:\Users\test".into(),
+            parent: Some(r"C:\Users\test".into()),
+            entries: Vec::new(),
+            error: None,
+        });
+        assert_eq!(fm.path, r"C:\Users\test\docs");
+        assert_eq!(fm.path_input, fm.path);
+        assert_eq!(fm.parent.as_deref(), Some(r"C:\Users\test"));
+        assert!(fm.selected.is_none());
+        assert!(!fm.confirm_delete && !fm.new_folder);
+        assert!(fm.entries.is_empty());
     }
 }

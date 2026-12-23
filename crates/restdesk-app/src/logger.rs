@@ -135,6 +135,23 @@ pub fn format_timestamp(t: SystemTime) -> String {
     )
 }
 
+/// 把 Unix 毫秒时间格式化为 `YYYY-MM-DD HH:MM UTC`，供远程文件列表显示修改时间。
+/// 时间缺失（0）时返回 `--`。
+pub fn format_file_time_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "--".to_string();
+    }
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
 /// 由自 1970-01-01 起的天数计算公历年月日（Howard Hinnant 的 civil_from_days 算法）。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -166,6 +183,8 @@ mod tests {
         // 2026-12-23 00:00:00 UTC
         let t = UNIX_EPOCH + Duration::from_secs(1_797_984_000);
         assert_eq!(format_timestamp(t), "2026-12-23 00:00:00.000 UTC");
+        assert_eq!(format_file_time_ms(0), "--");
+        assert_eq!(format_file_time_ms(1_709_210_096_789), "2024-02-29 12:34 UTC");
     }
 
     #[test]

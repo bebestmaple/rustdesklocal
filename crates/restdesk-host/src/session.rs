@@ -28,7 +28,7 @@ use restdesk_protocol::auth::{NONCE_BYTES, random_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg, DisplayInfo, DisplayMsg,
+    ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg,
     DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
     FileResult, InputEvent, PermissionKind, Permissions, PingMsg, PongMsg, PrivacyMsg, QualityMsg,
     RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk, decode_image_payload,
@@ -548,6 +548,22 @@ pub fn handle_connection(
                             );
                         } else {
                             log::warn!("写入富文本剪贴板失败");
+                        }
+                    }
+                }
+                FrameKind::DirRequest => {
+                    if let Ok(req) = decode_json::<DirRequest>(&payload) {
+                        let resp = if permission_enabled(
+                            &permissions_handle,
+                            PermissionKind::FileTransfer,
+                        ) {
+                            crate::dir_ops::handle_request(&req)
+                        } else {
+                            log::debug!("文件传输权限未开启，拒绝文件管理器请求");
+                            crate::dir_ops::denied_response(req.id)
+                        };
+                        if let Ok(bytes) = encode_json(&resp) {
+                            let _ = write_locked(&writer, FrameKind::DirResponse, &bytes);
                         }
                     }
                 }

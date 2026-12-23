@@ -6,6 +6,7 @@
 //! - [`encode`]：JPEG 编码公共函数
 //! - [`testing`]：测试替身后端（合成屏幕 + 记录型输入 + 内存剪贴板）
 
+pub mod dir_ops;
 pub mod encode;
 pub mod file_rx;
 pub mod service;

@@ -612,6 +612,88 @@ pub struct ClipboardMsg {
     pub text: String,
 }
 
+/// 独立远程文件管理器支持的操作类型（参照 RustDesk 文件传输界面）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DirOp {
+    /// 获取被控端用户主目录并列出内容
+    Home,
+    /// 列出指定目录
+    List,
+    /// 创建目录（`path` 为完整目标路径）
+    CreateDir,
+    /// 删除文件或目录（`path` 为完整目标路径）
+    Delete,
+}
+
+/// 客户端 -> 服务端：文件管理器请求。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirRequest {
+    /// 请求编号，用于匹配响应
+    pub id: u32,
+    pub op: DirOp,
+    #[serde(default)]
+    pub path: String,
+}
+
+impl DirRequest {
+    /// 构造请求。
+    pub fn new(id: u32, op: DirOp, path: impl Into<String>) -> Self {
+        Self {
+            id,
+            op,
+            path: path.into(),
+        }
+    }
+}
+
+/// 远端目录中的单个条目。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    pub name: String,
+    /// 完整路径
+    pub path: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified_ms: u64,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// 服务端 -> 客户端：文件管理器响应。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirResponse {
+    pub id: u32,
+    pub ok: bool,
+    /// 当前列出的目录（列表/主页操作）或操作目标路径
+    #[serde(default)]
+    pub path: String,
+    /// 被控端用户主目录
+    #[serde(default)]
+    pub home: String,
+    /// 上级目录；已是根目录时为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<DirEntryInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl DirResponse {
+    /// 构造失败响应。
+    pub fn failure(id: u32, error: impl Into<String>) -> Self {
+        Self {
+            id,
+            ok: false,
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
 /// 双向：剪贴板富文本（参照 RustDesk 同时同步 HTML 与 RTF 剪贴板格式）。
 ///
 /// 三种字段均可选，通常 HTML 与 RTF 会附带纯文本回退；空字段不参与序列化。
@@ -1561,5 +1643,48 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+    }
+
+    #[test]
+    fn 文件管理器请求响应报文往返() {
+        let req = DirRequest::new(7, DirOp::List, r"C:\Users\Public");
+        let json = String::from_utf8(encode_json(&req).unwrap()).unwrap();
+        assert!(json.contains("\"list\""));
+        assert_eq!(decode_json::<DirRequest>(json.as_bytes()).unwrap(), req);
+        for (op, name) in [
+            (DirOp::Home, "home"),
+            (DirOp::CreateDir, "create_dir"),
+            (DirOp::Delete, "delete"),
+        ] {
+            let r = DirRequest::new(1, op, "");
+            let j = String::from_utf8(encode_json(&r).unwrap()).unwrap();
+            assert!(j.contains(name), "{j}");
+            assert_eq!(decode_json::<DirRequest>(j.as_bytes()).unwrap().op, op);
+        }
+
+        let resp = DirResponse {
+            id: 7,
+            ok: true,
+            path: r"C:\Users\Public".into(),
+            home: r"C:\Users\test".into(),
+            parent: Some(r"C:\Users".into()),
+            entries: vec![DirEntryInfo {
+                name: "a.txt".into(),
+                path: r"C:\Users\Public\a.txt".into(),
+                is_dir: false,
+                size: 12,
+                modified_ms: 1700000000000,
+                hidden: false,
+            }],
+            error: None,
+        };
+        let back: DirResponse = decode_json(&encode_json(&resp).unwrap()).unwrap();
+        assert_eq!(back, resp);
+        let err = DirResponse::failure(9, "没有权限");
+        assert!(!err.ok);
+        assert!(err.entries.is_empty());
+        let json = String::from_utf8(encode_json(&err).unwrap()).unwrap();
+        assert!(!json.contains("parent"));
+        assert!(decode_json::<DirResponse>(json.as_bytes()).unwrap().error.is_some());
     }
 }
