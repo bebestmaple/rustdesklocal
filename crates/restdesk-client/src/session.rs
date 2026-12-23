@@ -1,26 +1,33 @@
-//! 主控端会话：连接被控设备、完成挑战响应认证、后台线程接收屏幕帧与控制消息，
-//! 并提供键鼠输入、剪贴板、画质调整、隐私屏开关与文件发送的接口。
+//! 主控端会话：连接被控设备、完成挑战响应认证与传输加密协商、后台线程接收屏幕帧与控制消息，
+//! 并提供键鼠输入、剪贴板（文本/图片/文件）、多显示器切换、画质调整、隐私屏开关、
+//! 文件上传（含目录与断点续传）和远端文件下载的接口。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use restdesk_protocol::auth::compute_hmac_hex;
+use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
+use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
+use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, FileAccept, FileDone,
-    FileOffer, FileResult, InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, PingMsg, PongMsg,
-    PrivacyMsg, QualityMsg, SessionInfo, decode_json, decode_video_payload, encode_file_chunk,
-    encode_json,
+    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo, DisplayMsg,
+    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
+    InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, PingMsg, PongMsg, PrivacyMode, PrivacyMsg,
+    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk,
+    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    encode_image_payload, encode_json,
 };
+use restdesk_protocol::EncryptionMode;
+use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_transport::Conn;
 
 /// 心跳探测间隔（读取超时即触发一次 Ping）。
@@ -39,8 +46,12 @@ pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 const FILE_PROGRESS_STEP: u64 = 256 * 1024;
 /// 等待被控端响应 FileOffer 的超时。
 const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
-/// 等待被控端返回 FileResult 的超时。
+/// 等待被控端返回 FileResult / DownloadStart 的超时。
 const FILE_RESULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// 下载过程中等待下一个数据块的最长时间。
+const DOWNLOAD_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// 一次发送任务最多展开的文件/目录条目数。
+const MAX_SEND_JOBS: usize = 5000;
 
 /// 连接失败原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +60,7 @@ pub enum ConnectError {
     Io(String),
     /// 连接超时
     Timeout,
-    /// 被控端拒绝认证（密码错误、忙碌、暂停等）
+    /// 被控端拒绝认证（密码错误、忙碌、暂停、加密要求不一致等）
     Auth(AuthFail),
     /// 协议错误（对端不是 RestDesk 或版本不兼容）
     Protocol(String),
@@ -96,6 +107,8 @@ pub struct ConnectOptions {
     pub client_name: String,
     /// TCP 连接超时
     pub connect_timeout: Duration,
+    /// 本端传输加密设置（与被控端协商）
+    pub encryption: EncryptionMode,
 }
 
 impl ConnectOptions {
@@ -106,18 +119,29 @@ impl ConnectOptions {
             password: password.into(),
             client_name: client_name.into(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            encryption: EncryptionMode::Preferred,
         }
     }
 }
 
-/// 文件发送的进度/结果更新（主控端 -> 被控端）。
+/// 文件传输方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransferDirection {
+    /// 主控端 -> 被控端（上传）
+    #[default]
+    Upload,
+    /// 被控端 -> 主控端（下载）
+    Download,
+}
+
+/// 文件传输的进度/结果更新。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTransferUpdate {
     /// 文件传输编号
     pub id: u32,
     /// 文件名（不含路径）
     pub name: String,
-    /// 已发送字节数
+    /// 已传输字节数
     pub transferred: u64,
     /// 文件总字节数
     pub total: u64,
@@ -125,14 +149,18 @@ pub struct FileTransferUpdate {
     pub finished: bool,
     /// 结束时是否成功
     pub ok: bool,
-    /// 成功时文件在被控端的保存路径
+    /// 上传成功时文件在被控端的保存路径；下载失败时为 None
     pub remote_path: Option<String>,
     /// 失败原因
     pub error: Option<String>,
+    /// 传输方向
+    pub direction: TransferDirection,
+    /// 下载成功时文件在本机的保存路径
+    pub local_path: Option<PathBuf>,
 }
 
 impl FileTransferUpdate {
-    /// 发送中的进度更新。
+    /// 上传中的进度更新。
     pub fn progress(id: u32, name: impl Into<String>, transferred: u64, total: u64) -> Self {
         Self {
             id,
@@ -143,10 +171,12 @@ impl FileTransferUpdate {
             ok: false,
             remote_path: None,
             error: None,
+            direction: TransferDirection::Upload,
+            local_path: None,
         }
     }
 
-    /// 发送成功。
+    /// 上传成功。
     pub fn success(id: u32, name: impl Into<String>, total: u64, remote_path: Option<String>) -> Self {
         Self {
             id,
@@ -157,10 +187,12 @@ impl FileTransferUpdate {
             ok: true,
             remote_path,
             error: None,
+            direction: TransferDirection::Upload,
+            local_path: None,
         }
     }
 
-    /// 发送失败。
+    /// 上传失败。
     pub fn failed(id: u32, name: impl Into<String>, transferred: u64, total: u64, error: impl Into<String>) -> Self {
         Self {
             id,
@@ -171,6 +203,40 @@ impl FileTransferUpdate {
             ok: false,
             remote_path: None,
             error: Some(error.into()),
+            direction: TransferDirection::Upload,
+            local_path: None,
+        }
+    }
+
+    /// 下载中的进度更新。
+    pub fn download_progress(id: u32, name: impl Into<String>, transferred: u64, total: u64) -> Self {
+        Self {
+            direction: TransferDirection::Download,
+            ..Self::progress(id, name, transferred, total)
+        }
+    }
+
+    /// 下载成功。
+    pub fn download_success(id: u32, name: impl Into<String>, total: u64, local_path: PathBuf) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            transferred: total,
+            total,
+            finished: true,
+            ok: true,
+            remote_path: None,
+            error: None,
+            direction: TransferDirection::Download,
+            local_path: Some(local_path),
+        }
+    }
+
+    /// 下载失败。
+    pub fn download_failed(id: u32, name: impl Into<String>, transferred: u64, total: u64, error: impl Into<String>) -> Self {
+        Self {
+            direction: TransferDirection::Download,
+            ..Self::failed(id, name, transferred, total, error)
         }
     }
 }
@@ -178,16 +244,43 @@ impl FileTransferUpdate {
 /// 被控端对文件传输请求的回复（由读线程分发给正在发送文件的线程）。
 #[derive(Debug, Clone)]
 enum FileReply {
-    Accept { accepted: bool, reason: Option<String> },
-    Result { ok: bool, path: Option<String>, reason: Option<String> },
+    Accept {
+        accepted: bool,
+        reason: Option<String>,
+        offset: u64,
+    },
+    Result {
+        ok: bool,
+        path: Option<String>,
+        reason: Option<String>,
+    },
 }
 
-/// 单个待发送文件的任务描述（由发送线程持有）。
+/// 下载线程从读线程接收的事件。
+#[derive(Debug, Clone)]
+enum DownloadEvent {
+    Start {
+        ok: bool,
+        name: String,
+        size: u64,
+        offset: u64,
+        reason: Option<String>,
+    },
+    Chunk(Vec<u8>),
+    Done,
+    Failed(String),
+}
+
+/// 单个待发送文件/目录的任务描述（由发送线程持有）。
 struct FileJob {
     id: u32,
-    path: PathBuf,
+    /// 目录条目为 None
+    path: Option<PathBuf>,
     name: String,
     size: u64,
+    relative_path: String,
+    is_dir: bool,
+    fingerprint: String,
 }
 
 /// 主控端收到的事件。
@@ -197,36 +290,56 @@ pub enum ClientEvent {
     Frame(OwnedVideoFrame),
     /// 被控端剪贴板文本变化
     Clipboard(String),
+    /// 被控端剪贴板图片变化（PNG 数据及宽高）
+    ClipboardImage {
+        width: u32,
+        height: u32,
+        png: Vec<u8>,
+    },
+    /// 被控端剪贴板中出现文件列表（可按批次拉取同步）
+    RemoteClipboardFiles {
+        batch: u32,
+        files: Vec<RemoteFileEntry>,
+    },
     /// 心跳往返延迟（毫秒）
     Latency(u32),
     /// 隐私屏实际生效状态（被控端回发；系统不支持时即使请求开启也为 `false`）
     Privacy(bool),
-    /// 文件发送进度/结果
+    /// 隐私屏详细状态（本机键鼠锁定情况与提示文字）
+    PrivacyState {
+        enabled: bool,
+        input_locked: bool,
+        message: String,
+    },
+    /// 被控端已切换当前显示器
+    Display(DisplayInfo),
+    /// 文件传输进度/结果
     FileTransfer(FileTransferUpdate),
     /// 连接已断开（含原因）
     Disconnected(String),
 }
 
 /// 一次已认证的主控端会话。
-///
-/// - 后台读线程负责收帧、收剪贴板、收隐私屏确认、分发文件传输回复、回传心跳延迟，并在断连时发送 [`ClientEvent::Disconnected`]；
-/// - 通过 [`ClientSession::events`] 取出事件；
-/// - 通过 `send_*` 方法向被控端发送输入、剪贴板、画质参数、隐私屏开关与文件。
 pub struct ClientSession {
     writer: Arc<Mutex<Conn>>,
     events: Receiver<ClientEvent>,
     events_tx: Sender<ClientEvent>,
     info: SessionInfo,
+    encrypted: bool,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
-    /// 下一个文件传输编号（从 1 开始）
+    /// 下一个文件传输编号（从 1 开始，上传/下载共用）
     next_file_id: Arc<AtomicU32>,
     /// 文件传输编号 -> 等待被控端回复的发送者
     file_waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
+    /// 文件传输编号 -> 下载事件接收端
+    download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
+    /// 已被用户取消的传输编号
+    cancelled: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl ClientSession {
-    /// 连接到被控端并完成挑战响应认证。
+    /// 连接到被控端并完成挑战响应认证与加密协商。
     ///
     /// 该函数阻塞执行握手流程（通常几十毫秒），成功后启动后台读线程。
     pub fn connect(options: ConnectOptions) -> Result<Self, ConnectError> {
@@ -255,12 +368,19 @@ impl ClientSession {
             return Err(ConnectError::Auth(AuthFail::ProtocolMismatch));
         }
 
+        // ---- 1.5 本地预检加密协商（最终以被控端 AuthResult.encryption 为准） ----
+        let use_encryption = negotiate_encryption(challenge.encryption, options.encryption)
+            .map_err(|_| ConnectError::Auth(AuthFail::EncryptionMismatch))?;
+
         // ---- 2. 计算挑战响应并发送认证请求 ----
         let hmac = compute_hmac_hex(&options.password, &challenge.nonce);
+        let client_nonce = random_hex(16);
         let request = AuthRequest {
             client_name: options.client_name,
             hmac,
             want_control: true,
+            client_nonce: client_nonce.clone(),
+            encryption: options.encryption,
         };
         let request_payload = encode_json(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
         conn.write_frame(FrameKind::Auth, &request_payload)?;
@@ -280,9 +400,20 @@ impl ClientSession {
         let info = result
             .info
             .ok_or_else(|| ConnectError::Protocol("认证成功但缺少会话信息".to_string()))?;
+        let encrypted = result.encryption;
+        if encrypted && !use_encryption {
+            return Err(ConnectError::Protocol(
+                "被控端启用了未协商的传输加密".to_string(),
+            ));
+        }
 
-        // ---- 4. 启动后台读线程 ----
-        let writer_conn = conn.try_clone()?;
+        // ---- 4. 按协商结果设置双向密钥并启动后台读线程 ----
+        let mut writer_conn = conn.try_clone()?;
+        if encrypted {
+            let (c2h, h2c) = derive_session_keys(&options.password, &challenge.nonce, &client_nonce);
+            writer_conn.set_send_cipher(&c2h);
+            conn.set_recv_cipher(&h2c);
+        }
         let writer = Arc::new(Mutex::new(writer_conn));
         // 读线程用 2 秒读超时驱动心跳：每次超时发送一次 Ping
         conn.set_read_timeout(Some(PING_INTERVAL))?;
@@ -291,13 +422,23 @@ impl ClientSession {
         let (tx, rx) = mpsc::channel();
         let events_tx = tx.clone();
         let file_waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let thread_writer = Arc::clone(&writer);
         let thread_stop = Arc::clone(&stop);
         let thread_waiters = Arc::clone(&file_waiters);
+        let thread_downloads = Arc::clone(&download_waiters);
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
             .spawn(move || {
-                reader_loop(conn, thread_writer, tx, thread_stop, thread_waiters);
+                reader_loop(
+                    conn,
+                    thread_writer,
+                    tx,
+                    thread_stop,
+                    thread_waiters,
+                    thread_downloads,
+                );
             })?;
 
         Ok(Self {
@@ -305,16 +446,24 @@ impl ClientSession {
             events: rx,
             events_tx,
             info,
+            encrypted,
             stop,
             reader: Some(reader),
             next_file_id: Arc::new(AtomicU32::new(1)),
             file_waiters,
+            download_waiters,
+            cancelled: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
     /// 认证通过后由被控端下发的会话信息。
     pub fn info(&self) -> &SessionInfo {
         &self.info
+    }
+
+    /// 当前会话是否启用了帧级加密传输。
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
     }
 
     /// 事件接收端（非阻塞 `try_recv` 读取）。
@@ -340,47 +489,73 @@ impl ClientSession {
         write_locked(&self.writer, FrameKind::Clipboard, &payload).map_err(|e| e.to_string())
     }
 
-    /// 请求被控端调整推流参数（帧率 1..=60，JPEG 质量 10..=95）。
-    pub fn send_quality(&self, fps: u8, quality: u8) -> Result<(), String> {
-        let msg = QualityMsg { fps, quality };
+    /// 发送剪贴板图片（PNG）到被控端。
+    pub fn send_clipboard_image(&self, width: u32, height: u32, png: &[u8]) -> Result<(), String> {
+        if png.is_empty() {
+            return Err("图片数据为空".to_string());
+        }
+        let payload = encode_image_payload(width, height, png);
+        write_locked(&self.writer, FrameKind::ClipboardImage, &payload).map_err(|e| e.to_string())
+    }
+
+    /// 请求被控端调整推流参数（帧率 1..=60，JPEG 质量 10..=95，缩放 25..=100%）。
+    pub fn send_quality(&self, fps: u8, quality: u8, scale: u8) -> Result<(), String> {
+        let msg = QualityMsg::new(fps, quality, scale).sanitized();
         let payload = encode_json(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Quality, &payload).map_err(|e| e.to_string())
     }
 
-    /// 请求开启或关闭被控端隐私屏。被控端会通过 [`ClientEvent::Privacy`] 回发实际生效状态。
-    pub fn send_privacy(&self, enabled: bool) -> Result<(), String> {
-        let payload = encode_json(&PrivacyMsg { enabled }).map_err(|e| e.to_string())?;
+    /// 请求被控端切换当前采集的显示器；被控端回发后产生 [`ClientEvent::Display`]。
+    pub fn send_display(&self, index: u32) -> Result<(), String> {
+        let payload = encode_json(&DisplayMsg::request(index)).map_err(|e| e.to_string())?;
+        write_locked(&self.writer, FrameKind::Display, &payload).map_err(|e| e.to_string())
+    }
+
+    /// 请求开启或关闭被控端隐私屏（可同时锁定被控端本机键鼠）。
+    /// 被控端会通过 [`ClientEvent::Privacy`] 与 [`ClientEvent::PrivacyState`] 回发实际生效状态。
+    pub fn send_privacy(&self, enabled: bool, lock_input: bool, mode: PrivacyMode) -> Result<(), String> {
+        let payload = encode_json(&PrivacyMsg::request(enabled, lock_input, mode))
+            .map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Privacy, &payload).map_err(|e| e.to_string())
     }
 
-    /// 在后台线程中依次发送多个文件到被控端，立即返回各文件对应的传输编号。
+    /// 取消一个正在进行的上传或下载任务（同时通知被控端清理临时文件）。
+    pub fn cancel_transfer(&self, id: u32) -> Result<(), String> {
+        lock_mutex(&self.cancelled).insert(id);
+        // 移除等待者会让阻塞在等待回复/数据块的传输线程立即返回
+        lock_waiters(&self.file_waiters).remove(&id);
+        lock_download_waiters(&self.download_waiters).remove(&id);
+        let payload = encode_json(&FileCancel {
+            id,
+            reason: "主控端取消".to_string(),
+        })
+        .map_err(|e| e.to_string())?;
+        write_locked(&self.writer, FrameKind::FileCancel, &payload).map_err(|e| e.to_string())
+    }
+
+    /// 在后台线程中依次上传文件或目录到被控端，立即返回各条目对应的传输编号。
     ///
+    /// - 目录会被递归展开：先创建目录条目，再按相对路径上传其中的文件（支持空目录）；
     /// - 发送进度与结果通过 [`ClientEvent::FileTransfer`] 事件上报；
-    /// - `to_clipboard = true` 时，全部文件发送成功后会通知被控端把这些文件放入其剪贴板，
+    /// - `to_clipboard = true` 时，全部条目成功后会通知被控端把这些文件放入其剪贴板，
     ///   被控端在资源管理器中按 `Ctrl+V` 即可粘贴（即“复制文件 → 远程粘贴”）。
     pub fn send_files(&self, paths: &[PathBuf], to_clipboard: bool) -> Result<Vec<u32>, String> {
         if paths.is_empty() {
             return Err("没有要发送的文件".to_string());
         }
-        // 先校验全部文件，任何一项不合法都不启动发送
-        let mut jobs: Vec<FileJob> = Vec::with_capacity(paths.len());
+        // 先展开并校验全部文件/目录，任何一项不合法都不启动发送
+        let mut jobs: Vec<FileJob> = Vec::new();
         for path in paths {
-            let meta = std::fs::metadata(path).map_err(|e| format!("无法读取文件 {}: {e}", path.display()))?;
-            if !meta.is_file() {
-                return Err(format!("不是普通文件，无法发送: {}", path.display()));
-            }
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("文件名无效: {}", path.display()))?
                 .to_string();
-            let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
-            jobs.push(FileJob {
-                id,
-                path: path.clone(),
-                name,
-                size: meta.len(),
-            });
+            expand_send_path(path, &name, 0, &mut jobs, &self.next_file_id)?;
+        }
+        if jobs.is_empty() {
+            return Err("没有要发送的文件".to_string());
         }
         let ids: Vec<u32> = jobs.iter().map(|j| j.id).collect();
 
@@ -398,9 +573,14 @@ impl ClientSession {
         let events_tx = self.events_tx.clone();
         let stop = Arc::clone(&self.stop);
         let waiters = Arc::clone(&self.file_waiters);
+        let cancelled = Arc::clone(&self.cancelled);
         let spawned = thread::Builder::new()
             .name("restdesk-client-file".to_string())
-            .spawn(move || file_send_loop(writer, events_tx, waiters, receivers, stop, jobs, to_clipboard));
+            .spawn(move || {
+                file_send_loop(
+                    writer, events_tx, waiters, receivers, stop, cancelled, jobs, to_clipboard,
+                )
+            });
         if let Err(e) = spawned {
             let mut waiters = lock_waiters(&self.file_waiters);
             for id in &ids {
@@ -411,13 +591,67 @@ impl ClientSession {
         Ok(ids)
     }
 
+    /// 在后台线程中从被控端下载文件（保存到 `save_dir`），返回下载任务编号。
+    ///
+    /// - `batch > 0` 时按被控端 `RemoteClipboardFiles` 批次与索引下载；`batch == 0` 时按 `path`
+    ///   指定的被控端绝对路径下载；
+    /// - `save_dir` 下已存在同名 `.part` 时自动请求断点续传；
+    /// - 进度与结果通过 [`ClientEvent::FileTransfer`]（方向为下载）上报。
+    #[allow(clippy::too_many_arguments)]
+    pub fn pull_remote_file(
+        &self,
+        batch: u32,
+        index: u32,
+        path: Option<String>,
+        save_dir: &Path,
+        to_clipboard: bool,
+    ) -> Result<u32, String> {
+        if batch == 0 && path.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+            return Err("缺少远端文件路径".to_string());
+        }
+        if save_dir.as_os_str().is_empty() {
+            return Err("保存目录不能为空".to_string());
+        }
+        if batch == 0 && path.is_none() {
+            return Err("缺少下载参数".to_string());
+        }
+        let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        lock_download_waiters(&self.download_waiters).insert(id, ev_tx);
+        let req = FilePullRequest {
+            id,
+            batch,
+            index,
+            path,
+            offset: 0,
+            to_clipboard,
+        };
+        let writer = Arc::clone(&self.writer);
+        let tx = self.events_tx.clone();
+        let stop = Arc::clone(&self.stop);
+        let waiters = Arc::clone(&self.download_waiters);
+        let cancelled = Arc::clone(&self.cancelled);
+        let save_dir = save_dir.to_path_buf();
+        let spawned = thread::Builder::new()
+            .name(format!("restdesk-client-download-{id}"))
+            .spawn(move || {
+                download_loop(writer, tx, waiters, stop, cancelled, id, req, ev_rx, save_dir);
+            });
+        if let Err(e) = spawned {
+            lock_download_waiters(&self.download_waiters).remove(&id);
+            return Err(format!("创建下载线程失败: {e}"));
+        }
+        Ok(id)
+    }
+
     /// 主动断开连接（发送 Bye、关闭套接字并等待读线程退出），幂等。
     pub fn close(&mut self) {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        // 清空等待表：正在等待被控端回复的文件发送线程会立即收到“通道关闭”并退出
+        // 清空等待表：正在等待被控端回复的上传/下载线程会立即收到“通道关闭”并退出
         lock_waiters(&self.file_waiters).clear();
+        lock_download_waiters(&self.download_waiters).clear();
         if let Ok(payload) = encode_json(&ByeMsg {
             reason: "主控端主动断开".to_string(),
         }) {
@@ -441,6 +675,10 @@ fn lock_conn(writer: &Mutex<Conn>) -> MutexGuard<'_, Conn> {
     writer.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn write_locked(writer: &Mutex<Conn>, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
     let mut w = lock_conn(writer);
     w.write_frame(kind, payload)
@@ -452,10 +690,26 @@ fn lock_waiters(
     waiters.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_download_waiters(
+    waiters: &Mutex<HashMap<u32, Sender<DownloadEvent>>>,
+) -> MutexGuard<'_, HashMap<u32, Sender<DownloadEvent>>> {
+    waiters.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 读线程收到 FileAccept / FileResult 后，把回复转交给正在发送该文件的后台线程。
 fn dispatch_file_reply(waiters: &Mutex<HashMap<u32, Sender<FileReply>>>, id: u32, reply: FileReply) {
     if let Some(tx) = lock_waiters(waiters).get(&id) {
         let _ = tx.send(reply);
+    }
+}
+
+/// 读线程收到下载相关帧后，把事件转交给对应下载线程；返回是否找到等待者。
+fn dispatch_download(waiters: &Mutex<HashMap<u32, Sender<DownloadEvent>>>, id: u32, ev: DownloadEvent) -> bool {
+    if let Some(tx) = lock_download_waiters(waiters).get(&id) {
+        let _ = tx.send(ev);
+        true
+    } else {
+        false
     }
 }
 
@@ -468,13 +722,100 @@ fn wait_file_reply(rx: &Receiver<FileReply>, timeout: Duration) -> Result<FileRe
     }
 }
 
-/// 文件发送线程主循环：依次发送每个文件；全部成功后（且 `to_clipboard = true`）通知被控端写入剪贴板。
+/// 计算用于断点续传校验的文件指纹（大小 + 修改时间 + 路径的 FNV-1a 哈希）。
+pub fn file_fingerprint(path: &Path, size: u64) -> String {
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let text = format!("{size}:{}:{}:{}", mtime.0, mtime.1, path.to_string_lossy());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 递归展开待发送路径为文件/目录任务（目录条目在前，子项按名称排序，限制总条目与层级）。
+fn expand_send_path(
+    path: &Path,
+    relative_path: &str,
+    depth: usize,
+    jobs: &mut Vec<FileJob>,
+    next_id: &AtomicU32,
+) -> Result<(), String> {
+    if jobs.len() >= MAX_SEND_JOBS {
+        return Err(format!("待发送的文件/目录超过 {MAX_SEND_JOBS} 项，请分批发送"));
+    }
+    if depth > MAX_RELATIVE_DEPTH {
+        return Err(format!("目录层级过深: {}", path.display()));
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("无法读取文件 {}: {e}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("文件名无效: {}", path.display()))?
+        .to_string();
+    if meta.is_dir() {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        jobs.push(FileJob {
+            id,
+            path: None,
+            name: name.clone(),
+            size: 0,
+            relative_path: relative_path.to_string(),
+            is_dir: true,
+            fingerprint: String::new(),
+        });
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .map_err(|e| format!("无法读取目录 {}: {e}", path.display()))?
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let child = ent.path();
+            let child_name = ent.file_name().to_string_lossy().to_string();
+            if child_name.is_empty() {
+                continue;
+            }
+            let child_rel = format!("{relative_path}/{child_name}");
+            expand_send_path(&child, &child_rel, depth + 1, jobs, next_id)?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        jobs.push(FileJob {
+            id,
+            path: Some(path.to_path_buf()),
+            name,
+            size: meta.len(),
+            relative_path: relative_path.to_string(),
+            is_dir: false,
+            fingerprint: file_fingerprint(path, meta.len()),
+        });
+        Ok(())
+    } else {
+        Err(format!("不是普通文件或目录，无法发送: {}", path.display()))
+    }
+}
+
+/// 是否已请求取消（保留标记直到传输线程清理）。
+fn is_cancelled(cancelled: &Mutex<HashSet<u32>>, id: u32) -> bool {
+    lock_mutex(cancelled).contains(&id)
+}
+
+/// 上传线程主循环：依次发送每个文件/目录；全部成功后（且 `to_clipboard = true`）通知被控端写入剪贴板。
+#[allow(clippy::too_many_arguments)]
 fn file_send_loop(
     writer: Arc<Mutex<Conn>>,
     tx: Sender<ClientEvent>,
     waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
     mut receivers: HashMap<u32, Receiver<FileReply>>,
     stop: Arc<AtomicBool>,
+    cancelled: Arc<Mutex<HashSet<u32>>>,
     jobs: Vec<FileJob>,
     to_clipboard: bool,
 ) {
@@ -483,7 +824,18 @@ fn file_send_loop(
         let Some(rx) = receivers.remove(&job.id) else {
             continue;
         };
-        match send_one_file(&writer, &job, to_clipboard, &rx, &tx, &stop) {
+        if stop.load(Ordering::Relaxed) {
+            let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::failed(
+                job.id,
+                job.name.clone(),
+                0,
+                job.size,
+                "会话已断开",
+            )));
+            lock_waiters(&waiters).remove(&job.id);
+            continue;
+        }
+        match send_one_file(&writer, &job, to_clipboard, &rx, &tx, &stop, &cancelled) {
             Ok(remote_path) => {
                 let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::success(
                     job.id,
@@ -504,6 +856,7 @@ fn file_send_loop(
             }
         }
         lock_waiters(&waiters).remove(&job.id);
+        lock_mutex(&cancelled).remove(&job.id);
     }
     if to_clipboard && all_ok && !stop.load(Ordering::Relaxed) {
         // 通知被控端把本轮接收的文件写入其剪贴板（空负载）；被控端本地 Ctrl+V 即可粘贴
@@ -515,9 +868,10 @@ fn file_send_loop(
     log::debug!("文件发送线程已退出");
 }
 
-/// 发送单个文件：FileOffer -> 等待 FileAccept -> 分块 FileChunk -> FileDone -> 等待 FileResult。
+/// 发送单个文件/目录：FileOffer -> 等待 FileAccept -> 分块 FileChunk -> FileDone -> 等待 FileResult。
 ///
 /// 成功返回被控端保存路径（可能为空），失败返回 `(已发送字节数, 错误说明)`。
+#[allow(clippy::too_many_arguments)]
 fn send_one_file(
     writer: &Mutex<Conn>,
     job: &FileJob,
@@ -525,13 +879,20 @@ fn send_one_file(
     rx: &Receiver<FileReply>,
     tx: &Sender<ClientEvent>,
     stop: &AtomicBool,
+    cancelled: &Mutex<HashSet<u32>>,
 ) -> Result<Option<String>, (u64, String)> {
-    // 1. 发送文件元数据
+    if is_cancelled(cancelled, job.id) {
+        return Err((0, "已取消".to_string()));
+    }
+    // 1. 发送文件/目录元数据
     let offer = FileOffer {
         id: job.id,
         name: job.name.clone(),
         size: job.size,
-        to_clipboard,
+        to_clipboard: to_clipboard && !job.is_dir,
+        relative_path: job.relative_path.clone(),
+        is_dir: job.is_dir,
+        fingerprint: job.fingerprint.clone(),
     };
     let payload = encode_json(&offer).map_err(|e| (0, format!("编码文件信息失败: {e}")))?;
     write_locked(writer, FrameKind::FileOffer, &payload).map_err(|e| (0, format!("发送文件信息失败: {e}")))?;
@@ -542,24 +903,62 @@ fn send_one_file(
         job.size,
     )));
 
-    // 2. 等待被控端接受
-    match wait_file_reply(rx, FILE_ACCEPT_TIMEOUT) {
-        Ok(FileReply::Accept { accepted: true, .. }) => {}
-        Ok(FileReply::Accept { accepted: false, reason }) => {
+    // 2. 等待被控端接受（含断点续传偏移）
+    let offset = match wait_file_reply(rx, FILE_ACCEPT_TIMEOUT) {
+        Ok(FileReply::Accept { accepted: true, offset, .. }) => offset,
+        Ok(FileReply::Accept { accepted: false, reason, .. }) => {
             return Err((0, reason.unwrap_or_else(|| "被控端拒绝接收文件".to_string())));
         }
         Ok(FileReply::Result { .. }) => return Err((0, "被控端返回了意外的响应".to_string())),
-        Err(e) => return Err((0, e)),
+        Err(e) => {
+            return Err((0, if is_cancelled(cancelled, job.id) { "已取消".into() } else { e }));
+        }
+    };
+
+    // 目录条目没有数据块，直接发送完成通知
+    if job.is_dir {
+        let done = encode_json(&FileDone { id: job.id }).map_err(|e| (0, format!("编码完成消息失败: {e}")))?;
+        write_locked(writer, FrameKind::FileDone, &done).map_err(|e| (0, format!("发送完成消息失败: {e}")))?;
+        return match wait_file_reply(rx, FILE_RESULT_TIMEOUT) {
+            Ok(FileReply::Result { ok: true, path, .. }) => Ok(path),
+            Ok(FileReply::Result { ok: false, reason, .. }) => Err((
+                0,
+                reason.unwrap_or_else(|| "被控端创建目录失败".to_string()),
+            )),
+            Ok(FileReply::Accept { .. }) => Err((0, "被控端返回了意外的响应".to_string())),
+            Err(e) => Err((0, if is_cancelled(cancelled, job.id) { "已取消".into() } else { e })),
+        };
     }
 
-    // 3. 分块发送文件数据
-    let mut file = File::open(&job.path).map_err(|e| (0, format!("打开文件失败: {e}")))?;
+    // 3. 分块发送文件数据（offset 为被控端已存在的部分字节数）
+    let Some(path) = job.path.as_ref() else {
+        return Err((0, "缺少本地文件路径".to_string()));
+    };
+    if offset > job.size {
+        return Err((0, format!("被控端续传偏移异常（{offset} > {}）", job.size)));
+    }
+    let mut file = File::open(path).map_err(|e| (0, format!("打开文件失败: {e}")))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| (0, format!("定位续传偏移失败: {e}")))?;
+    }
     let mut buf = vec![0u8; FILE_CHUNK_SIZE.min(MAX_FILE_CHUNK_DATA)];
-    let mut transferred = 0u64;
-    let mut last_report = 0u64;
+    let mut transferred = offset;
+    let mut last_report = offset;
+    if offset > 0 {
+        let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::progress(
+            job.id,
+            job.name.clone(),
+            transferred,
+            job.size,
+        )));
+    }
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err((transferred, "会话已断开".to_string()));
+        }
+        if is_cancelled(cancelled, job.id) {
+            return Err((transferred, "已取消".to_string()));
         }
         let n = match file.read(&mut buf) {
             Ok(0) => break,
@@ -584,6 +983,9 @@ fn send_one_file(
     }
 
     // 4. 通知被控端数据发送完毕并等待保存结果
+    if is_cancelled(cancelled, job.id) {
+        return Err((transferred, "已取消".to_string()));
+    }
     let done = encode_json(&FileDone { id: job.id }).map_err(|e| (transferred, format!("编码完成消息失败: {e}")))?;
     write_locked(writer, FrameKind::FileDone, &done).map_err(|e| (transferred, format!("发送完成消息失败: {e}")))?;
     match wait_file_reply(rx, FILE_RESULT_TIMEOUT) {
@@ -593,8 +995,199 @@ fn send_one_file(
             reason.unwrap_or_else(|| "被控端保存文件失败".to_string()),
         )),
         Ok(FileReply::Accept { .. }) => Err((transferred, "被控端返回了意外的响应".to_string())),
-        Err(e) => Err((transferred, e)),
+        Err(e) => Err((
+            transferred,
+            if is_cancelled(cancelled, job.id) { "已取消".into() } else { e },
+        )),
     }
+}
+
+/// 下载线程主循环：发送 FilePull 请求 -> 接收 DownloadStart -> 追加写入 `.part` -> 完成后改名。
+#[allow(clippy::too_many_arguments)]
+fn download_loop(
+    writer: Arc<Mutex<Conn>>,
+    tx: Sender<ClientEvent>,
+    waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
+    stop: Arc<AtomicBool>,
+    cancelled: Arc<Mutex<HashSet<u32>>>,
+    id: u32,
+    mut req: FilePullRequest,
+    rx: Receiver<DownloadEvent>,
+    save_dir: PathBuf,
+) {
+    let mut display_name = req
+        .path
+        .as_ref()
+        .and_then(|p| Path::new(p).file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("文件-{id}"));
+    let mut transferred = 0u64;
+    let mut total = 0u64;
+    let result: Result<(PathBuf, u64), (u64, String)> = (|| {
+        // 1. 若保存目录已有同名的 .part，按已有长度请求续传
+        let clean_guess = sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
+        let final_guess = unique_path(&save_dir, &clean_guess);
+        let mut guess_part = final_guess.as_os_str().to_os_string();
+        guess_part.push(".part");
+        let guess_part = PathBuf::from(guess_part);
+        req.offset = fs::metadata(&guess_part).map(|m| m.len()).unwrap_or(0);
+        let payload = encode_json(&req).map_err(|e| (0, format!("编码下载请求失败: {e}")))?;
+        write_locked(&writer, FrameKind::FilePull, &payload)
+            .map_err(|e| (0, format!("发送下载请求失败: {e}")))?;
+
+        // 2. 等待 DownloadStart
+        let (name, size, offset) = match rx.recv_timeout(FILE_ACCEPT_TIMEOUT) {
+            Ok(DownloadEvent::Start { ok: true, name, size, offset, .. }) => (name, size, offset),
+            Ok(DownloadEvent::Start { ok: false, reason, .. }) => {
+                return Err((0, reason.unwrap_or_else(|| "被控端拒绝下载".to_string())));
+            }
+            Ok(DownloadEvent::Failed(e)) => return Err((0, e)),
+            Ok(_) => return Err((0, "被控端返回了意外的响应".to_string())),
+            Err(RecvTimeoutError::Timeout) => return Err((0, "等待被控端响应超时".to_string())),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err((0, if is_cancelled(&cancelled, id) { "已取消".into() } else { "会话已断开".into() }));
+            }
+        };
+        if !name.is_empty() {
+            display_name = name.clone();
+        }
+        total = size;
+        fs::create_dir_all(&save_dir).map_err(|e| (0, format!("创建保存目录失败: {e}")))?;
+        let clean = sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
+        let final_path = unique_path(&save_dir, &clean);
+        let mut part_os = final_path.as_os_str().to_os_string();
+        part_os.push(".part");
+        let part_path = PathBuf::from(part_os);
+
+        // 3. 打开（或续写）本地 .part 文件
+        let local_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if local_len < offset {
+            // 本机缺少被控端起始偏移之前的数据，无法拼接
+            let cancel = encode_json(&FileCancel {
+                id,
+                reason: "本机断点数据缺失".to_string(),
+            });
+            if let Ok(bytes) = cancel {
+                let _ = write_locked(&writer, FrameKind::FileCancel, &bytes);
+            }
+            return Err((0, "本机断点数据缺失，无法续传".to_string()));
+        }
+        let mut file = if offset > 0 && local_len >= offset {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .map_err(|e| (0, format!("打开临时文件失败: {e}")))?;
+            f.set_len(offset).map_err(|e| (0, format!("截断续传文件失败: {e}")))?;
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| (0, format!("定位续传偏移失败: {e}")))?;
+            f
+        } else {
+            File::create(&part_path).map_err(|e| (0, format!("创建临时文件失败: {e}")))?
+        };
+        transferred = offset;
+        let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_progress(
+            id,
+            display_name.clone(),
+            transferred,
+            total,
+        )));
+
+        // 4. 循环接收数据块并写入
+        let mut last_report = transferred;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err((transferred, "会话已断开".to_string()));
+            }
+            if is_cancelled(&cancelled, id) {
+                return Err((transferred, "已取消".to_string()));
+            }
+            match rx.recv_timeout(DOWNLOAD_STREAM_TIMEOUT) {
+                Ok(DownloadEvent::Chunk(data)) => {
+                    if transferred.saturating_add(data.len() as u64) > total {
+                        return Err((transferred, "下载数据超出声明大小".to_string()));
+                    }
+                    file.write_all(&data).map_err(|e| (transferred, format!("写入文件失败: {e}")))?;
+                    transferred += data.len() as u64;
+                    if transferred - last_report >= FILE_PROGRESS_STEP {
+                        last_report = transferred;
+                        let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_progress(
+                            id,
+                            display_name.clone(),
+                            transferred,
+                            total,
+                        )));
+                    }
+                }
+                Ok(DownloadEvent::Done) => break,
+                Ok(DownloadEvent::Failed(e)) => return Err((transferred, e)),
+                Ok(DownloadEvent::Start { .. }) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err((transferred, "等待下载数据超时".to_string()));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err((
+                        transferred,
+                        if is_cancelled(&cancelled, id) { "已取消".into() } else { "会话已断开".into() },
+                    ));
+                }
+            }
+        }
+        file.flush().ok();
+        drop(file);
+        if transferred != total {
+            return Err((
+                transferred,
+                format!("下载大小不匹配（收到 {transferred} 字节，远端 {total} 字节）"),
+            ));
+        }
+        // 5. 完成后改名（若期间出现同名文件则重新避让）
+        let mut dest = final_path;
+        if dest.exists() {
+            if let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str())) {
+                dest = unique_path(parent, name);
+            }
+        }
+        if let Err(e) = fs::rename(&part_path, &dest) {
+            return Err((transferred, format!("保存下载文件失败: {e}")));
+        }
+        Ok((dest, total))
+    })();
+
+    // 收尾：清理等待者/取消标记；失败时删除临时文件
+    lock_download_waiters(&waiters).remove(&id);
+    lock_mutex(&cancelled).remove(&id);
+    match result {
+        Ok((path, size)) => {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or(display_name);
+            let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_success(
+                id, name, size, path,
+            )));
+        }
+        Err((done, err)) => {
+            // 删除未完成的 .part（取消/失败均清理，避免残留）
+            if let Some(clean) = sanitize_file_name(&display_name) {
+                // 可能因唯一命名避让过，这里只清理本次对应的 guess/final 临时文件无法完全确定，
+                // 因此保留 .part 仅在失败原因不是取消时由下次续传复用；取消时按约定清理。
+                if err == "已取消" {
+                    let guess = unique_path(&save_dir, &clean);
+                    let mut p = guess.into_os_string();
+                    p.push(".part");
+                    let _ = fs::remove_file(PathBuf::from(p));
+                }
+            }
+            let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_failed(
+                id,
+                display_name,
+                done,
+                total,
+                err,
+            )));
+        }
+    }
+    log::debug!("下载线程已退出（id={id}）");
 }
 
 fn now_ms() -> u64 {
@@ -604,16 +1197,15 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 后台读线程：收帧、收剪贴板、收心跳应答，并每隔 [`PING_INTERVAL`] 发送一次 Ping。
-///
-/// 注意：被控端画面持续变化时视频帧会源源不断到达，读操作不会超时，
-/// 因此心跳必须按时间节拍在循环末尾统一发送，而不能只依赖读超时触发。
+/// 后台读线程：收帧、收剪贴板（文本/图片/文件列表）、收显示器/隐私屏/下载事件与心跳应答，
+/// 并每隔 [`PING_INTERVAL`] 发送一次 Ping。
 fn reader_loop(
     mut conn: Conn,
     writer: Arc<Mutex<Conn>>,
     tx: Sender<ClientEvent>,
     stop: Arc<AtomicBool>,
     waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
+    download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -636,6 +1228,24 @@ fn reader_loop(
                             let _ = tx.send(ClientEvent::Clipboard(msg.text));
                         }
                     }
+                    FrameKind::ClipboardImage => match decode_image_payload(&payload) {
+                        Ok(img) => {
+                            let _ = tx.send(ClientEvent::ClipboardImage {
+                                width: img.width,
+                                height: img.height,
+                                png: img.png.to_vec(),
+                            });
+                        }
+                        Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
+                    },
+                    FrameKind::ClipboardRemoteFiles => {
+                        if let Ok(msg) = decode_json::<RemoteClipboardFiles>(&payload) {
+                            let _ = tx.send(ClientEvent::RemoteClipboardFiles {
+                                batch: msg.batch,
+                                files: msg.files,
+                            });
+                        }
+                    }
                     FrameKind::Pong => {
                         if let Ok(pong) = decode_json::<PongMsg>(&payload) {
                             let rtt = now_ms().saturating_sub(pong.ts_ms) as u32;
@@ -645,6 +1255,19 @@ fn reader_loop(
                     FrameKind::Privacy => {
                         if let Ok(msg) = decode_json::<PrivacyMsg>(&payload) {
                             let _ = tx.send(ClientEvent::Privacy(msg.enabled));
+                            let _ = tx.send(ClientEvent::PrivacyState {
+                                enabled: msg.enabled,
+                                input_locked: msg.input_locked,
+                                message: msg.message,
+                            });
+                        }
+                    }
+                    FrameKind::Display => {
+                        if let Ok(msg) = decode_json::<DisplayMsg>(&payload) {
+                            let info = msg.to_info();
+                            if info.width > 0 && info.height > 0 {
+                                let _ = tx.send(ClientEvent::Display(info));
+                            }
                         }
                     }
                     FrameKind::FileAccept => {
@@ -655,21 +1278,67 @@ fn reader_loop(
                                 FileReply::Accept {
                                     accepted: msg.accepted,
                                     reason: msg.reason,
+                                    offset: msg.offset,
                                 },
                             );
                         }
                     }
                     FrameKind::FileResult => {
                         if let Ok(msg) = decode_json::<FileResult>(&payload) {
-                            dispatch_file_reply(
-                                &waiters,
+                            let reason = msg.reason.clone();
+                            let delivered = {
+                                let map = lock_waiters(&waiters);
+                                if let Some(tx_reply) = map.get(&msg.id) {
+                                    let _ = tx_reply.send(FileReply::Result {
+                                        ok: msg.ok,
+                                        path: msg.path,
+                                        reason: msg.reason,
+                                    });
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !delivered {
+                                // 不是上传任务的回执时按下载失败处理
+                                if !msg.ok {
+                                    dispatch_download(
+                                        &download_waiters,
+                                        msg.id,
+                                        DownloadEvent::Failed(
+                                            reason.unwrap_or_else(|| "被控端下载失败".to_string()),
+                                        ),
+                                    );
+                                } else {
+                                    dispatch_download(&download_waiters, msg.id, DownloadEvent::Done);
+                                }
+                            }
+                        }
+                    }
+                    FrameKind::DownloadStart => {
+                        if let Ok(msg) = decode_json::<DownloadStart>(&payload) {
+                            dispatch_download(
+                                &download_waiters,
                                 msg.id,
-                                FileReply::Result {
+                                DownloadEvent::Start {
                                     ok: msg.ok,
-                                    path: msg.path,
+                                    name: msg.name,
+                                    size: msg.size,
+                                    offset: msg.offset,
                                     reason: msg.reason,
                                 },
                             );
+                        }
+                    }
+                    FrameKind::FileChunk => match decode_file_chunk(&payload) {
+                        Ok((id, data)) => {
+                            dispatch_download(&download_waiters, id, DownloadEvent::Chunk(data.to_vec()));
+                        }
+                        Err(e) => log::debug!("收到非法的下载文件块: {e}"),
+                    },
+                    FrameKind::FileDone => {
+                        if let Ok(msg) = decode_json::<FileDone>(&payload) {
+                            dispatch_download(&download_waiters, msg.id, DownloadEvent::Done);
                         }
                     }
                     FrameKind::Bye => {
@@ -750,6 +1419,7 @@ mod tests {
             ConnectError::Io("拒绝连接".into()),
             ConnectError::Timeout,
             ConnectError::Auth(AuthFail::BadPassword),
+            ConnectError::Auth(AuthFail::EncryptionMismatch),
             ConnectError::Protocol("x".into()),
         ];
         for c in &cases {
@@ -759,6 +1429,7 @@ mod tests {
             let _: &dyn std::error::Error = c;
         }
         assert!(ConnectError::Auth(AuthFail::Busy).zh_message().contains("其他主控端"));
+        assert!(ConnectError::Auth(AuthFail::EncryptionMismatch).zh_message().contains("加密"));
         assert!(ConnectError::Timeout.zh_message().contains("超时"));
     }
 
@@ -772,11 +1443,12 @@ mod tests {
     }
 
     #[test]
-    fn 连接参数默认超时() {
+    fn 连接参数默认超时与加密模式() {
         let opts = ConnectOptions::new("127.0.0.1:21118".parse().unwrap(), "123456", "测试主控端");
         assert_eq!(opts.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
         assert_eq!(opts.password, "123456");
         assert_eq!(opts.client_name, "测试主控端");
+        assert_eq!(opts.encryption, EncryptionMode::Preferred);
     }
 
     #[test]
@@ -798,12 +1470,15 @@ mod tests {
     fn 文件传输更新构造与完成状态() {
         let p = FileTransferUpdate::progress(3, "a.bin", 10, 100);
         assert_eq!((p.id, p.transferred, p.total, p.finished, p.ok), (3, 10, 100, false, false));
+        assert_eq!(p.direction, TransferDirection::Upload);
         assert!(p.error.is_none());
         assert!(p.remote_path.is_none());
+        assert!(p.local_path.is_none());
 
         let s = FileTransferUpdate::success(3, "a.bin", 100, Some(r"D:\recv\a.bin".into()));
         assert!(s.finished && s.ok);
         assert_eq!(s.transferred, 100);
+        assert_eq!(s.direction, TransferDirection::Upload);
         assert_eq!(s.remote_path.as_deref(), Some(r"D:\recv\a.bin"));
         assert!(s.error.is_none());
 
@@ -812,6 +1487,20 @@ mod tests {
         assert_eq!(f.transferred, 40);
         assert_eq!(f.error.as_deref(), Some("连接已断开"));
         assert!(f.remote_path.is_none());
+
+        let dp = FileTransferUpdate::download_progress(4, "b.bin", 5, 50);
+        assert_eq!(dp.direction, TransferDirection::Download);
+        assert!(!dp.finished && !dp.ok);
+        let ds = FileTransferUpdate::download_success(4, "b.bin", 50, PathBuf::from(r"D:\dl\b.bin"));
+        assert_eq!(ds.direction, TransferDirection::Download);
+        assert!(ds.finished && ds.ok);
+        assert_eq!(ds.local_path.as_deref(), Some(Path::new(r"D:\dl\b.bin")));
+        assert!(ds.remote_path.is_none());
+        let df = FileTransferUpdate::download_failed(4, "b.bin", 5, 50, "已取消");
+        assert_eq!(df.direction, TransferDirection::Download);
+        assert!(df.finished && !df.ok);
+        assert_eq!(df.error.as_deref(), Some("已取消"));
+        assert!(df.local_path.is_none());
 
         // 便于日志/界面直接调试输出
         assert!(format!("{p:?}").contains("a.bin"));
@@ -823,9 +1512,13 @@ mod tests {
         tx.send(FileReply::Accept {
             accepted: true,
             reason: None,
+            offset: 7,
         })
         .unwrap();
-        assert!(matches!(wait_file_reply(&rx, Duration::from_millis(200)), Ok(FileReply::Accept { accepted: true, .. })));
+        match wait_file_reply(&rx, Duration::from_millis(200)) {
+            Ok(FileReply::Accept { accepted: true, offset, .. }) => assert_eq!(offset, 7),
+            other => panic!("意外回复: {other:?}"),
+        }
         // 通道无消息：超时
         let err = wait_file_reply(&rx, Duration::from_millis(30)).unwrap_err();
         assert!(err.contains("超时"), "err={err}");
@@ -844,7 +1537,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         lock_waiters(&waiters).insert(9, tx);
         // 未登记的编号不会 panic
-        dispatch_file_reply(&waiters, 100, FileReply::Accept { accepted: false, reason: None });
+        dispatch_file_reply(&waiters, 100, FileReply::Accept { accepted: false, reason: None, offset: 0 });
         dispatch_file_reply(
             &waiters,
             9,
@@ -863,7 +1556,92 @@ mod tests {
         }
         // 取出后再次分发不会 panic 且无接收者
         lock_waiters(&waiters).remove(&9);
-        dispatch_file_reply(&waiters, 9, FileReply::Accept { accepted: true, reason: None });
+        dispatch_file_reply(&waiters, 9, FileReply::Accept { accepted: true, reason: None, offset: 0 });
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn 下载事件分发只在存在等待者时返回真() {
+        let waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel();
+        lock_download_waiters(&waiters).insert(5, tx);
+        assert!(dispatch_download(&waiters, 5, DownloadEvent::Chunk(vec![1, 2, 3])));
+        assert!(!dispatch_download(&waiters, 6, DownloadEvent::Done));
+        match rx.try_recv().unwrap() {
+            DownloadEvent::Chunk(d) => assert_eq!(d, vec![1, 2, 3]),
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 展开目录为目录条目与相对路径文件列表() {
+        let dir = std::env::temp_dir().join(format!("restdesk-expand-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("folder").join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(dir.join("folder").join("empty")).unwrap();
+        fs::write(dir.join("folder").join("a.txt"), b"hello").unwrap();
+        fs::write(sub.join("b.txt"), b"world!").unwrap();
+        fs::write(dir.join("top.bin"), b"123").unwrap();
+
+        let next = AtomicU32::new(1);
+        let mut jobs = Vec::new();
+        expand_send_path(&dir.join("folder"), "folder", 0, &mut jobs, &next).unwrap();
+        expand_send_path(&dir.join("top.bin"), "top.bin", 0, &mut jobs, &next).unwrap();
+
+        let rels: Vec<_> = jobs.iter().map(|j| j.relative_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "folder",
+                "folder/a.txt",
+                "folder/empty",
+                "folder/sub",
+                "folder/sub/b.txt",
+                "top.bin"
+            ]
+        );
+        let dirs: Vec<_> = jobs.iter().filter(|j| j.is_dir).map(|j| j.relative_path.as_str()).collect();
+        assert_eq!(dirs, vec!["folder", "folder/empty", "folder/sub"]);
+        let file_job = jobs.iter().find(|j| j.relative_path == "folder/sub/b.txt").unwrap();
+        assert_eq!(file_job.name, "b.txt");
+        assert_eq!(file_job.size, 6);
+        assert!(!file_job.fingerprint.is_empty());
+        assert!(jobs.iter().map(|j| j.id).collect::<HashSet<_>>().len() == jobs.len());
+
+        // 不存在的路径报错
+        let mut bad = Vec::new();
+        assert!(expand_send_path(&dir.join("missing"), "missing", 0, &mut bad, &next).is_err());
+        // 超过层级限制报错
+        let mut deep = Vec::new();
+        assert!(expand_send_path(&dir.join("folder"), "folder", MAX_RELATIVE_DEPTH + 1, &mut deep, &next).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 文件指纹随内容大小与路径变化() {
+        let dir = std::env::temp_dir().join(format!("restdesk-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"abc").unwrap();
+        fs::write(&b, b"abc").unwrap();
+        let fa = file_fingerprint(&a, 3);
+        assert_eq!(fa, file_fingerprint(&a, 3));
+        assert_ne!(fa, file_fingerprint(&b, 3));
+        assert_ne!(fa, file_fingerprint(&a, 4));
+        assert_eq!(fa.len(), 16);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 取消标记可查询且清理后消失() {
+        let cancelled = Mutex::new(HashSet::new());
+        assert!(!is_cancelled(&cancelled, 1));
+        lock_mutex(&cancelled).insert(1);
+        assert!(is_cancelled(&cancelled, 1));
+        lock_mutex(&cancelled).remove(&1);
+        assert!(!is_cancelled(&cancelled, 1));
     }
 }

@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use restdesk_platform::system::default_receive_dir;
 use restdesk_platform::{
     ClipboardAccess, InputSink, PlatformError, PrivacyShield, ScreenSource, create_clipboard,
-    create_input_sink, create_privacy_shield, create_screen_source,
+    create_input_sink, create_privacy_shield, create_screen_source, create_screen_source_for,
+    list_displays,
 };
+use restdesk_protocol::{DisplayInfo, EncryptionMode};
 
 use crate::session::handle_connection;
 
@@ -39,6 +41,15 @@ pub trait HostBackend: Send + Sync {
     fn create_clipboard(&self) -> Box<dyn ClipboardAccess>;
     /// 为一次会话创建隐私屏遮罩控制器。
     fn create_privacy(&self) -> Box<dyn PrivacyShield>;
+    /// 枚举全部显示器（返回空列表时由会话层回退为单显示器）。
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        Vec::new()
+    }
+    /// 为一次会话按序号创建显示器采集源（默认回退到主显示器）。
+    fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        let _ = index;
+        self.create_screen()
+    }
 }
 
 /// 真实系统后端：使用 Windows 平台的屏幕采集、SendInput、剪贴板与隐私屏遮罩。
@@ -60,6 +71,14 @@ impl HostBackend for SystemBackend {
 
     fn create_privacy(&self) -> Box<dyn PrivacyShield> {
         create_privacy_shield()
+    }
+
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        list_displays().unwrap_or_default()
+    }
+
+    fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        create_screen_source_for(index)
     }
 }
 
@@ -87,6 +106,8 @@ pub struct HostConfig {
     pub password: String,
     /// 接收主控端发送文件的保存目录（默认 `下载/RestDesk`）
     pub receive_dir: PathBuf,
+    /// 传输加密设置（默认优先加密）
+    pub encryption: EncryptionMode,
 }
 
 impl HostConfig {
@@ -100,6 +121,7 @@ impl HostConfig {
             quality: DEFAULT_QUALITY,
             password: random_password(),
             receive_dir: default_receive_dir(),
+            encryption: EncryptionMode::Preferred,
         }
     }
 }
@@ -189,6 +211,10 @@ pub struct ActiveClient {
     pub fps_x10: Arc<AtomicU32>,
     /// 隐私屏是否已开启（由会话线程在切换遮罩后更新）
     privacy: Arc<AtomicBool>,
+    /// 隐私屏是否同时锁定了本机键鼠
+    privacy_locked: Arc<AtomicBool>,
+    /// 当前会话是否启用了帧级加密传输
+    encrypted: Arc<AtomicBool>,
 }
 
 impl ActiveClient {
@@ -201,6 +227,8 @@ impl ActiveClient {
             bytes: Arc::new(AtomicU64::new(0)),
             fps_x10: Arc::new(AtomicU32::new(0)),
             privacy: Arc::new(AtomicBool::new(false)),
+            privacy_locked: Arc::new(AtomicBool::new(false)),
+            encrypted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -217,6 +245,26 @@ impl ActiveClient {
     /// 当前隐私屏是否开启。
     pub fn is_privacy_on(&self) -> bool {
         self.privacy.load(Ordering::Relaxed)
+    }
+
+    /// 记录隐私屏锁定状态。
+    pub fn set_privacy_locked(&self, locked: bool) {
+        self.privacy_locked.store(locked, Ordering::Relaxed);
+    }
+
+    /// 隐私屏是否同时锁定了本机键鼠。
+    pub fn is_privacy_locked(&self) -> bool {
+        self.privacy_locked.load(Ordering::Relaxed)
+    }
+
+    /// 记录当前会话是否已启用加密传输。
+    pub fn set_encrypted(&self, encrypted: bool) {
+        self.encrypted.store(encrypted, Ordering::Relaxed);
+    }
+
+    /// 当前会话是否已启用加密传输。
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted.load(Ordering::Relaxed)
     }
 }
 
@@ -235,6 +283,7 @@ pub struct HostState {
     sessions_total: AtomicU64,
     receive_dir: PathBuf,
     last_received: Mutex<Option<String>>,
+    encryption: RwLock<EncryptionMode>,
 }
 
 impl HostState {
@@ -266,7 +315,18 @@ impl HostState {
             sessions_total: AtomicU64::new(0),
             receive_dir,
             last_received: Mutex::new(None),
+            encryption: RwLock::new(EncryptionMode::Preferred),
         }
+    }
+
+    /// 当前传输加密设置。
+    pub fn encryption(&self) -> EncryptionMode {
+        *self.encryption.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 更新传输加密设置（对后续新连接生效）。
+    pub fn set_encryption(&self, mode: EncryptionMode) {
+        *self.encryption.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     /// 接收主控端发送文件的保存目录。
@@ -445,6 +505,7 @@ impl HostService {
             config.receive_dir.clone(),
         ));
         state.set_control_port(local_addr.port());
+        state.set_encryption(config.encryption);
         state.set_listening(true);
 
         let stop = Arc::new(AtomicBool::new(false));

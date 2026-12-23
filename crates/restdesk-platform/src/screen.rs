@@ -1,5 +1,7 @@
 //! 屏幕采集抽象与测试用的合成屏幕源。
 
+use restdesk_protocol::DisplayInfo;
+
 use crate::PlatformError;
 
 /// 一帧屏幕画面（RGB24，行优先，无行填充）。
@@ -67,7 +69,7 @@ pub trait ScreenSource: Send {
     fn capture(&mut self, out: &mut ScreenFrame) -> Result<(), PlatformError>;
 }
 
-/// 创建当前平台的屏幕采集源。
+/// 创建当前平台的屏幕采集源（主显示器）。
 pub fn create_screen_source() -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(windows)]
     {
@@ -76,6 +78,31 @@ pub fn create_screen_source() -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(not(windows))]
     {
         Err(PlatformError::Unsupported("屏幕采集"))
+    }
+}
+
+/// 枚举当前平台的显示器列表（按虚拟桌面坐标从左到右、从上到下排序，带主屏标记）。
+pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
+    #[cfg(windows)]
+    {
+        crate::windows::list_displays()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(PlatformError::Unsupported("显示器枚举"))
+    }
+}
+
+/// 创建指定序号的显示器采集源（序号来自 [`list_displays`]）。
+pub fn create_screen_source_for(index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(crate::windows::GdiScreenSource::new_for(index)?))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = index;
+        Err(PlatformError::Unsupported("多显示器屏幕采集"))
     }
 }
 

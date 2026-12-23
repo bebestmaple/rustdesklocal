@@ -25,8 +25,13 @@ use std::fmt;
 
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
-pub use privacy::{PrivacyShield, create_privacy_shield};
-pub use screen::{ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source};
+pub use privacy::{
+    PrivacyOptions, PrivacyReport, PrivacyShield, create_privacy_shield, list_privacy_modes,
+};
+pub use screen::{
+    ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source,
+    create_screen_source_for, list_displays,
+};
 
 /// 平台能力错误。
 #[derive(Debug)]

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::EncryptionMode;
 use crate::frame::ProtocolError;
 use crate::key::KeyCode;
 
@@ -26,6 +27,9 @@ pub struct Challenge {
     pub hostname: String,
     /// 随机数（十六进制字符串），用于挑战响应，防止重放与明文密码传输
     pub nonce: String,
+    /// 被控端的传输加密设置（用于主控端提前展示/协商）
+    #[serde(default)]
+    pub encryption: EncryptionMode,
 }
 
 /// 客户端 -> 服务端：认证请求。
@@ -38,6 +42,12 @@ pub struct AuthRequest {
     /// 是否请求控制权（本期全部连接均为控制会话，字段预留）
     #[serde(default)]
     pub want_control: bool,
+    /// 主控端随机数（十六进制字符串），参与会话密钥派生
+    #[serde(default)]
+    pub client_nonce: String,
+    /// 主控端的传输加密设置
+    #[serde(default)]
+    pub encryption: EncryptionMode,
 }
 
 /// 认证失败原因。
@@ -54,6 +64,8 @@ pub enum AuthFail {
     NotLan,
     /// 协议版本不一致
     ProtocolMismatch,
+    /// 双方加密要求冲突（一方强制加密，另一方关闭）
+    EncryptionMismatch,
     /// 被控端内部错误（例如无法创建屏幕采集源）
     Internal,
 }
@@ -67,9 +79,28 @@ impl AuthFail {
             Self::Paused => "该设备已暂停接受远程控制",
             Self::NotLan => "仅允许局域网内设备连接",
             Self::ProtocolMismatch => "协议版本不一致，请使用相同版本的 RestDesk",
+            Self::EncryptionMismatch => "传输加密要求不一致：一方要求强制加密，另一方已关闭加密",
             Self::Internal => "被控端内部错误（例如无法采集屏幕）",
         }
     }
+}
+
+/// 单个显示器的信息（多显示器切换使用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisplayInfo {
+    /// 显示器序号（0 起，按虚拟桌面坐标排序）
+    pub index: u32,
+    /// 显示器名称（如 `\\.\DISPLAY1`）
+    #[serde(default)]
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// 左上角在虚拟桌面中的坐标（可为负）
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// 是否为主显示器
+    #[serde(default)]
+    pub primary: bool,
 }
 
 /// 认证通过后下发的会话信息。
@@ -83,6 +114,12 @@ pub struct SessionInfo {
     pub fps: u8,
     /// 当前 JPEG 质量（1-100）
     pub quality: u8,
+    /// 握手协商后当前使用的显示器序号
+    #[serde(default)]
+    pub display_index: u32,
+    /// 被控端全部显示器列表
+    #[serde(default)]
+    pub displays: Vec<DisplayInfo>,
 }
 
 /// 服务端 -> 客户端：认证结果。
@@ -93,15 +130,24 @@ pub struct AuthResult {
     pub reason: Option<AuthFail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<SessionInfo>,
+    /// 是否启用了帧级加密传输（握手完成后生效）
+    #[serde(default)]
+    pub encryption: bool,
 }
 
 impl AuthResult {
-    /// 构造成功结果。
+    /// 构造成功结果（未启用加密）。
     pub fn success(info: SessionInfo) -> Self {
+        Self::success_with_encryption(info, false)
+    }
+
+    /// 构造成功结果并指定是否启用加密。
+    pub fn success_with_encryption(info: SessionInfo, encryption: bool) -> Self {
         Self {
             ok: true,
             reason: None,
             info: Some(info),
+            encryption,
         }
     }
 
@@ -111,8 +157,119 @@ impl AuthResult {
             ok: false,
             reason: Some(reason),
             info: None,
+            encryption: false,
         }
     }
+}
+
+/// 双向：显示器切换请求 / 当前显示器信息。
+///
+/// 主控端请求时只需填 `index`；被控端回发时填充完整的当前显示器信息。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisplayMsg {
+    pub index: u32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+impl DisplayMsg {
+    /// 主控端发起切换请求。
+    pub fn request(index: u32) -> Self {
+        Self {
+            index,
+            ..Self::default()
+        }
+    }
+
+    /// 被控端回发当前显示器信息。
+    pub fn from_info(info: &DisplayInfo) -> Self {
+        Self {
+            index: info.index,
+            width: info.width,
+            height: info.height,
+            origin_x: info.origin_x,
+            origin_y: info.origin_y,
+            name: info.name.clone(),
+            primary: info.primary,
+        }
+    }
+
+    /// 转为显示器信息（仅当包含有效宽高时）。
+    pub fn to_info(&self) -> DisplayInfo {
+        DisplayInfo {
+            index: self.index,
+            name: self.name.clone(),
+            width: self.width,
+            height: self.height,
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            primary: self.primary,
+        }
+    }
+}
+
+/// 剪贴板图片负载头长度：`width(4,BE) + height(4,BE)`。
+pub const IMAGE_PAYLOAD_HEADER_LEN: usize = 8;
+
+/// 剪贴板图片负载只读视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePayloadData<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// PNG 图片数据
+    pub png: &'a [u8],
+}
+
+/// 拥有所有权的剪贴板图片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub png: Vec<u8>,
+}
+
+impl ImagePayloadData<'_> {
+    pub fn to_owned_image(&self) -> OwnedClipboardImage {
+        OwnedClipboardImage {
+            width: self.width,
+            height: self.height,
+            png: self.png.to_vec(),
+        }
+    }
+}
+
+/// 编码剪贴板图片负载：`width(4,BE) + height(4,BE) + PNG`。
+/// 宽高未知时允许传 0（平台层会按 PNG 实际尺寸处理）。
+pub fn encode_image_payload(width: u32, height: u32, png: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(IMAGE_PAYLOAD_HEADER_LEN + png.len());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(png);
+    out
+}
+
+/// 解析剪贴板图片负载。
+pub fn decode_image_payload(payload: &[u8]) -> Result<ImagePayloadData<'_>, ProtocolError> {
+    if payload.len() <= IMAGE_PAYLOAD_HEADER_LEN {
+        return Err(ProtocolError::InvalidImagePayload);
+    }
+    let width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let png = &payload[IMAGE_PAYLOAD_HEADER_LEN..];
+    if png.is_empty() {
+        return Err(ProtocolError::InvalidImagePayload);
+    }
+    Ok(ImagePayloadData { width, height, png })
 }
 
 /// 视频帧二进制负载头长度：
@@ -215,6 +372,15 @@ pub enum InputEvent {
     MouseWheel { delta: i32, x: i32, y: i32 },
     /// 键盘按键按下/抬起
     Key { code: KeyCode, pressed: bool },
+    /// Unicode 文本直传（绕过键盘布局与输入法，按 UTF-16 码元注入；用于中文/表情等）
+    Text { text: String },
+    /// 修饰键同步（主控端硬件键盘状态变化时发送，保证组合键与 Win/Meta 键可靠转发）
+    Modifiers {
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        meta: bool,
+    },
 }
 
 /// 双向：剪贴板文本。
@@ -253,15 +419,86 @@ pub struct QualityMsg {
     pub fps: u8,
     /// JPEG 质量（1-100）
     pub quality: u8,
+    /// 采集后缩放比例（百分比 25-100，100 表示原始分辨率）
+    #[serde(default = "default_quality_scale")]
+    pub scale: u8,
 }
 
-/// 双向：隐私屏开关。
+/// 默认缩放比例（100%）。
+pub fn default_quality_scale() -> u8 {
+    100
+}
+
+impl QualityMsg {
+    /// 构造画质参数。
+    pub fn new(fps: u8, quality: u8, scale: u8) -> Self {
+        Self { fps, quality, scale }
+    }
+
+    /// 规范化到协议允许范围（帧率 1..=60，质量 10..=95，缩放 25..=100）。
+    pub fn sanitized(&self) -> Self {
+        Self {
+            fps: self.fps.clamp(1, 60),
+            quality: self.quality.clamp(10, 95),
+            scale: if self.scale == 0 { 100 } else { self.scale.clamp(25, 100) },
+        }
+    }
+}
+
+/// 隐私屏实现方式（参照 RustDesk：自动优先抓屏排除）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyMode {
+    /// 自动：优先使用 Win10 2004+ 的抓屏排除（WDA_EXCLUDEFROMCAPTURE）
+    #[default]
+    Auto,
+    /// 强制使用抓屏排除（不支持则失败）
+    ExcludeFromCapture,
+}
+
+/// 双向：隐私屏开关与生效状态。
 ///
 /// 主控端发送 `enabled` 请求开启/关闭被控端的隐私屏（遮蔽被控端物理屏幕、但不出现在抓屏结果中）；
-/// 被控端应用后回发实际生效状态（例如系统不支持抓屏排除时回 `enabled=false`）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// 被控端应用后回发实际生效状态（`input_locked` 表示本机键鼠是否已被锁定，`message` 为说明）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrivacyMsg {
     pub enabled: bool,
+    /// 是否同时锁定被控端本机键盘鼠标（远程注入的输入不受影响；被控端可按 Ctrl+P 退出）
+    #[serde(default)]
+    pub lock_input: bool,
+    /// 隐私屏实现方式
+    #[serde(default)]
+    pub mode: PrivacyMode,
+    /// 被控端回发：本机键鼠实际是否已被锁定
+    #[serde(default)]
+    pub input_locked: bool,
+    /// 被控端回发：说明或失败原因
+    #[serde(default)]
+    pub message: String,
+}
+
+impl PrivacyMsg {
+    /// 主控端发起请求。
+    pub fn request(enabled: bool, lock_input: bool, mode: PrivacyMode) -> Self {
+        Self {
+            enabled,
+            lock_input,
+            mode,
+            input_locked: false,
+            message: String::new(),
+        }
+    }
+
+    /// 被控端回发生效状态。
+    pub fn state(enabled: bool, input_locked: bool, message: impl Into<String>) -> Self {
+        Self {
+            enabled,
+            lock_input: input_locked,
+            mode: PrivacyMode::Auto,
+            input_locked,
+            message: message.into(),
+        }
+    }
 }
 
 /// 文件块负载头长度：`id(4, BE)`。
@@ -292,24 +529,124 @@ pub fn decode_file_chunk(payload: &[u8]) -> Result<(u32, &[u8]), ProtocolError> 
 }
 
 /// 客户端 -> 服务端：发送文件前的元数据。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileOffer {
     /// 本次文件传输的编号（同一次会话内唯一）
     pub id: u32,
     /// 文件名（不含路径）
     pub name: String,
-    /// 文件字节数
+    /// 文件字节数（目录为 0）
     pub size: u64,
     /// 传输完成后是否把该文件放入被控端剪贴板（供被控端 Ctrl+V 粘贴）
     #[serde(default)]
     pub to_clipboard: bool,
+    /// 相对路径（支持文件夹递归传输，使用 `/` 分隔，如 `docs/sub/a.txt`）；
+    /// 为空时等同于 `name`
+    #[serde(default)]
+    pub relative_path: String,
+    /// 是否为目录（目录仅创建文件夹，不传数据）
+    #[serde(default)]
+    pub is_dir: bool,
+    /// 文件指纹（大小+修改时间+路径哈希），用于断点续传时确认是同一文件
+    #[serde(default)]
+    pub fingerprint: String,
+}
+
+impl FileOffer {
+    /// 构造普通文件传输描述（不含目录与续传指纹）。
+    pub fn new(id: u32, name: impl Into<String>, size: u64, to_clipboard: bool) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            size,
+            to_clipboard,
+            relative_path: String::new(),
+            is_dir: false,
+            fingerprint: String::new(),
+        }
+    }
+
+    /// 实际使用的相对路径：优先 `relative_path`，否则使用 `name`。
+    pub fn effective_relative_path(&self) -> &str {
+        if self.relative_path.is_empty() {
+            &self.name
+        } else {
+            &self.relative_path
+        }
+    }
 }
 
 /// 服务端 -> 客户端：是否接受本次文件传输。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileAccept {
     pub id: u32,
     pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 服务端已存在的临时文件字节数（断点续传起点），主控端从此偏移继续发送
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// 双向：取消正在进行的文件传输。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileCancel {
+    pub id: u32,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// 被控端剪贴板文件列表中的一项。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteFileEntry {
+    /// 相对名称（目录内文件使用 `/` 分隔）
+    pub name: String,
+    pub size: u64,
+}
+
+/// 服务端 -> 客户端：被控端剪贴板中出现文件列表（主控端可拉取同步）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteClipboardFiles {
+    /// 剪贴板文件批次号（每次变化递增）
+    #[serde(default)]
+    pub batch: u32,
+    pub files: Vec<RemoteFileEntry>,
+}
+
+/// 客户端 -> 服务端：请求下载被控端文件。
+///
+/// - `batch > 0`：按 [`RemoteClipboardFiles`] 批次中的 `index` 拉取；
+/// - `path = Some(...)`：按绝对路径下载（会话内“下载远端文件”）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FilePullRequest {
+    /// 下载任务编号（由主控端分配，用于 Chunk/Cancel 关联）
+    pub id: u32,
+    #[serde(default)]
+    pub batch: u32,
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 从被控端文件的哪个偏移开始传输（断点续传）
+    #[serde(default)]
+    pub offset: u64,
+    /// 下载完成后是否加入主控端剪贴板（远端剪贴板文件同步）
+    #[serde(default)]
+    pub to_clipboard: bool,
+}
+
+/// 服务端 -> 客户端：开始下载（成功时含文件大小与起始偏移）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadStart {
+    pub id: u32,
+    pub ok: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    /// 被控端实际采用的起始偏移（断点续传位置）
+    #[serde(default)]
+    pub offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -344,10 +681,17 @@ mod tests {
             device_id: "123456789".into(),
             hostname: "DESKTOP-ABC".into(),
             nonce: "0a0b".into(),
+            encryption: EncryptionMode::Preferred,
         };
         let bytes = encode_json(&msg).unwrap();
         let back: Challenge = decode_json(&bytes).unwrap();
         assert_eq!(back, msg);
+        // encryption 缺省时按“优先加密”解析，兼容旧报文
+        let legacy: Challenge = decode_json(
+            br#"{"protocol":1,"device_id":"1","hostname":"h","nonce":"n"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.encryption, EncryptionMode::Preferred);
     }
 
     #[test]
@@ -356,14 +700,20 @@ mod tests {
             client_name: "pc".into(),
             hmac: "abcd".into(),
             want_control: true,
+            client_nonce: "0f1e".into(),
+            encryption: EncryptionMode::Required,
         };
         let json = String::from_utf8(encode_json(&req).unwrap()).unwrap();
         assert!(json.contains("\"client_name\""));
         assert!(json.contains("\"hmac\""));
         assert!(json.contains("\"want_control\":true"));
-        // want_control 缺省时可反序列化
+        assert!(json.contains("\"client_nonce\":\"0f1e\""));
+        assert!(json.contains("\"encryption\":\"required\""));
+        // 旧字段缺省时可反序列化
         let back: AuthRequest = decode_json(br#"{"client_name":"a","hmac":"b"}"#).unwrap();
         assert!(!back.want_control);
+        assert_eq!(back.client_nonce, "");
+        assert_eq!(back.encryption, EncryptionMode::Preferred);
     }
 
     #[test]
@@ -375,11 +725,31 @@ mod tests {
             screen_height: 1080,
             fps: 15,
             quality: 70,
+            display_index: 0,
+            displays: vec![DisplayInfo {
+                index: 0,
+                name: r"\\.\DISPLAY1".into(),
+                width: 1920,
+                height: 1080,
+                origin_x: 0,
+                origin_y: 0,
+                primary: true,
+            }],
         };
         let ok = AuthResult::success(info.clone());
         assert!(ok.ok && ok.reason.is_none() && ok.info.as_ref() == Some(&info));
+        assert!(!ok.encryption);
+        let enc = AuthResult::success_with_encryption(info.clone(), true);
+        assert!(enc.encryption);
         let json = String::from_utf8(encode_json(&ok).unwrap()).unwrap();
         assert!(!json.contains("reason"));
+        // 旧报文缺省 encryption=false，display 字段也有默认值
+        let legacy: SessionInfo = decode_json(
+            br#"{"device_id":"1","hostname":"h","screen_width":10,"screen_height":20,"fps":15,"quality":70}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.display_index, 0);
+        assert!(legacy.displays.is_empty());
 
         let fail = AuthResult::failure(AuthFail::BadPassword);
         assert!(!fail.ok && fail.info.is_none());
@@ -397,6 +767,7 @@ mod tests {
             AuthFail::Paused,
             AuthFail::NotLan,
             AuthFail::ProtocolMismatch,
+            AuthFail::EncryptionMismatch,
             AuthFail::Internal,
         ] {
             assert!(!r.zh_message().is_empty());
@@ -477,6 +848,15 @@ mod tests {
                 code: KeyCode::ArrowLeft,
                 pressed: true,
             },
+            InputEvent::Text {
+                text: "你好，RestDesk 😀".into(),
+            },
+            InputEvent::Modifiers {
+                ctrl: false,
+                shift: true,
+                alt: false,
+                meta: true,
+            },
         ];
         for ev in events {
             let bytes = encode_json(&ev).unwrap();
@@ -524,9 +904,17 @@ mod tests {
         let back: ByeMsg = decode_json(b"{}").unwrap();
         assert_eq!(back.reason, "");
 
-        let q = QualityMsg { fps: 20, quality: 80 };
+        let q = QualityMsg::new(20, 80, 75);
         let back: QualityMsg = decode_json(&encode_json(&q).unwrap()).unwrap();
         assert_eq!(back, q);
+        assert_eq!(q.sanitized(), q);
+        // scale 缺省为 100，兼容旧报文
+        let legacy: QualityMsg = decode_json(br#"{"fps":10,"quality":60}"#).unwrap();
+        assert_eq!(legacy.scale, 100);
+        // 越界参数被规范化
+        let bad = QualityMsg::new(0, 200, 5).sanitized();
+        assert_eq!((bad.fps, bad.quality, bad.scale), (1, 95, 25));
+        assert_eq!(QualityMsg::new(200, 0, 0).sanitized(), QualityMsg::new(60, 10, 100));
     }
 
     #[test]
@@ -537,38 +925,58 @@ mod tests {
 
     #[test]
     fn 隐私屏与文件传输消息_json_往返() {
-        let p = PrivacyMsg { enabled: true };
+        let p = PrivacyMsg::request(true, true, PrivacyMode::ExcludeFromCapture);
         let back: PrivacyMsg = decode_json(&encode_json(&p).unwrap()).unwrap();
         assert_eq!(back, p);
+        assert!(back.lock_input);
+        // 旧报文只含 enabled 时其余字段取默认值
+        let legacy: PrivacyMsg = decode_json(br#"{"enabled":true}"#).unwrap();
+        assert!(!legacy.lock_input);
+        assert_eq!(legacy.mode, PrivacyMode::Auto);
+        let st = PrivacyMsg::state(true, true, "已开启");
+        assert!(st.enabled && st.input_locked && st.message == "已开启");
 
         let offer = FileOffer {
             id: 7,
             name: "年度报告.docx".into(),
             size: 1_234_567_890,
             to_clipboard: true,
+            relative_path: "报告/年度报告.docx".into(),
+            is_dir: false,
+            fingerprint: "abc123".into(),
         };
         let json = String::from_utf8(encode_json(&offer).unwrap()).unwrap();
         assert!(json.contains("\"to_clipboard\":true"));
+        assert!(json.contains("\"relative_path\":\"报告/年度报告.docx\""));
         let back: FileOffer = decode_json(json.as_bytes()).unwrap();
         assert_eq!(back, offer);
-        // to_clipboard 缺省为 false，兼容旧报文
+        // 旧报文缺省字段兼容
         let back: FileOffer = decode_json(br#"{"id":1,"name":"a.txt","size":3}"#).unwrap();
         assert!(!back.to_clipboard);
+        assert!(!back.is_dir);
+        assert!(back.relative_path.is_empty());
+        assert!(back.fingerprint.is_empty());
+        assert_eq!(back.effective_relative_path(), "a.txt");
+        assert_eq!(FileOffer::new(1, "x.bin", 9, false).effective_relative_path(), "x.bin");
 
         let accept = FileAccept {
             id: 7,
             accepted: true,
             reason: None,
+            offset: 4096,
         };
         let json = String::from_utf8(encode_json(&accept).unwrap()).unwrap();
         assert!(!json.contains("reason"));
         let back: FileAccept = decode_json(json.as_bytes()).unwrap();
         assert_eq!(back, accept);
+        let legacy: FileAccept = decode_json(br#"{"id":1,"accepted":true}"#).unwrap();
+        assert_eq!(legacy.offset, 0);
 
         let reject = FileAccept {
             id: 7,
             accepted: false,
             reason: Some("已有文件正在传输".into()),
+            offset: 0,
         };
         assert_eq!(decode_json::<FileAccept>(&encode_json(&reject).unwrap()).unwrap(), reject);
 
@@ -616,5 +1024,122 @@ mod tests {
         // 恰好等于上限可通过
         let max = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA]);
         assert_eq!(decode_file_chunk(&max).unwrap().1.len(), MAX_FILE_CHUNK_DATA);
+    }
+
+    #[test]
+    fn 多显示器与图片负载编解码() {
+        let info = DisplayInfo {
+            index: 1,
+            name: r"\\.\DISPLAY2".into(),
+            width: 2560,
+            height: 1440,
+            origin_x: -1920,
+            origin_y: 0,
+            primary: false,
+        };
+        let msg = DisplayMsg::from_info(&info);
+        assert_eq!(msg.to_info(), info);
+        let back: DisplayMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+        let req = DisplayMsg::request(2);
+        assert_eq!(req.width, 0);
+        let back: DisplayMsg = decode_json(&encode_json(&req).unwrap()).unwrap();
+        assert_eq!(back, req);
+
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        let payload = encode_image_payload(1920, 1080, &png);
+        assert_eq!(&payload[..8], &[0, 0, 7, 0x80, 0, 0, 4, 0x38]);
+        let data = decode_image_payload(&payload).unwrap();
+        assert_eq!((data.width, data.height, data.png), (1920, 1080, &png[..]));
+        let owned = data.to_owned_image();
+        assert_eq!(owned.png, png);
+        assert_eq!(decode_image_payload(&[]), Err(ProtocolError::InvalidImagePayload));
+        assert_eq!(
+            decode_image_payload(&encode_image_payload(0, 0, &[])),
+            Err(ProtocolError::InvalidImagePayload)
+        );
+        assert!(decode_image_payload(&encode_image_payload(0, 0, &[1, 2])).is_ok());
+    }
+
+    #[test]
+    fn 双向文件与远端剪贴板消息_json_往返() {
+        let cancel = FileCancel {
+            id: 5,
+            reason: "用户取消".into(),
+        };
+        assert_eq!(
+            decode_json::<FileCancel>(&encode_json(&cancel).unwrap()).unwrap(),
+            cancel
+        );
+        let legacy: FileCancel = decode_json(b"{\"id\":9}").unwrap();
+        assert_eq!(legacy.id, 9);
+        assert!(legacy.reason.is_empty());
+
+        let remote = RemoteClipboardFiles {
+            batch: 3,
+            files: vec![
+                RemoteFileEntry {
+                    name: "a.txt".into(),
+                    size: 10,
+                },
+                RemoteFileEntry {
+                    name: "dir/b.bin".into(),
+                    size: 20,
+                },
+            ],
+        };
+        assert_eq!(
+            decode_json::<RemoteClipboardFiles>(&encode_json(&remote).unwrap()).unwrap(),
+            remote
+        );
+        let legacy: RemoteClipboardFiles = decode_json(br#"{"files":[]}"#).unwrap();
+        assert_eq!(legacy.batch, 0);
+
+        let pull = FilePullRequest {
+            id: 11,
+            batch: 3,
+            index: 1,
+            path: None,
+            offset: 512,
+            to_clipboard: true,
+        };
+        assert_eq!(
+            decode_json::<FilePullRequest>(&encode_json(&pull).unwrap()).unwrap(),
+            pull
+        );
+        let by_path: FilePullRequest = decode_json(
+            br#"{"id":2,"path":"C:/a.txt","offset":0}"#,
+        )
+        .unwrap();
+        assert_eq!(by_path.path.as_deref(), Some("C:/a.txt"));
+        assert_eq!(by_path.batch, 0);
+        assert!(!by_path.to_clipboard);
+
+        let start = DownloadStart {
+            id: 11,
+            ok: true,
+            name: "dir/b.bin".into(),
+            size: 2048,
+            offset: 512,
+            reason: None,
+        };
+        let json = String::from_utf8(encode_json(&start).unwrap()).unwrap();
+        assert!(!json.contains("reason"));
+        assert_eq!(
+            decode_json::<DownloadStart>(json.as_bytes()).unwrap(),
+            start
+        );
+        let failed = DownloadStart {
+            id: 11,
+            ok: false,
+            name: String::new(),
+            size: 0,
+            offset: 0,
+            reason: Some("文件不存在".into()),
+        };
+        assert_eq!(
+            decode_json::<DownloadStart>(&encode_json(&failed).unwrap()).unwrap(),
+            failed
+        );
     }
 }

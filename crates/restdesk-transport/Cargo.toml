@@ -11,3 +11,4 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 if-addrs.workspace = true
+chacha20poly1305 = "0.10"

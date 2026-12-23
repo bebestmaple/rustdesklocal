@@ -62,6 +62,18 @@ pub enum FrameKind {
     FileResult = 16,
     /// 客户端 -> 服务端：把本轮已接收的文件写入被控端剪贴板（空负载），用于“复制文件 → 远端粘贴”
     ClipboardFiles = 17,
+    /// 双向：多显示器切换请求/当前显示器信息
+    Display = 18,
+    /// 双向：剪贴板图片（二进制：`width(4,BE)+height(4,BE)+PNG`）
+    ClipboardImage = 19,
+    /// 双向：取消正在进行的文件传输
+    FileCancel = 20,
+    /// 客户端 -> 服务端：请求下载被控端文件（远端剪贴板文件或指定路径）
+    FilePull = 21,
+    /// 服务端 -> 客户端：下载开始确认（含大小与断点偏移）
+    DownloadStart = 22,
+    /// 服务端 -> 客户端：被控端剪贴板中出现了文件列表（可用于拉取）
+    ClipboardRemoteFiles = 23,
 }
 
 impl FrameKind {
@@ -85,6 +97,12 @@ impl FrameKind {
             15 => Some(Self::FileDone),
             16 => Some(Self::FileResult),
             17 => Some(Self::ClipboardFiles),
+            18 => Some(Self::Display),
+            19 => Some(Self::ClipboardImage),
+            20 => Some(Self::FileCancel),
+            21 => Some(Self::FilePull),
+            22 => Some(Self::DownloadStart),
+            23 => Some(Self::ClipboardRemoteFiles),
             _ => None,
         }
     }
@@ -114,6 +132,8 @@ pub enum ProtocolError {
     InvalidVideoPayload,
     /// 文件块负载不完整或格式错误
     InvalidFileChunk,
+    /// 剪贴板图片负载格式不正确
+    InvalidImagePayload,
     /// 设备码格式不正确
     InvalidDeviceId(String),
 }
@@ -129,6 +149,7 @@ impl fmt::Display for ProtocolError {
             Self::InvalidHex => write!(f, "非法的小写十六进制字符串"),
             Self::InvalidVideoPayload => write!(f, "视频帧负载不完整或格式错误"),
             Self::InvalidFileChunk => write!(f, "文件块负载不完整或格式错误"),
+            Self::InvalidImagePayload => write!(f, "剪贴板图片负载不完整或格式错误"),
             Self::InvalidDeviceId(s) => write!(f, "设备码格式不正确: {s}"),
         }
     }
@@ -245,11 +266,17 @@ mod tests {
             FrameKind::FileDone,
             FrameKind::FileResult,
             FrameKind::ClipboardFiles,
+            FrameKind::Display,
+            FrameKind::ClipboardImage,
+            FrameKind::FileCancel,
+            FrameKind::FilePull,
+            FrameKind::DownloadStart,
+            FrameKind::ClipboardRemoteFiles,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(18), None);
+        assert_eq!(FrameKind::from_u8(24), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 
@@ -365,6 +392,7 @@ mod tests {
             ProtocolError::InvalidHex,
             ProtocolError::InvalidVideoPayload,
             ProtocolError::InvalidFileChunk,
+            ProtocolError::InvalidImagePayload,
             ProtocolError::InvalidDeviceId("x".into()),
         ];
         for e in errs {

@@ -1,34 +1,45 @@
-//! 单个被控会话：握手认证 -> 创建采集/输入/剪贴板/隐私屏 -> 推流线程 + 剪贴板线程 + 读循环。
+//! 单个被控会话：握手认证（含加密协商）-> 创建采集/输入/剪贴板/隐私屏 -> 推流线程 +
+//! 剪贴板线程 + 隐私屏监视线程 + 读循环。
 //!
 //! 线程模型（每个已认证会话）：
-//! - 当前线程：读循环，处理 Input / Ping / Clipboard / Quality / Privacy / FileOffer / FileChunk /
-//!   FileDone / ClipboardFiles / Bye
-//! - `restdesk-host-stream`：屏幕采集 -> JPEG 编码 -> 写入 VideoFrame（画面无变化时跳过）
-//! - `restdesk-host-clip`：轮询本机剪贴板变化并推送给主控端
+//! - 当前线程：读循环，处理 Input / Ping / Clipboard / ClipboardImage / Quality / Privacy /
+//!   Display / FileOffer / FileChunk / FileDone / FileCancel / FilePull / ClipboardFiles / Bye
+//! - `restdesk-host-stream`：屏幕采集（支持多显示器切换与缩放）-> JPEG 编码 -> 写入 VideoFrame
+//! - `restdesk-host-clip`：轮询本机剪贴板（文件 > 图片 > 文本）并推送给主控端
+//! - `restdesk-host-privacy`：监视本机 Ctrl+P 解除隐私屏并回发状态
+//! - 下载线程：按 `FilePull` 请求把被控端文件分块发给主控端
 //!
 //! 所有写操作通过 `Arc<Mutex<Conn>>` 串行化（推流帧最大，控制消息很小，锁竞争可忽略）。
 
-use std::io;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use restdesk_platform::{ClipboardAccess, ScreenFrame, ScreenSource};
+use restdesk_platform::{
+    ClipboardAccess, PrivacyOptions, PrivacyShield, ScreenFrame, ScreenSource,
+};
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, verify_hmac};
+use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, FileAccept, FileDone,
-    FileOffer, FileResult, InputEvent, PingMsg, PongMsg, PrivacyMsg, QualityMsg, SessionInfo,
-    decode_file_chunk, decode_json, encode_json, encode_video_payload,
+    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo, DisplayMsg,
+    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
+    InputEvent, PingMsg, PongMsg, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
+    SessionInfo, decode_file_chunk, decode_image_payload, decode_json, encode_file_chunk,
+    encode_image_payload, encode_json, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_transport::Conn;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::encode::encode_jpeg;
+use crate::encode::{downscale_rgb, encode_jpeg};
 use crate::file_rx::FileReceiver;
 use crate::service::{ActiveClient, HostBackend, HostState};
 
@@ -40,14 +51,23 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 剪贴板轮询间隔。
 const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
+/// 隐私屏状态监视线程的轮询间隔。
+const PRIVACY_POLL: Duration = Duration::from_millis(200);
 /// 画面无变化时的最小休眠切片。
 const IDLE_SLICE: Duration = Duration::from_millis(20);
+/// 下载时单块最大字节数（与协议文件块上限一致）。
+const DOWNLOAD_CHUNK: usize = 128 * 1024;
+/// 被控端剪贴板最多广播的文件条目数（防止超大目录拖垮界面）。
+const MAX_REMOTE_FILES: usize = 2000;
+/// 保留的远端剪贴板文件批次数。
+const MAX_REMOTE_BATCHES: usize = 8;
 
 /// 会话内可动态调整的推流参数（由主控端 Quality 消息更新）。
 #[derive(Debug)]
 struct StreamControl {
     fps: AtomicU8,
     quality: AtomicU8,
+    scale: AtomicU8,
 }
 
 impl StreamControl {
@@ -55,7 +75,52 @@ impl StreamControl {
         Self {
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
+            scale: AtomicU8::new(100),
         }
+    }
+
+    /// 应用规范化的画质参数。
+    fn apply(&self, q: &QualityMsg) {
+        let q = q.sanitized();
+        self.fps.store(q.fps, Ordering::Relaxed);
+        self.quality.store(q.quality, Ordering::Relaxed);
+        self.scale.store(q.scale, Ordering::Relaxed);
+    }
+}
+
+/// 当前显示器采集源插槽（支持会话中切换显示器，代数用于通知推流线程重置去重状态）。
+struct ScreenSlot {
+    screen: Box<dyn ScreenSource>,
+    generation: u64,
+}
+
+/// 远端剪贴板文件批次表（按批次号保存可供下载的本地绝对路径）。
+#[derive(Default)]
+struct RemoteBatches {
+    next_batch: u32,
+    batches: HashMap<u32, Vec<PathBuf>>,
+}
+
+impl RemoteBatches {
+    /// 登记一批远端剪贴板文件，返回新批次号。
+    fn register(&mut self, paths: Vec<PathBuf>) -> u32 {
+        self.next_batch = self.next_batch.wrapping_add(1);
+        if self.next_batch == 0 {
+            self.next_batch = 1;
+        }
+        let batch = self.next_batch;
+        self.batches.insert(batch, paths);
+        while self.batches.len() > MAX_REMOTE_BATCHES {
+            if let Some(oldest) = self.batches.keys().min().copied() {
+                self.batches.remove(&oldest);
+            }
+        }
+        batch
+    }
+
+    /// 清空所有批次（剪贴板不再是文件列表时调用）。
+    fn clear(&mut self) {
+        self.batches.clear();
     }
 }
 
@@ -75,18 +140,20 @@ pub fn handle_connection(
         return;
     }
 
-    // ---- 2. 握手：下发挑战，等待认证请求 ----
+    // ---- 2. 握手：下发挑战（携带被控端加密设置），等待认证请求 ----
     if let Err(e) = conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT)) {
         log::warn!("设置握手读超时失败: {e}");
         conn.shutdown();
         return;
     }
+    let host_encryption = state.encryption();
     let nonce = random_hex(NONCE_BYTES);
     let challenge = Challenge {
         protocol: PROTOCOL_VERSION,
         device_id: state.device_id.clone(),
         hostname: state.hostname.clone(),
         nonce: nonce.clone(),
+        encryption: host_encryption,
     };
     if write_json(&mut conn, FrameKind::Challenge, &challenge).is_err() {
         conn.shutdown();
@@ -120,6 +187,21 @@ pub fn handle_connection(
         reject(&mut conn, AuthFail::BadPassword);
         return;
     }
+
+    // ---- 3.5 传输加密协商与密钥派生（密码校验通过后才处理，避免向暴力破解者泄露策略差异） ----
+    let encrypted = match negotiate_encryption(host_encryption, req.encryption) {
+        Ok(v) => v,
+        Err(_) => {
+            log::warn!("来自 {peer} 的加密要求冲突，拒绝连接");
+            reject(&mut conn, AuthFail::EncryptionMismatch);
+            return;
+        }
+    };
+    if encrypted && req.client_nonce.trim().is_empty() {
+        log::warn!("来自 {peer} 请求加密但缺少 client_nonce，拒绝连接");
+        reject(&mut conn, AuthFail::EncryptionMismatch);
+        return;
+    }
     auth_guard.record_success(ip);
 
     // ---- 4. 占位控制会话（同时只允许一个主控端） ----
@@ -130,21 +212,58 @@ pub fn handle_connection(
         return;
     };
 
-    // ---- 5. 创建屏幕采集源并回复认证成功 ----
-    let screen = match backend.create_screen() {
+    // ---- 5. 枚举显示器并创建当前显示器采集源 ----
+    let mut displays = backend.list_displays();
+    if displays.is_empty() {
+        // 后端未实现多显示器枚举时回退为单显示器
+        match backend.create_screen() {
+            Ok(s) => {
+                let (w, h) = s.dimensions();
+                displays.push(DisplayInfo {
+                    index: 0,
+                    name: "显示器 1".to_string(),
+                    width: w,
+                    height: h,
+                    origin_x: 0,
+                    origin_y: 0,
+                    primary: true,
+                });
+            }
+            Err(e) => {
+                log::error!("创建屏幕采集源失败: {e}");
+                reject(&mut conn, AuthFail::Internal);
+                return;
+            }
+        }
+    }
+    displays.sort_by_key(|d| (d.origin_x, d.origin_y, d.index));
+    let Some(cur_display) = displays.iter().find(|d| d.primary).or_else(|| displays.first()).cloned()
+    else {
+        log::error!("没有可用的显示器");
+        reject(&mut conn, AuthFail::Internal);
+        return;
+    };
+    let display_index = cur_display.index;
+    let screen = match backend.create_screen_for(display_index) {
         Ok(s) => s,
         Err(e) => {
-            log::error!("创建屏幕采集源失败: {e}");
+            log::error!("创建显示器采集源失败: {e}");
             reject(&mut conn, AuthFail::Internal);
             return;
         }
     };
     let (sw, sh) = screen.dimensions();
-    if sw == 0 || sh == 0 {
+    if sw == 0 || sh == 0 || cur_display.width == 0 || cur_display.height == 0 {
         log::error!("屏幕尺寸无效: {sw}x{sh}");
         reject(&mut conn, AuthFail::Internal);
         return;
     }
+    // 以实际采集源尺寸修正显示器信息，保证主控端坐标映射一致
+    let cur_display = DisplayInfo {
+        width: sw,
+        height: sh,
+        ..cur_display
+    };
     let ctl = Arc::new(StreamControl::new(state.fps(), state.quality()));
     let info = SessionInfo {
         device_id: state.device_id.clone(),
@@ -153,47 +272,86 @@ pub fn handle_connection(
         screen_height: sh,
         fps: ctl.fps.load(Ordering::Relaxed),
         quality: ctl.quality.load(Ordering::Relaxed),
+        display_index,
+        displays: displays.clone(),
     };
-    if write_json(&mut conn, FrameKind::AuthResult, &AuthResult::success(info)).is_err() {
+
+    // ---- 5.5 回复认证成功（明文帧），随后按协商结果启用双向帧级加密 ----
+    // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
+    let client_info = session_guard.client();
+    client_info.set_encrypted(encrypted);
+    if write_json(
+        &mut conn,
+        FrameKind::AuthResult,
+        &AuthResult::success_with_encryption(info, encrypted),
+    )
+    .is_err()
+    {
         conn.shutdown();
         return;
     }
-    let client_info = session_guard.client();
     log::info!(
-        "主控端 {}（{peer}）认证通过，屏幕 {sw}x{sh}，开始远程会话",
-        client_info.name
+        "主控端 {}（{peer}）认证通过，屏幕 {sw}x{sh}（{} 台显示器），加密={}，开始远程会话",
+        client_info.name,
+        displays.len(),
+        if encrypted { "开启" } else { "关闭" }
     );
 
     // ---- 6. 准备写端与共享状态 ----
-    let writer = match conn.try_clone() {
-        Ok(c) => {
-            let _ = c.set_write_timeout(Some(WRITE_TIMEOUT));
-            Arc::new(Mutex::new(c))
-        }
+    let mut writer_conn = match conn.try_clone() {
+        Ok(c) => c,
         Err(e) => {
             log::error!("克隆连接句柄失败: {e}");
             return;
         }
     };
+    let _ = writer_conn.set_write_timeout(Some(WRITE_TIMEOUT));
+    if encrypted {
+        let (c2h, h2c) = derive_session_keys(&password, &nonce, req.client_nonce.trim());
+        conn.set_recv_cipher(&c2h);
+        writer_conn.set_send_cipher(&h2c);
+    }
+    let writer = Arc::new(Mutex::new(writer_conn));
     // 会话期间读超时放宽到空闲超时；主控端每 2 秒一次的 Ping 会持续刷新
     let _ = conn.set_read_timeout(Some(SESSION_IDLE_TIMEOUT));
 
-    let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> = Arc::new(Mutex::new(backend.create_clipboard()));
-    // 以当前剪贴板内容作为基准，避免一连上就把旧内容推给主控端
-    let last_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(lock_clip(&clipboard).get_text()));
+    let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> =
+        Arc::new(Mutex::new(backend.create_clipboard()));
+    // 以当前剪贴板内容作为基准，避免一连上就把旧内容推给主控端；
+    // 同时记录序列号并在子线程中沿用，避免“取基准后到线程启动前”的剪贴板变化被漏掉
+    let (initial_seq, initial_files, initial_image, initial_text) = {
+        let mut cb = lock_clip(&clipboard);
+        (
+            cb.sequence_number(),
+            cb.get_files(),
+            cb.get_image_png(),
+            cb.get_text(),
+        )
+    };
+    let last_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_text));
+    let last_image: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(
+        initial_image.as_deref().map(content_hash),
+    ));
+    let last_files_sig: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(if initial_files.is_empty() {
+        None
+    } else {
+        Some(files_signature(&initial_files))
+    }));
+    let remote_batches: Arc<Mutex<RemoteBatches>> = Arc::new(Mutex::new(RemoteBatches::default()));
     let stop = Arc::new(AtomicBool::new(false));
 
-    // ---- 7. 启动推流线程与剪贴板线程 ----
+    // ---- 7. 启动推流线程、剪贴板线程与隐私屏监视线程 ----
+    let screen_slot = Arc::new(Mutex::new(ScreenSlot { screen, generation: 0 }));
     let producer = {
         let writer = Arc::clone(&writer);
         let ctl = Arc::clone(&ctl);
         let stop = Arc::clone(&stop);
+        let screen_slot = Arc::clone(&screen_slot);
         let client_info = client_info.clone();
         thread::Builder::new()
             .name("restdesk-host-stream".to_string())
             .spawn(move || {
-                let mut screen = screen;
-                stream_loop(screen.as_mut(), &writer, &ctl, &stop, &client_info);
+                stream_loop(&screen_slot, &writer, &ctl, &stop, &client_info);
             })
     };
     let clip_thread = {
@@ -201,19 +359,52 @@ pub fn handle_connection(
         let stop = Arc::clone(&stop);
         let clipboard = Arc::clone(&clipboard);
         let last_clip = Arc::clone(&last_clip);
+        let last_image = Arc::clone(&last_image);
+        let last_files_sig = Arc::clone(&last_files_sig);
+        let remote_batches = Arc::clone(&remote_batches);
         thread::Builder::new()
             .name("restdesk-host-clip".to_string())
             .spawn(move || {
-                clipboard_loop(&clipboard, &writer, &last_clip, &stop);
+                clipboard_loop(
+                    &clipboard,
+                    &writer,
+                    initial_seq,
+                    &last_clip,
+                    &last_image,
+                    &last_files_sig,
+                    &remote_batches,
+                    &stop,
+                );
             })
     };
 
     // ---- 8. 读循环（当前线程）----
     let mut input_sink = backend.create_input();
-    // 隐私屏遮罩与文件接收器随会话创建，会话结束时随作用域析构自动关闭遮罩/清理临时文件
-    let mut privacy = backend.create_privacy();
+    input_sink.set_viewport(
+        cur_display.origin_x,
+        cur_display.origin_y,
+        cur_display.width,
+        cur_display.height,
+    );
+    let privacy: Arc<Mutex<Box<dyn PrivacyShield>>> =
+        Arc::new(Mutex::new(backend.create_privacy()));
+    let privacy_monitor = {
+        let privacy = Arc::clone(&privacy);
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        let client_info = client_info.clone();
+        thread::Builder::new()
+            .name("restdesk-host-privacy".to_string())
+            .spawn(move || {
+                privacy_monitor_loop(&privacy, &writer, &stop, &client_info);
+            })
+    };
     let mut file_rx = FileReceiver::new(state.receive_dir().to_path_buf());
+    let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut current_display = cur_display.clone();
+    let mut current_index = display_index;
     let mut bye_reason = String::new();
+
     loop {
         match conn.read_frame() {
             Ok((kind, payload)) => match kind {
@@ -238,45 +429,156 @@ pub fn handle_connection(
                         let ok = lock_clip(&clipboard).set_text(&msg.text);
                         if ok {
                             *lock_mutex(&last_clip) = Some(msg.text);
+                            *lock_mutex(&last_image) = None;
+                            *lock_mutex(&last_files_sig) = None;
+                            lock_mutex(&remote_batches).clear();
                         }
                     }
                 }
+                FrameKind::ClipboardImage => match decode_image_payload(&payload) {
+                    Ok(img) => {
+                        let png = img.png.to_vec();
+                        let (w, h) = (img.width, img.height);
+                        let ok = lock_clip(&clipboard).set_image_png(&png);
+                        if ok {
+                            *lock_mutex(&last_image) = Some(content_hash(&png));
+                            *lock_mutex(&last_clip) = None;
+                            *lock_mutex(&last_files_sig) = None;
+                            lock_mutex(&remote_batches).clear();
+                            log::debug!("已写入主控端同步的剪贴板图片（{w}x{h}）");
+                        } else {
+                            log::warn!("写入剪贴板图片失败");
+                        }
+                    }
+                    Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
+                },
                 FrameKind::Quality => {
                     if let Ok(q) = decode_json::<QualityMsg>(&payload) {
-                        ctl.fps.store(q.fps.clamp(1, 60), Ordering::Relaxed);
-                        ctl.quality.store(q.quality.clamp(10, 95), Ordering::Relaxed);
+                        ctl.apply(&q);
                     }
                 }
                 FrameKind::Privacy => {
                     if let Ok(msg) = decode_json::<PrivacyMsg>(&payload) {
-                        // 请求开启但系统不支持时保持关闭，并把实际生效状态回发给主控端
-                        let actual = match privacy.set_enabled(msg.enabled) {
-                            Ok(()) => msg.enabled,
+                        let options = PrivacyOptions {
+                            lock_input: msg.lock_input,
+                            mode: msg.mode,
+                        };
+                        let (enabled, locked, message) = match lock_privacy(&privacy)
+                            .set_options(msg.enabled, &options)
+                        {
+                            Ok(report) => (report.enabled, report.input_locked, report.message),
                             Err(e) => {
                                 log::warn!("切换隐私屏失败: {e}");
-                                false
+                                // 开启失败时确保遮罩处于关闭状态
+                                let _ = lock_privacy(&privacy).set_enabled(false);
+                                (
+                                    false,
+                                    false,
+                                    format!("开启隐私屏失败: {e}"),
+                                )
                             }
                         };
-                        client_info.set_privacy(actual);
-                        if actual != msg.enabled {
-                            // 确保遮罩处于关闭状态
-                            let _ = privacy.set_enabled(false);
-                        }
-                        log::info!("隐私屏{}", if actual { "已开启" } else { "已关闭" });
-                        if let Ok(bytes) = encode_json(&PrivacyMsg { enabled: actual }) {
+                        client_info.set_privacy(enabled);
+                        client_info.set_privacy_locked(locked);
+                        log::info!(
+                            "隐私屏{}（锁定键鼠={}）：{}",
+                            if enabled { "已开启" } else { "已关闭" },
+                            locked,
+                            message
+                        );
+                        let resp = PrivacyMsg {
+                            enabled,
+                            lock_input: locked,
+                            mode: msg.mode,
+                            input_locked: locked,
+                            message,
+                        };
+                        if let Ok(bytes) = encode_json(&resp) {
                             let _ = write_locked(&writer, FrameKind::Privacy, &bytes);
+                        }
+                    }
+                }
+                FrameKind::Display => {
+                    if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
+                        let target = displays.iter().find(|d| d.index == req.index).cloned();
+                        let reply_info = match target {
+                            Some(info) if info.index != current_index => {
+                                match backend.create_screen_for(info.index) {
+                                    Ok(new_screen) => {
+                                        let (w, h) = new_screen.dimensions();
+                                        if w == 0 || h == 0 {
+                                            log::warn!("显示器 {} 尺寸无效", info.index);
+                                            DisplayMsg::from_info(&current_display)
+                                        } else {
+                                            {
+                                                let mut slot = lock_mutex(&screen_slot);
+                                                slot.screen = new_screen;
+                                                slot.generation = slot.generation.wrapping_add(1);
+                                            }
+                                            let info = DisplayInfo {
+                                                width: w,
+                                                height: h,
+                                                ..info
+                                            };
+                                            input_sink.set_viewport(
+                                                info.origin_x,
+                                                info.origin_y,
+                                                info.width,
+                                                info.height,
+                                            );
+                                            log::info!(
+                                                "切换显示器到 {}（{}x{}）",
+                                                info.index,
+                                                info.width,
+                                                info.height
+                                            );
+                                            current_index = info.index;
+                                            current_display = info.clone();
+                                            DisplayMsg::from_info(&info)
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("切换显示器失败: {e}");
+                                        DisplayMsg::from_info(&current_display)
+                                    }
+                                }
+                            }
+                            _ => DisplayMsg::from_info(&current_display),
+                        };
+                        if let Ok(bytes) = encode_json(&reply_info) {
+                            let _ = write_locked(&writer, FrameKind::Display, &bytes);
                         }
                     }
                 }
                 FrameKind::FileOffer => {
                     if let Ok(offer) = decode_json::<FileOffer>(&payload) {
-                        let accept = match file_rx.offer(offer.id, &offer.name, offer.size, offer.to_clipboard) {
-                            Ok(()) => {
-                                log::info!("开始接收文件: {}（{} 字节）", offer.name, offer.size);
+                        let fp = if offer.fingerprint.is_empty() {
+                            None
+                        } else {
+                            Some(offer.fingerprint.as_str())
+                        };
+                        let accept = match file_rx.offer_resumable(
+                            offer.id,
+                            &offer.name,
+                            offer.size,
+                            offer.to_clipboard,
+                            offer.effective_relative_path(),
+                            offer.is_dir,
+                            fp,
+                            u64::MAX,
+                        ) {
+                            Ok(offset) => {
+                                log::info!(
+                                    "开始接收{}: {}（{} 字节，续传偏移 {offset}）",
+                                    if offer.is_dir { "目录" } else { "文件" },
+                                    offer.effective_relative_path(),
+                                    offer.size
+                                );
                                 FileAccept {
                                     id: offer.id,
                                     accepted: true,
                                     reason: None,
+                                    offset,
                                 }
                             }
                             Err(reason) => {
@@ -285,6 +587,7 @@ pub fn handle_connection(
                                     id: offer.id,
                                     accepted: false,
                                     reason: Some(reason),
+                                    offset: 0,
                                 }
                             }
                         };
@@ -343,6 +646,15 @@ pub fn handle_connection(
                         }
                     }
                 }
+                FrameKind::FileCancel => {
+                    if let Ok(cancel) = decode_json::<FileCancel>(&payload) {
+                        if file_rx.cancel(cancel.id) {
+                            log::info!("主控端取消了文件传输（id={}）", cancel.id);
+                        }
+                        // 同时尝试取消下载任务（若该编号正在下载）
+                        lock_mutex(&cancelled_downloads).insert(cancel.id);
+                    }
+                }
                 FrameKind::ClipboardFiles => {
                     // 把本轮接收完成且要求放入剪贴板的文件写入被控端剪贴板，供本地 Ctrl+V 粘贴
                     let paths = file_rx.take_clipboard_files();
@@ -350,10 +662,24 @@ pub fn handle_connection(
                         let ok = lock_clip(&clipboard).set_files(&paths);
                         if ok {
                             *lock_mutex(&last_clip) = None;
+                            *lock_mutex(&last_image) = None;
+                            *lock_mutex(&last_files_sig) = Some(files_signature(&paths));
+                            lock_mutex(&remote_batches).clear();
                             log::info!("已将 {} 个文件放入被控端剪贴板", paths.len());
                         } else {
                             log::warn!("写入被控端剪贴板失败");
                         }
+                    }
+                }
+                FrameKind::FilePull => {
+                    if let Ok(req) = decode_json::<FilePullRequest>(&payload) {
+                        handle_file_pull(
+                            req,
+                            &remote_batches,
+                            &writer,
+                            &stop,
+                            &cancelled_downloads,
+                        );
                     }
                 }
                 FrameKind::Bye => {
@@ -384,10 +710,14 @@ pub fn handle_connection(
     if let Ok(h) = clip_thread {
         let _ = h.join();
     }
-    // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）并清掉未接收完的临时文件
-    let _ = privacy.set_enabled(false);
+    if let Ok(h) = privacy_monitor {
+        let _ = h.join();
+    }
+    // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）
+    let _ = lock_privacy(&privacy).set_enabled(false);
     drop(privacy);
-    file_rx.abort();
+    // 保留未接收完的 .part/.meta，供下次同指纹续传
+    file_rx.preserve_partial();
     drop(session_guard);
     log::info!(
         "会话结束: {peer}（{}）",
@@ -397,6 +727,189 @@ pub fn handle_connection(
             &bye_reason
         }
     );
+}
+
+/// 响应主控端的远端文件下载请求：校验后发 `DownloadStart` 并派生下载线程。
+fn handle_file_pull(
+    req: FilePullRequest,
+    remote_batches: &Mutex<RemoteBatches>,
+    writer: &Arc<Mutex<Conn>>,
+    stop: &Arc<AtomicBool>,
+    cancelled_downloads: &Arc<Mutex<HashSet<u32>>>,
+) {
+    let resolved: Result<PathBuf, String> = if req.batch > 0 {
+        let batches = lock_mutex(remote_batches);
+        batches
+            .batches
+            .get(&req.batch)
+            .and_then(|list| list.get(req.index as usize))
+            .cloned()
+            .ok_or_else(|| "远端剪贴板文件批次已失效".to_string())
+    } else if let Some(p) = req.path.as_ref().filter(|p| !p.trim().is_empty()) {
+        Ok(PathBuf::from(p))
+    } else {
+        Err("缺少下载路径".to_string())
+    };
+
+    let (path, meta) = match resolved {
+        Ok(path) => match fs::metadata(&path) {
+            Ok(m) if m.is_file() => (path, m),
+            Ok(_) => {
+                send_download_fail(writer, req.id, "目标不是普通文件");
+                return;
+            }
+            Err(e) => {
+                send_download_fail(writer, req.id, &format!("无法读取远端文件: {e}"));
+                return;
+            }
+        },
+        Err(reason) => {
+            send_download_fail(writer, req.id, &reason);
+            return;
+        }
+    };
+    let size = meta.len();
+    let offset = req.offset.min(size);
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download.bin".to_string());
+    let start = DownloadStart {
+        id: req.id,
+        ok: true,
+        name,
+        size,
+        offset,
+        reason: None,
+    };
+    match encode_json(&start) {
+        Ok(bytes) => {
+            if let Err(e) = write_locked(writer, FrameKind::DownloadStart, &bytes) {
+                log::debug!("发送 DownloadStart 失败: {e}");
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    let id = req.id;
+    let thread_writer = Arc::clone(writer);
+    let stop = Arc::clone(stop);
+    let cancelled = Arc::clone(cancelled_downloads);
+    let spawned = thread::Builder::new()
+        .name(format!("restdesk-host-download-{id}"))
+        .spawn(move || {
+            download_worker(id, &path, size, offset, &thread_writer, &stop, &cancelled);
+        });
+    if let Err(e) = spawned {
+        log::warn!("创建下载线程失败: {e}");
+        send_download_fail(writer, id, "被控端无法创建下载线程");
+    }
+}
+
+/// 发送下载失败响应（`DownloadStart` ok=false）。
+fn send_download_fail(writer: &Mutex<Conn>, id: u32, reason: &str) {
+    let msg = DownloadStart {
+        id,
+        ok: false,
+        name: String::new(),
+        size: 0,
+        offset: 0,
+        reason: Some(reason.to_string()),
+    };
+    if let Ok(bytes) = encode_json(&msg) {
+        let _ = write_locked(writer, FrameKind::DownloadStart, &bytes);
+    }
+}
+
+/// 下载工作线程：从 `offset` 开始顺序发送 `FileChunk`，完成后发 `FileDone`。
+fn download_worker(
+    id: u32,
+    path: &Path,
+    size: u64,
+    offset: u64,
+    writer: &Mutex<Conn>,
+    stop: &AtomicBool,
+    cancelled: &Mutex<HashSet<u32>>,
+) {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            send_download_fail(writer, id, &format!("打开远端文件失败: {e}"));
+            return;
+        }
+    };
+    if offset > 0 {
+        if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+            send_download_fail(writer, id, &format!("定位下载偏移失败: {e}"));
+            return;
+        }
+    }
+    if lock_mutex(cancelled).remove(&id) {
+        return;
+    }
+    let mut buf = vec![0u8; DOWNLOAD_CHUNK];
+    let mut remaining = size.saturating_sub(offset);
+    while remaining > 0 && !stop.load(Ordering::Relaxed) {
+        if lock_mutex(cancelled).remove(&id) {
+            log::info!("下载任务 {id} 已取消");
+            return;
+        }
+        let want = remaining.min(DOWNLOAD_CHUNK as u64) as usize;
+        match file.read(&mut buf[..want]) {
+            Ok(0) => {
+                send_download_fail(writer, id, "远端文件在传输过程中被截断");
+                return;
+            }
+            Ok(n) => {
+                let payload = encode_file_chunk(id, &buf[..n]);
+                if let Err(e) = write_locked(writer, FrameKind::FileChunk, &payload) {
+                    log::debug!("下载块写入失败（连接已断开）: {e}");
+                    return;
+                }
+                remaining -= n as u64;
+            }
+            Err(e) => {
+                send_download_fail(writer, id, &format!("读取远端文件失败: {e}"));
+                return;
+            }
+        }
+    }
+    if stop.load(Ordering::Relaxed) || lock_mutex(cancelled).remove(&id) {
+        return;
+    }
+    if let Ok(bytes) = encode_json(&FileDone { id }) {
+        let _ = write_locked(writer, FrameKind::FileDone, &bytes);
+    }
+}
+
+/// 隐私屏监视线程：轮询遮罩状态，本机按 Ctrl+P 解除后同步给主控端。
+fn privacy_monitor_loop(
+    privacy: &Mutex<Box<dyn PrivacyShield>>,
+    writer: &Mutex<Conn>,
+    stop: &AtomicBool,
+    client: &ActiveClient,
+) {
+    let mut was_on = lock_privacy(privacy).is_enabled();
+    while !stop.load(Ordering::Relaxed) {
+        sleep_interruptible(PRIVACY_POLL, stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let (on, locked) = {
+            let shield = lock_privacy(privacy);
+            (shield.is_enabled(), shield.input_locked())
+        };
+        client.set_privacy(on);
+        client.set_privacy_locked(locked);
+        if was_on && !on {
+            log::info!("本机已解除隐私屏（Ctrl+P 或系统关闭）");
+            let msg = PrivacyMsg::state(false, false, "本机已按 Ctrl+P 解除隐私屏");
+            if let Ok(bytes) = encode_json(&msg) {
+                let _ = write_locked(writer, FrameKind::Privacy, &bytes);
+            }
+        }
+        was_on = on;
+    }
 }
 
 /// 拒绝认证并关闭连接。
@@ -429,6 +942,10 @@ fn write_locked(writer: &Mutex<Conn>, kind: FrameKind, payload: &[u8]) -> io::Re
 
 fn lock_clip(c: &Mutex<Box<dyn ClipboardAccess>>) -> MutexGuard<'_, Box<dyn ClipboardAccess>> {
     c.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_privacy(p: &Mutex<Box<dyn PrivacyShield>>) -> MutexGuard<'_, Box<dyn PrivacyShield>> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -476,6 +993,76 @@ pub fn content_hash(data: &[u8]) -> u64 {
     h
 }
 
+/// 剪贴板文件路径列表的签名（路径与顺序共同决定），用于防回环与去重。
+fn files_signature(paths: &[PathBuf]) -> u64 {
+    let joined = paths
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    content_hash(joined.as_bytes())
+}
+
+/// 从 PNG 数据读取宽高（读取 IHDR 块，非法时返回 `(0, 0)`）。
+fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() >= 24 && &png[0..8] == SIG && &png[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        (w, h)
+    } else {
+        (0, 0)
+    }
+}
+
+/// 递归收集被控端剪贴板文件：返回 `(相对路径名, 绝对路径, 大小)` 列表。
+fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
+    fn walk(
+        dir: &Path,
+        rel: &Path,
+        out: &mut Vec<(String, PathBuf, u64)>,
+    ) {
+        if out.len() >= MAX_REMOTE_FILES {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            if out.len() >= MAX_REMOTE_FILES {
+                break;
+            }
+            let path = ent.path();
+            let rel_child = rel.join(ent.file_name());
+            let Ok(meta) = fs::metadata(&path) else { continue };
+            if meta.is_dir() {
+                walk(&path, &rel_child, out);
+            } else if meta.is_file() {
+                let rel_str = rel_child.to_string_lossy().replace('\\', "/");
+                out.push((rel_str, path, meta.len()));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for p in paths {
+        if out.len() >= MAX_REMOTE_FILES {
+            break;
+        }
+        let Ok(meta) = fs::metadata(p) else { continue };
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        if meta.is_dir() {
+            walk(p, Path::new(&name), &mut out);
+        } else if meta.is_file() {
+            out.push((name.replace('\\', "/"), p.clone(), meta.len()));
+        }
+    }
+    out
+}
+
 /// 可被停止信号打断的睡眠。
 fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + duration;
@@ -488,9 +1075,9 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
-/// 推流线程主循环。
+/// 推流线程主循环（支持显示器切换与缩放）。
 fn stream_loop(
-    screen: &mut dyn ScreenSource,
+    slot: &Mutex<ScreenSlot>,
     writer: &Mutex<Conn>,
     ctl: &StreamControl,
     stop: &AtomicBool,
@@ -499,6 +1086,8 @@ fn stream_loop(
     let mut frame = ScreenFrame::default();
     let mut jpeg: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut last_hash: Option<u64> = None;
+    let mut last_scale: u8 = 0;
+    let mut last_gen: Option<u64> = None;
     let mut seq: u32 = 0;
     let start = Instant::now();
     let mut window_start = Instant::now();
@@ -508,50 +1097,74 @@ fn stream_loop(
         let frame_start = Instant::now();
         let fps = u32::from(ctl.fps.load(Ordering::Relaxed).max(1));
         let quality = ctl.quality.load(Ordering::Relaxed);
+        let scale = ctl.scale.load(Ordering::Relaxed).clamp(25, 100);
 
-        // 1. 采集
-        if let Err(e) = screen.capture(&mut frame) {
+        // 1. 采集（持有插槽锁只做采集，切换显示器时整体替换采集源）
+        let mut capture_err: Option<String> = None;
+        let slot_gen;
+        {
+            let mut guard = lock_mutex(slot);
+            slot_gen = guard.generation;
+            if let Err(e) = guard.screen.capture(&mut frame) {
+                capture_err = Some(e.to_string());
+            }
+        }
+        if let Some(e) = capture_err {
             log::warn!("采集屏幕失败: {e}");
             sleep_interruptible(Duration::from_millis(250), stop);
             continue;
         }
+        if last_gen != Some(slot_gen) {
+            // 显示器已切换：重置去重并强制发送关键帧
+            last_gen = Some(slot_gen);
+            last_hash = None;
+            last_scale = 0;
+        }
 
-        // 2. 画面未变化：跳过编码与发送（主控端依靠 Ping/Pong 保活）
+        // 2. 画面未变化且缩放设置未变：跳过编码与发送（主控端依靠 Ping/Pong 保活）
         let hash = content_hash(&frame.rgb);
-        if last_hash == Some(hash) {
+        if last_scale == scale && last_hash == Some(hash) {
             sleep_interruptible(Duration::from_millis(1000 / u64::from(fps)), stop);
             continue;
         }
 
-        // 3. JPEG 编码
-        if let Err(e) = encode_jpeg(
-            &frame.rgb,
-            frame.width as u16,
-            frame.height as u16,
-            quality,
-            &mut jpeg,
-        ) {
-            log::warn!("JPEG 编码失败: {e}");
-            sleep_interruptible(Duration::from_millis(100), stop);
-            continue;
-        }
+        // 3. 可选缩小后 JPEG 编码
+        let encode_result = if scale < 100 {
+            match downscale_rgb(&frame.rgb, frame.width, frame.height, scale) {
+                Ok((scaled, w, h)) => encode_jpeg(&scaled, w, h, quality, &mut jpeg)
+                    .map(|()| (w, h)),
+                Err(e) => Err(e),
+            }
+        } else {
+            encode_jpeg(
+                &frame.rgb,
+                frame.width as u16,
+                frame.height as u16,
+                quality,
+                &mut jpeg,
+            )
+            .map(|()| (frame.width as u16, frame.height as u16))
+        };
+        let (enc_w, enc_h) = match encode_result {
+            Ok(dims) => dims,
+            Err(e) => {
+                log::warn!("JPEG 编码失败: {e}");
+                sleep_interruptible(Duration::from_millis(100), stop);
+                continue;
+            }
+        };
 
         // 4. 组装并发送视频帧
         seq = seq.wrapping_add(1);
         let ts_ms = start.elapsed().as_millis() as u32;
-        let payload = encode_video_payload(
-            seq,
-            ts_ms,
-            frame.width as u16,
-            frame.height as u16,
-            &jpeg,
-        );
+        let payload = encode_video_payload(seq, ts_ms, enc_w, enc_h, &jpeg);
         if let Err(e) = write_locked(writer, FrameKind::VideoFrame, &payload) {
             log::info!("推流写入失败（主控端已断开）: {e}");
             stop.store(true, Ordering::Relaxed);
             break;
         }
         last_hash = Some(hash);
+        last_scale = scale;
         client.frames.fetch_add(1, Ordering::Relaxed);
         client.bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
 
@@ -576,28 +1189,94 @@ fn stream_loop(
     log::debug!("推流线程已退出");
 }
 
-/// 剪贴板同步线程：轮询本机剪贴板，变化时推送给主控端。
+/// 剪贴板同步线程：轮询本机剪贴板，按“文件 > 图片 > 文本”优先推送变化。
+#[allow(clippy::too_many_arguments)]
 fn clipboard_loop(
     clipboard: &Mutex<Box<dyn ClipboardAccess>>,
     writer: &Mutex<Conn>,
+    initial_seq: u32,
     last_clip: &Mutex<Option<String>>,
+    last_image: &Mutex<Option<u64>>,
+    last_files_sig: &Mutex<Option<u64>>,
+    remote_batches: &Mutex<RemoteBatches>,
     stop: &AtomicBool,
 ) {
-    let mut last_seq = lock_clip(clipboard).sequence_number();
+    let mut last_seq = initial_seq;
     while !stop.load(Ordering::Relaxed) {
         sleep_interruptible(CLIPBOARD_POLL, stop);
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let text = {
+        let (files, image_png, text) = {
             let mut cb = lock_clip(clipboard);
             let seq = cb.sequence_number();
             if seq == last_seq {
                 continue;
             }
             last_seq = seq;
-            cb.get_text()
+            (cb.get_files(), cb.get_image_png(), cb.get_text())
         };
+
+        // 1. 文件优先
+        if !files.is_empty() {
+            let sig = files_signature(&files);
+            if lock_mutex(last_files_sig).as_ref() == Some(&sig) {
+                continue;
+            }
+            let collected = collect_remote_files(&files);
+            if collected.is_empty() {
+                *lock_mutex(last_files_sig) = Some(sig);
+                continue;
+            }
+            let mut entries = Vec::with_capacity(collected.len());
+            let mut paths = Vec::with_capacity(collected.len());
+            for (name, path, size) in collected {
+                entries.push(RemoteFileEntry { name, size });
+                paths.push(path);
+            }
+            let batch = lock_mutex(remote_batches).register(paths);
+            let msg = RemoteClipboardFiles { batch, files: entries };
+            let Ok(payload) = encode_json(&msg) else {
+                continue;
+            };
+            match write_locked(writer, FrameKind::ClipboardRemoteFiles, &payload) {
+                Ok(()) => {
+                    *lock_mutex(last_files_sig) = Some(sig);
+                    *lock_mutex(last_clip) = None;
+                    *lock_mutex(last_image) = None;
+                }
+                Err(e) => {
+                    log::debug!("推送远端剪贴板文件列表失败（连接已断开）: {e}");
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 2. 图片其次
+        if let Some(png) = image_png.filter(|p| !p.is_empty()) {
+            let hash = content_hash(&png);
+            if lock_mutex(last_image).as_ref() == Some(&hash) {
+                continue;
+            }
+            let (w, h) = png_dimensions(&png);
+            let payload = encode_image_payload(w, h, &png);
+            match write_locked(writer, FrameKind::ClipboardImage, &payload) {
+                Ok(()) => {
+                    *lock_mutex(last_image) = Some(hash);
+                    *lock_mutex(last_clip) = None;
+                    *lock_mutex(last_files_sig) = None;
+                    lock_mutex(remote_batches).clear();
+                }
+                Err(e) => {
+                    log::debug!("推送剪贴板图片失败（连接已断开）: {e}");
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 3. 文本最后
         let Some(text) = text else { continue };
         if text.is_empty() {
             continue;
@@ -612,6 +1291,9 @@ fn clipboard_loop(
         match write_locked(writer, FrameKind::Clipboard, &payload) {
             Ok(()) => {
                 *lock_mutex(last_clip) = Some(text);
+                *lock_mutex(last_image) = None;
+                *lock_mutex(last_files_sig) = None;
+                lock_mutex(remote_batches).clear();
             }
             Err(e) => {
                 log::debug!("推送剪贴板失败（连接已断开）: {e}");
@@ -684,8 +1366,96 @@ mod tests {
         let c = StreamControl::new(0, 0);
         assert_eq!(c.fps.load(Ordering::Relaxed), 1);
         assert_eq!(c.quality.load(Ordering::Relaxed), 10);
+        assert_eq!(c.scale.load(Ordering::Relaxed), 100);
         let c = StreamControl::new(200, 255);
         assert_eq!(c.fps.load(Ordering::Relaxed), 60);
         assert_eq!(c.quality.load(Ordering::Relaxed), 95);
+        c.apply(&QualityMsg::new(30, 85, 50));
+        assert_eq!(c.fps.load(Ordering::Relaxed), 30);
+        assert_eq!(c.quality.load(Ordering::Relaxed), 85);
+        assert_eq!(c.scale.load(Ordering::Relaxed), 50);
+        // 非法值被 sanitized 夹紧
+        c.apply(&QualityMsg::new(0, 0, 0));
+        assert_eq!(c.fps.load(Ordering::Relaxed), 1);
+        assert_eq!(c.quality.load(Ordering::Relaxed), 10);
+        assert_eq!(c.scale.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn 读取_png_宽高() {
+        // 最小 PNG 签名 + IHDR 块头
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), (1920, 1080));
+        assert_eq!(png_dimensions(b"not png"), (0, 0));
+        assert_eq!(png_dimensions(&png[..20]), (0, 0));
+    }
+
+    #[test]
+    fn 远端剪贴板批次登记与清理() {
+        let mut b = RemoteBatches::default();
+        assert_eq!(b.next_batch, 0);
+        let b1 = b.register(vec![PathBuf::from("a.txt")]);
+        assert_eq!(b1, 1);
+        let b2 = b.register(vec![PathBuf::from("b.txt")]);
+        assert_eq!(b2, 2);
+        assert!(b.batches.contains_key(&1));
+        assert!(b.batches.contains_key(&2));
+        for _ in 0..MAX_REMOTE_BATCHES + 3 {
+            b.register(vec![PathBuf::from("c.txt")]);
+        }
+        assert!(b.batches.len() <= MAX_REMOTE_BATCHES);
+        assert!(!b.batches.contains_key(&1), "旧批次应被淘汰");
+        b.clear();
+        assert!(b.batches.is_empty());
+    }
+
+    #[test]
+    fn 剪贴板文件签名区分路径与顺序() {
+        let a = vec![PathBuf::from(r"C:\tmp\a.txt")];
+        let b = vec![PathBuf::from(r"C:\tmp\b.txt")];
+        let ab = vec![PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")];
+        let ba = vec![PathBuf::from(r"C:\tmp\b.txt"), PathBuf::from(r"C:\tmp\a.txt")];
+        assert_eq!(files_signature(&a), files_signature(&a));
+        assert_ne!(files_signature(&a), files_signature(&b));
+        assert_ne!(files_signature(&ab), files_signature(&ba));
+    }
+
+    #[test]
+    fn 递归收集剪贴板文件保持目录结构与上限() {
+        let dir = std::env::temp_dir().join(format!("restdesk-collect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("folder").join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.join("folder").join("a.txt"), b"1").unwrap();
+        fs::write(sub.join("b.txt"), b"22").unwrap();
+        fs::write(dir.join("top.bin"), b"333").unwrap();
+
+        let list = collect_remote_files(&[
+            dir.join("folder"),
+            dir.join("top.bin"),
+            dir.join("missing.txt"),
+        ]);
+        let names: Vec<_> = list.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["folder/a.txt", "folder/sub/b.txt", "top.bin"]);
+        let sizes: Vec<u64> = list.iter().map(|(_, _, s)| *s).collect();
+        assert_eq!(sizes, vec![1, 2, 3]);
+        assert_eq!(list[0].1, dir.join("folder").join("a.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 隐私屏报告辅助结构字段一致() {
+        let r = restdesk_platform::PrivacyReport {
+            enabled: true,
+            input_locked: true,
+            message: "ok".into(),
+        };
+        assert!(r.enabled && r.input_locked);
+        assert_eq!(r.message, "ok");
     }
 }

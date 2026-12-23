@@ -1,109 +1,40 @@
-//! 被控端文件接收状态机：接收主控端发来的单个文件（先写 `.part` 临时文件，校验大小后改名）。
+//! 被控端文件接收状态机：接收主控端发来的文件/目录（先写 `.part` 临时文件，校验大小后改名）。
 //!
-//! 与网络无关的纯文件逻辑，便于单元测试；会话层只负责把 `FileOffer` / `FileChunk` / `FileDone`
-//! 帧转成对本模块的调用。
+//! 支持相对路径建目录、按文件指纹断点续传（`.part` 与 `.meta` 记录）以及取消清理。
+//! 与网络无关的纯文件逻辑，便于单元测试；会话层只负责把帧转成对本模块的调用。
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// 文件名最大字符数（超出截断）。
-const MAX_NAME_CHARS: usize = 120;
+pub use restdesk_protocol::filename::{
+    MAX_NAME_CHARS, sanitize_file_name, sanitize_relative_path, unique_path,
+};
 
-/// 判断 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`..`COM9`、`LPT1`..`LPT9`，带扩展名也算）。
-fn is_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
-        s if s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) => {
-            matches!(s.as_bytes()[3], b'1'..=b'9')
-        }
-        _ => false,
-    }
-}
+/// 续传元数据后缀（记录文件指纹，与 `.part` 同目录）。
+const META_SUFFIX: &str = ".meta";
 
-/// 清洗主控端发来的文件名：
-/// - 去掉路径部分（同时兼容 `/` 与 `\`）；
-/// - 替换 Windows 非法字符与控制字符为 `_`；
-/// - 去掉末尾的点和空格；
-/// - 保留设备名前加 `_`；
-/// - 超长截断到 120 个字符。
-///
-/// 清洗后为空（或只是 `.` / `..`）时返回 `None`，表示拒绝该文件名。
-pub fn sanitize_file_name(raw: &str) -> Option<String> {
-    let last = raw.rsplit(['/', '\\']).next().unwrap_or("").trim().trim_matches('"');
-    if last.is_empty() || last == "." || last == ".." {
-        return None;
-    }
-    let mut out = String::with_capacity(last.len());
-    for ch in last.chars() {
-        let invalid = ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*');
-        out.push(if invalid { '_' } else { ch });
-    }
-    // 末尾的点与空格在 Windows 上会被系统截掉，统一去掉
-    while out.ends_with('.') || out.ends_with(' ') {
-        out.pop();
-    }
-    if out.is_empty() || out == "." || out == ".." {
-        return None;
-    }
-    if is_reserved_name(&out) {
-        out.insert(0, '_');
-    }
-    if out.chars().count() > MAX_NAME_CHARS {
-        let truncated: String = out.chars().take(MAX_NAME_CHARS).collect();
-        out = truncated.trim_end_matches(['.', ' ']).to_string();
-        if out.is_empty() {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-/// 在目录 `dir` 下为文件名 `name` 选择一个不冲突的路径：`a.txt` 已存在时依次尝试 `a (1).txt`、`a (2).txt`…
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-    // 拆分主名与扩展名（"archive.tar.gz" 视为主名 "archive.tar" + 扩展名 "gz"）
-    let (stem, ext) = match name.rfind('.') {
-        Some(idx) if idx > 0 && idx + 1 < name.len() => (&name[..idx], Some(&name[idx + 1..])),
-        _ => (name, None),
-    };
-    for n in 1..=9999u32 {
-        let candidate_name = match ext {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        };
-        let path = dir.join(candidate_name);
-        if !path.exists() {
-            return path;
-        }
-    }
-    // 极端情况下回退到时间戳命名（几乎不会走到）
-    let fallback = format!("{stem}-{}.{}", std::process::id(), ext.unwrap_or("dat"));
-    dir.join(fallback)
-}
-
-/// 正在接收中的文件。
+/// 正在接收中的文件或目录条目。
 struct Incoming {
     id: u32,
     size: u64,
     received: u64,
-    file: File,
-    part_path: PathBuf,
+    /// 目录条目没有打开的文件句柄
+    file: Option<File>,
+    part_path: Option<PathBuf>,
+    meta_path: Option<PathBuf>,
     final_path: PathBuf,
     to_clipboard: bool,
+    is_dir: bool,
 }
 
-/// 被控端文件接收器（同一时刻只处理一个文件）。
+/// 被控端文件接收器（同一时刻只处理一个文件/目录条目）。
 pub struct FileReceiver {
     dir: PathBuf,
     incoming: Option<Incoming>,
     /// 已接收完成且要求放入剪贴板的文件（等待 `ClipboardFiles` 帧触发写入）
     clipboard_pending: Vec<PathBuf>,
-    /// 最近一次接收完成的文件
+    /// 最近一次接收完成的路径
     last_finished: Option<PathBuf>,
 }
 
@@ -128,33 +59,143 @@ impl FileReceiver {
         self.incoming.is_some()
     }
 
-    /// 最近一次成功接收完成的文件路径。
+    /// 最近一次成功接收完成的路径。
     pub fn last_finished(&self) -> Option<&Path> {
         self.last_finished.as_deref()
     }
 
-    /// 处理 `FileOffer`：校验文件名与状态，创建 `.part` 临时文件。返回 `Err(原因)` 表示拒绝本次传输。
+    /// 计算相对路径对应的目标路径（拒绝非法相对路径）。
+    fn target_for(&self, name: &str, relative_path: &str) -> Result<PathBuf, String> {
+        let rel = if relative_path.trim().is_empty() {
+            let clean = sanitize_file_name(name).ok_or_else(|| "文件名无效".to_string())?;
+            PathBuf::from(clean)
+        } else {
+            sanitize_relative_path(relative_path).ok_or_else(|| "文件名无效".to_string())?
+        };
+        Ok(self.dir.join(rel))
+    }
+
+    /// 处理旧的 `FileOffer`（不支持相对路径/目录/续传）：成功返回 `Ok(())`。
     pub fn offer(&mut self, id: u32, name: &str, size: u64, to_clipboard: bool) -> Result<(), String> {
+        self.offer_resumable(id, name, size, to_clipboard, "", false, None, 0)
+            .map(|_| ())
+    }
+
+    /// 处理扩展文件/目录条目，返回实际续传偏移（0 表示从头开始）。
+    ///
+    /// - `relative_path` 非空时按其建子目录，否则使用清洗后的 `name`；
+    /// - `is_dir` 为真时创建目录条目（不接收数据块，`finish` 直接成功）；
+    /// - `fingerprint` 与已有 `.part.meta` 一致且 `.part` 存在时按已有长度续传（不超过 `offset` 与 `size`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn offer_resumable(
+        &mut self,
+        id: u32,
+        name: &str,
+        size: u64,
+        to_clipboard: bool,
+        relative_path: &str,
+        is_dir: bool,
+        fingerprint: Option<&str>,
+        offset: u64,
+    ) -> Result<u64, String> {
         if self.incoming.is_some() {
             return Err("已有文件正在传输，请稍后再试".into());
         }
-        let clean = sanitize_file_name(name).ok_or_else(|| "文件名无效".to_string())?;
-        fs::create_dir_all(&self.dir).map_err(|e| format!("创建接收目录失败: {e}"))?;
-        let final_path = unique_path(&self.dir, &clean);
+        let target = self.target_for(name, relative_path)?;
+        if is_dir {
+            if target.exists() && !target.is_dir() {
+                return Err("目标路径已存在同名文件".into());
+            }
+            fs::create_dir_all(&target).map_err(|e| format!("创建目录失败: {e}"))?;
+            self.incoming = Some(Incoming {
+                id,
+                size: 0,
+                received: 0,
+                file: None,
+                part_path: None,
+                meta_path: None,
+                final_path: target,
+                to_clipboard,
+                is_dir: true,
+            });
+            return Ok(0);
+        }
+
+        let parent = target
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "文件名无效".to_string())?;
+        let file_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(sanitize_file_name)
+            .ok_or_else(|| "文件名无效".to_string())?;
+        fs::create_dir_all(&parent).map_err(|e| format!("创建接收目录失败: {e}"))?;
+        let final_path = unique_path(&parent, &file_name);
         let mut part_os = final_path.as_os_str().to_os_string();
         part_os.push(".part");
         let part_path = PathBuf::from(part_os);
-        let file = File::create(&part_path).map_err(|e| format!("创建文件失败: {e}"))?;
+        let mut meta_os = part_path.as_os_str().to_os_string();
+        meta_os.push(META_SUFFIX);
+        let meta_path = PathBuf::from(meta_os);
+
+        // 尝试断点续传：必须提供非空指纹且元数据一致、临时文件存在且大小合法
+        let mut resume_from = 0u64;
+        if let Some(fp) = fingerprint.filter(|f| !f.is_empty()) {
+            let meta_ok = fs::read_to_string(&meta_path)
+                .map(|s| s.trim() == fp)
+                .unwrap_or(false);
+            if meta_ok {
+                if let Ok(md) = fs::metadata(&part_path) {
+                    if md.is_file() {
+                        let len = md.len();
+                        if len <= size && len <= offset {
+                            resume_from = len;
+                        }
+                    }
+                }
+            }
+            if resume_from == 0 {
+                // 指纹不匹配或临时文件不可用：清理旧残留后从头开始
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+            }
+        } else {
+            let _ = fs::remove_file(&meta_path);
+        }
+
+        let mut file = if resume_from > 0 {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .map_err(|e| format!("打开续传文件失败: {e}"))?;
+            f.seek(SeekFrom::Start(resume_from))
+                .map_err(|e| format!("定位续传偏移失败: {e}"))?;
+            f
+        } else {
+            File::create(&part_path).map_err(|e| format!("创建文件失败: {e}"))?
+        };
+        if let Some(fp) = fingerprint.filter(|f| !f.is_empty()) {
+            if fs::write(&meta_path, fp).is_err() {
+                let _ = file.flush();
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+                return Err("写入续传元数据失败".into());
+            }
+        }
         self.incoming = Some(Incoming {
             id,
             size,
-            received: 0,
-            file,
-            part_path,
+            received: resume_from,
+            file: Some(file),
+            part_path: Some(part_path),
+            meta_path: Some(meta_path),
             final_path,
             to_clipboard,
+            is_dir: false,
         });
-        Ok(())
+        Ok(resume_from)
     }
 
     /// 写入一个数据块。编号不匹配时返回错误但不中止当前传输；大小超出或写入失败时中止并清理。
@@ -166,13 +207,21 @@ impl FileReceiver {
             if inc.id != id {
                 return Err("文件编号不匹配".into());
             }
+            if inc.is_dir {
+                return Err("目录条目不能写入数据块".into());
+            }
             if inc.received.saturating_add(data.len() as u64) > inc.size {
                 Some("文件大小超出声明".to_string())
-            } else if let Err(e) = inc.file.write_all(data) {
-                Some(format!("写入文件失败: {e}"))
+            } else if let Some(file) = inc.file.as_mut() {
+                match file.write_all(data) {
+                    Ok(()) => {
+                        inc.received += data.len() as u64;
+                        None
+                    }
+                    Err(e) => Some(format!("写入文件失败: {e}")),
+                }
             } else {
-                inc.received += data.len() as u64;
-                None
+                Some("接收句柄无效".to_string())
             }
         };
         if let Some(reason) = fail_reason {
@@ -182,7 +231,7 @@ impl FileReceiver {
         Ok(())
     }
 
-    /// 完成接收：校验字节数并把 `.part` 改名为最终文件。
+    /// 完成接收：校验字节数并把 `.part` 改名为最终文件（目录条目仅确认目录存在）。
     pub fn finish(&mut self, id: u32) -> Result<PathBuf, String> {
         match self.incoming.as_ref() {
             None => return Err("没有正在接收的文件".into()),
@@ -195,14 +244,32 @@ impl FileReceiver {
             received,
             size,
             part_path,
+            meta_path,
             mut final_path,
             to_clipboard,
+            is_dir,
             ..
         } = inc;
-        let _ = file.flush();
+        if is_dir {
+            if !final_path.is_dir() {
+                return Err("目录不存在".into());
+            }
+            if to_clipboard {
+                self.clipboard_pending.push(final_path.clone());
+            }
+            self.last_finished = Some(final_path.clone());
+            return Ok(final_path);
+        }
+        if let Some(f) = file.as_mut() {
+            let _ = f.flush();
+        }
         drop(file);
+        let part_path = part_path.expect("文件条目必然有 .part 路径");
         if received != size {
             let _ = fs::remove_file(&part_path);
+            if let Some(m) = meta_path {
+                let _ = fs::remove_file(m);
+            }
             return Err(format!("文件大小不匹配（收到 {received} 字节，声明 {size} 字节）"));
         }
         // 传输期间目标路径可能被同名文件占用，重新选一个不冲突的名字
@@ -216,7 +283,13 @@ impl FileReceiver {
         }
         if let Err(e) = fs::rename(&part_path, &final_path) {
             let _ = fs::remove_file(&part_path);
+            if let Some(m) = meta_path {
+                let _ = fs::remove_file(m);
+            }
             return Err(format!("保存文件失败: {e}"));
+        }
+        if let Some(m) = meta_path {
+            let _ = fs::remove_file(m);
         }
         if to_clipboard {
             self.clipboard_pending.push(final_path.clone());
@@ -225,23 +298,49 @@ impl FileReceiver {
         Ok(final_path)
     }
 
-    /// 取出（并清空）已接收完成、等待写入剪贴板的文件列表。
+    /// 取出（并清空）已接收完成、等待写入剪贴板的路径列表。
     pub fn take_clipboard_files(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.clipboard_pending)
     }
 
-    /// 中止当前接收并删除 `.part` 临时文件（没有正在接收的文件时无操作）。
+    /// 中止当前接收并删除 `.part` 临时文件与续传元数据（没有正在接收的文件时无操作）。
     pub fn abort(&mut self) {
         if let Some(inc) = self.incoming.take() {
             drop(inc.file);
-            let _ = fs::remove_file(&inc.part_path);
+            if let Some(p) = inc.part_path {
+                let _ = fs::remove_file(p);
+            }
+            if let Some(m) = inc.meta_path {
+                let _ = fs::remove_file(m);
+            }
+        }
+    }
+
+    /// 取消当前传输并清理临时文件（供 `FileCancel` 帧调用）。
+    pub fn cancel(&mut self, id: u32) -> bool {
+        match self.incoming.as_ref() {
+            Some(inc) if inc.id == id => {
+                self.abort();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 会话断开时保留已接收的 `.part` 与 `.meta`，供下次同指纹续传。
+    pub fn preserve_partial(&mut self) {
+        if let Some(mut inc) = self.incoming.take() {
+            if let Some(f) = inc.file.as_mut() {
+                let _ = f.flush();
+            }
+            drop(inc.file);
         }
     }
 }
 
 impl Drop for FileReceiver {
     fn drop(&mut self) {
-        // 会话结束时未接收完的临时文件一并清理
+        // 未显式调用 preserve_partial 时，析构兜底清理临时文件
         self.abort();
     }
 }
@@ -461,5 +560,101 @@ mod tests {
         }
         assert!(!recv_dir.join("half.bin.part").exists(), "Drop 应清理未完成的临时文件");
         assert!(!recv_dir.join("half.bin").exists());
+    }
+
+    #[test]
+    fn 相对路径建子目录并保留目录结构() {
+        let tmp = TempDir::new("rel");
+        let recv_dir = tmp.path().join("recv");
+        let mut rx = FileReceiver::new(&recv_dir);
+        let off = rx
+            .offer_resumable(1, "a.txt", 5, false, "docs/sub/a.txt", false, None, 0)
+            .unwrap();
+        assert_eq!(off, 0);
+        rx.write_chunk(1, b"hello").unwrap();
+        let path = rx.finish(1).unwrap();
+        assert_eq!(path, recv_dir.join("docs").join("sub").join("a.txt"));
+        assert_eq!(fs::read(&path).unwrap(), b"hello");
+
+        // 非法相对路径被拒绝
+        assert!(rx
+            .offer_resumable(2, "x", 1, false, "../evil.txt", false, None, 0)
+            .is_err());
+        assert!(rx
+            .offer_resumable(2, "x", 1, false, "C:/Windows/evil.txt", false, None, 0)
+            .is_err());
+
+        // 目录条目：创建目录、finish 成功、不接受数据块
+        let off = rx
+            .offer_resumable(3, "emptydir", 0, true, "docs/emptydir", true, None, 0)
+            .unwrap();
+        assert_eq!(off, 0);
+        assert!(recv_dir.join("docs").join("emptydir").is_dir());
+        assert!(rx.write_chunk(3, b"x").is_err());
+        assert!(rx.is_receiving(), "目录条目不因写块错误而中止");
+        let dir_path = rx.finish(3).unwrap();
+        assert_eq!(dir_path, recv_dir.join("docs").join("emptydir"));
+        assert_eq!(rx.take_clipboard_files(), vec![dir_path]);
+    }
+
+    #[test]
+    fn 指纹匹配时断点续传且不匹配时从头开始() {
+        let tmp = TempDir::new("resume");
+        let recv_dir = tmp.path().join("recv");
+        {
+            let mut rx = FileReceiver::new(&recv_dir);
+            let off = rx
+                .offer_resumable(1, "big.bin", 10, false, "big.bin", false, Some("fp-1"), 0)
+                .unwrap();
+            assert_eq!(off, 0);
+            rx.write_chunk(1, b"12345").unwrap();
+            // 模拟会话断开：保留 .part 与 .meta
+            rx.preserve_partial();
+            assert!(!rx.is_receiving());
+            assert!(recv_dir.join("big.bin.part").exists());
+            assert!(recv_dir.join("big.bin.part.meta").exists());
+        }
+        // 重新打开（会话重建），同指纹续传并返回已有偏移
+        let mut rx = FileReceiver::new(&recv_dir);
+        let off = rx
+            .offer_resumable(2, "big.bin", 10, false, "big.bin", false, Some("fp-1"), 5)
+            .unwrap();
+        assert_eq!(off, 5);
+        rx.write_chunk(2, b"67890").unwrap();
+        let path = rx.finish(2).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"1234567890");
+        assert!(!recv_dir.join("big.bin.part.meta").exists());
+
+        // 指纹不同：清理旧残留并从 0 开始
+        {
+            let mut rx = FileReceiver::new(&recv_dir);
+            rx.offer_resumable(3, "other.bin", 10, false, "other.bin", false, Some("fp-A"), 0)
+                .unwrap();
+            rx.write_chunk(3, b"abc").unwrap();
+            rx.preserve_partial();
+        }
+        let mut rx = FileReceiver::new(&recv_dir);
+        let off = rx
+            .offer_resumable(4, "other.bin", 10, false, "other.bin", false, Some("fp-B"), 3)
+            .unwrap();
+        assert_eq!(off, 0, "指纹不匹配不应续传");
+        rx.write_chunk(4, b"def").unwrap();
+        rx.abort();
+        assert!(!recv_dir.join("other.bin.part").exists());
+    }
+
+    #[test]
+    fn 取消指定传输会删除临时文件() {
+        let tmp = TempDir::new("cancel");
+        let mut rx = FileReceiver::new(tmp.path());
+        rx.offer_resumable(9, "c.bin", 10, false, "c.bin", false, Some("fp"), 0)
+            .unwrap();
+        rx.write_chunk(9, b"12").unwrap();
+        assert!(!rx.cancel(8), "编号不匹配不应取消");
+        assert!(rx.is_receiving());
+        assert!(rx.cancel(9));
+        assert!(!rx.is_receiving());
+        assert!(!tmp.path().join("c.bin.part").exists());
+        assert!(!tmp.path().join("c.bin.part.meta").exists());
     }
 }

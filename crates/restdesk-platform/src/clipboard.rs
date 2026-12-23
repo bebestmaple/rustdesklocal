@@ -1,4 +1,4 @@
-//! 剪贴板读写抽象：支持文本（`CF_UNICODETEXT`）与文件列表（`CF_HDROP`）。
+//! 剪贴板读写抽象：支持文本（`CF_UNICODETEXT`）、文件列表（`CF_HDROP`）与图片（PNG）。
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// 剪贴板访问抽象。
 ///
-/// 说明：剪贴板中同一时刻要么是文本、要么是文件列表（Explorer 复制文件时）。
-/// 写入文本会清空文件列表，写入文件列表会清空文本。
+/// 剪贴板中同一时刻承载一种主要内容：文本、文件列表或图片。
+/// 写入任意一种都会清空其余两种。
 pub trait ClipboardAccess: Send {
     /// 读取剪贴板中的文本（纯文本），没有文本时返回 `None`。
     fn get_text(&mut self) -> Option<String>;
@@ -21,6 +21,14 @@ pub trait ClipboardAccess: Send {
     fn set_files(&mut self, _paths: &[PathBuf]) -> bool {
         false
     }
+    /// 读取剪贴板中的图片（PNG 字节），没有图片时返回 `None`。
+    fn get_image_png(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    /// 将 PNG 图片写入剪贴板，成功返回 `true`。
+    fn set_image_png(&mut self, _png: &[u8]) -> bool {
+        false
+    }
     /// 剪贴板序列号：内容每变化一次系统会使其递增，可用于轮询检测变化。
     fn sequence_number(&self) -> u32;
 }
@@ -30,6 +38,7 @@ pub trait ClipboardAccess: Send {
 pub struct MemoryClipboard {
     text: Mutex<String>,
     files: Mutex<Vec<PathBuf>>,
+    image: Mutex<Option<Vec<u8>>>,
     seq: AtomicU32,
 }
 
@@ -48,8 +57,9 @@ impl ClipboardAccess for MemoryClipboard {
 
     fn set_text(&mut self, text: &str) -> bool {
         *self.text.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
-        // 写入文本会清空文件列表
+        // 写入文本会清空文件列表与图片
         self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -63,8 +73,24 @@ impl ClipboardAccess for MemoryClipboard {
             return false;
         }
         *self.files.lock().unwrap_or_else(|e| e.into_inner()) = paths.to_vec();
-        // 写入文件列表会清空文本
+        // 写入文件列表会清空文本与图片
         self.text.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn get_image_png(&mut self) -> Option<Vec<u8>> {
+        self.image.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> bool {
+        if png.is_empty() {
+            return false;
+        }
+        *self.image.lock().unwrap_or_else(|e| e.into_inner()) = Some(png.to_vec());
+        self.text.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -152,5 +178,30 @@ mod tests {
         let mut cb = TextOnly;
         assert!(cb.get_files().is_empty());
         assert!(!cb.set_files(&[PathBuf::from("x")]));
+        assert!(cb.get_image_png().is_none());
+        assert!(!cb.set_image_png(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn 内存剪贴板图片与文本文件互斥() {
+        let mut cb = MemoryClipboard::new();
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        assert!(!cb.set_image_png(&[]));
+        assert_eq!(cb.sequence_number(), 0);
+        assert!(cb.set_image_png(&png));
+        assert_eq!(cb.get_image_png(), Some(png.clone()));
+        assert_eq!(cb.get_text(), None);
+        assert!(cb.get_files().is_empty());
+        assert_eq!(cb.sequence_number(), 1);
+        // 写入文本清空图片
+        assert!(cb.set_text("hello"));
+        assert!(cb.get_image_png().is_none());
+        assert_eq!(cb.get_text().as_deref(), Some("hello"));
+        // 写入图片清空文本
+        assert!(cb.set_image_png(&png));
+        assert_eq!(cb.get_text(), None);
+        // 写入文件列表清空图片
+        assert!(cb.set_files(&[PathBuf::from("a.txt")]));
+        assert!(cb.get_image_png().is_none());
     }
 }

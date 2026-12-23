@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use restdesk_platform::clipboard::{ClipboardAccess, MemoryClipboard};
 use restdesk_platform::input::{InputSink, RecordingInputSink};
 use restdesk_platform::screen::{ScreenSource, SyntheticScreenSource};
-use restdesk_platform::PlatformError;
-use restdesk_protocol::InputEvent;
+use restdesk_platform::{PlatformError, PrivacyOptions, PrivacyReport};
+use restdesk_protocol::{DisplayInfo, InputEvent, PrivacyMode};
 
 use crate::service::HostBackend;
 
@@ -22,11 +22,35 @@ pub struct TestBackend {
     clipboard: Arc<Mutex<MemoryClipboard>>,
     screen_created: Arc<AtomicUsize>,
     privacy: RecordingPrivacy,
+    displays: Vec<DisplayInfo>,
 }
 
 impl TestBackend {
     /// 创建指定屏幕尺寸的测试后端。
+    ///
+    /// 默认提供两块显示器：0 号为 `width x height`，1 号为 `2*width x 2*height`（位于 0 号右侧），
+    /// 用于覆盖多显示器切换逻辑。
     pub fn new(width: u32, height: u32) -> Self {
+        let displays = vec![
+            DisplayInfo {
+                index: 0,
+                name: "主显示器".into(),
+                width,
+                height,
+                origin_x: 0,
+                origin_y: 0,
+                primary: true,
+            },
+            DisplayInfo {
+                index: 1,
+                name: "副显示器".into(),
+                width: width.saturating_mul(2),
+                height: height.saturating_mul(2),
+                origin_x: width as i32,
+                origin_y: 0,
+                primary: false,
+            },
+        ];
         Self {
             width,
             height,
@@ -34,6 +58,7 @@ impl TestBackend {
             clipboard: Arc::new(Mutex::new(MemoryClipboard::new())),
             screen_created: Arc::new(AtomicUsize::new(0)),
             privacy: RecordingPrivacy::new(),
+            displays,
         }
     }
 
@@ -83,6 +108,14 @@ impl ClipboardAccess for SharedClipboard {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).set_files(paths)
     }
 
+    fn get_image_png(&mut self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get_image_png()
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).set_image_png(png)
+    }
+
     fn sequence_number(&self) -> u32 {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).sequence_number()
     }
@@ -93,6 +126,9 @@ impl ClipboardAccess for SharedClipboard {
 pub struct RecordingPrivacy {
     enabled: Arc<AtomicBool>,
     fail_on_enable: Arc<AtomicBool>,
+    input_locked: Arc<AtomicBool>,
+    last_lock_input: Arc<AtomicBool>,
+    last_mode: Arc<Mutex<Option<PrivacyMode>>>,
 }
 
 impl RecordingPrivacy {
@@ -104,6 +140,16 @@ impl RecordingPrivacy {
     /// 当前是否开启。
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// 最近一次请求是否要求锁定本机键鼠。
+    pub fn last_lock_input(&self) -> bool {
+        self.last_lock_input.load(Ordering::Relaxed)
+    }
+
+    /// 最近一次请求的隐私屏模式。
+    pub fn last_mode(&self) -> Option<PrivacyMode> {
+        *self.last_mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 设置后 `set_enabled(true)` 会返回错误（模拟不支持抓屏排除的系统）。
@@ -118,11 +164,50 @@ impl restdesk_platform::PrivacyShield for RecordingPrivacy {
             return Err(PlatformError::Unsupported("隐私屏"));
         }
         self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.input_locked.store(false, Ordering::Relaxed);
+        }
         Ok(())
     }
 
     fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn set_options(
+        &mut self,
+        enabled: bool,
+        options: &PrivacyOptions,
+    ) -> Result<PrivacyReport, PlatformError> {
+        if enabled && self.fail_on_enable.load(Ordering::Relaxed) {
+            return Ok(PrivacyReport {
+                enabled: false,
+                input_locked: false,
+                message: "模拟：当前系统不支持隐私屏".into(),
+            });
+        }
+        self.enabled.store(enabled, Ordering::Relaxed);
+        let locked = enabled && options.lock_input;
+        self.input_locked.store(locked, Ordering::Relaxed);
+        self.last_lock_input.store(options.lock_input, Ordering::Relaxed);
+        *self.last_mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(options.mode);
+        Ok(PrivacyReport {
+            enabled,
+            input_locked: locked,
+            message: if enabled {
+                if locked {
+                    "模拟：隐私屏已开启并锁定键鼠".into()
+                } else {
+                    "模拟：隐私屏已开启".into()
+                }
+            } else {
+                "模拟：隐私屏已关闭".into()
+            },
+        })
+    }
+
+    fn input_locked(&self) -> bool {
+        self.input_locked.load(Ordering::Relaxed)
     }
 }
 
@@ -130,6 +215,20 @@ impl HostBackend for TestBackend {
     fn create_screen(&self) -> Result<Box<dyn ScreenSource>, PlatformError> {
         self.screen_created.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(SyntheticScreenSource::new(self.width, self.height)))
+    }
+
+    fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        let d = self
+            .displays
+            .iter()
+            .find(|d| d.index == index)
+            .ok_or_else(|| PlatformError::Api(format!("显示器序号不存在: {index}")))?;
+        self.screen_created.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(SyntheticScreenSource::new(d.width, d.height)))
+    }
+
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        self.displays.clone()
     }
 
     fn create_input(&self) -> Box<dyn InputSink> {

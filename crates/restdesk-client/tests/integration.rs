@@ -11,11 +11,16 @@ use std::sync::mpsc::TryRecvError;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use restdesk_client::{ClientEvent, ClientSession, ConnectError, ConnectOptions, FileTransferUpdate};
+use restdesk_client::{
+    ClientEvent, ClientSession, ConnectError, ConnectOptions, FileTransferUpdate, TransferDirection,
+};
 use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState};
 use restdesk_platform::ClipboardAccess;
-use restdesk_protocol::{AuthFail, FrameKind, InputEvent, KeyCode, MouseButton, OwnedVideoFrame};
+use restdesk_protocol::{
+    AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode, MouseButton, OwnedVideoFrame,
+    PrivacyMode,
+};
 use restdesk_transport::Conn;
 
 static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
@@ -132,7 +137,12 @@ fn 正确密码连接并完成完整会话流程() {
     assert_eq!(session.info().screen_height, 240);
     assert_eq!(session.info().fps, 25);
     assert_eq!(session.info().quality, 80);
+    assert_eq!(session.info().display_index, 0);
+    assert_eq!(session.info().displays.len(), 2, "测试后端提供两块显示器");
     assert!(session.is_connected());
+    // 默认（优先加密 + 优先加密）应启用帧级加密
+    assert!(session.is_encrypted());
+    assert!(state.active().is_some_and(|a| a.is_encrypted()));
 
     // ---- 收帧：至少 2 帧、JPEG 头合法、序号递增 ----
     let mut frames: Vec<OwnedVideoFrame> = Vec::new();
@@ -233,7 +243,7 @@ fn 正确密码连接并完成完整会话流程() {
     assert!(!looped_back, "被控端不应回发主控端刚写入的剪贴板内容");
 
     // ---- 画质调整不报错 ----
-    session.send_quality(30, 90).unwrap();
+    session.send_quality(30, 90, 100).unwrap();
 
     // ---- 心跳延迟（读线程每 2 秒发一次 Ping）----
     let latency = wait_for(&session, Duration::from_secs(5), |e| matches!(e, ClientEvent::Latency(_)));
@@ -371,6 +381,8 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         client_name: "手工客户端".into(),
         hmac,
         want_control: true,
+        client_nonce: String::new(),
+        encryption: EncryptionMode::Off,
     };
     conn.write_frame(FrameKind::Auth, &encode_json(&req).unwrap()).unwrap();
 
@@ -378,6 +390,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     assert_eq!(kind, FrameKind::AuthResult);
     let result: AuthResult = decode_json(&payload).unwrap();
     assert!(result.ok);
+    assert!(!result.encryption, "手工客户端关闭加密时应使用明文");
     let info = result.info.unwrap();
     assert_eq!(info.screen_width, 64);
     assert_eq!(info.screen_height, 48);
@@ -406,16 +419,19 @@ fn 隐私屏开关经被控端确认并在断开会话时自动关闭() {
     assert!(!backend.privacy().is_enabled());
 
     // 开启：被控端回发 enabled=true，遮罩状态与活跃客户端信息同步更新
-    session.send_privacy(true).unwrap();
+    session.send_privacy(true, true, PrivacyMode::Auto).unwrap();
     let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(_)));
     assert!(matches!(ev, Some(ClientEvent::Privacy(true))), "应收到开启确认: {ev:?}");
     assert!(backend.privacy().is_enabled());
+    assert!(backend.privacy().last_lock_input(), "应把锁定键鼠选项传给被控端");
     assert!(wait_until(Duration::from_secs(3), || {
-        state.active().is_some_and(|a| a.is_privacy_on())
+        state
+            .active()
+            .is_some_and(|a| a.is_privacy_on() && a.is_privacy_locked())
     }));
 
     // 关闭：回发 enabled=false
-    session.send_privacy(false).unwrap();
+    session.send_privacy(false, false, PrivacyMode::Auto).unwrap();
     let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(_)));
     assert!(matches!(ev, Some(ClientEvent::Privacy(false))), "应收到关闭确认: {ev:?}");
     assert!(!backend.privacy().is_enabled());
@@ -424,7 +440,7 @@ fn 隐私屏开关经被控端确认并在断开会话时自动关闭() {
     }));
 
     // 再次开启后直接断开：会话结束必须自动撤下遮罩并释放占位
-    session.send_privacy(true).unwrap();
+    session.send_privacy(true, false, PrivacyMode::Auto).unwrap();
     assert!(matches!(
         wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(true))),
         Some(ClientEvent::Privacy(true))
@@ -443,7 +459,7 @@ fn 系统不支持隐私屏时返回关闭状态() {
     backend.privacy().set_fail_on_enable(true);
 
     let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
-    session.send_privacy(true).unwrap();
+    session.send_privacy(true, false, PrivacyMode::Auto).unwrap();
     let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(_)));
     assert!(matches!(ev, Some(ClientEvent::Privacy(false))), "不支持时应回发关闭状态: {ev:?}");
     assert!(!backend.privacy().is_enabled());
@@ -565,9 +581,6 @@ fn 文件参数非法时立即返回错误且不产生传输事件() {
     let missing = src.path().join("不存在.txt");
     let err = session.send_files(&[missing], false).unwrap_err();
     assert!(err.contains("无法读取文件"), "err={err}");
-    // 目录不是普通文件
-    let err = session.send_files(&[src.path().to_path_buf()], false).unwrap_err();
-    assert!(err.contains("不是普通文件"), "err={err}");
     // 再混入一个合法文件：整批仍应被拒绝（先校验全部）
     let ok_file = src.path().join("ok.txt");
     std::fs::write(&ok_file, "ok").unwrap();
@@ -632,5 +645,305 @@ fn 发送过程中断开连接时文件传输线程能及时结束() {
     session.close();
     // close 已清空等待表并关闭连接：不应卡住（这里能执行到说明 close 返回）
     assert!(!session.is_connected());
+    host.stop();
+}
+
+/// 使用指定加密模式连接被控端。
+fn connect_with_encryption(
+    addr: std::net::SocketAddr,
+    encryption: EncryptionMode,
+) -> Result<ClientSession, ConnectError> {
+    let mut opts = ConnectOptions::new(addr, "880012", "加密测试主控端");
+    opts.encryption = encryption;
+    ClientSession::connect(opts)
+}
+
+#[test]
+fn 传输加密协商矩阵覆盖关闭优先与强制() {
+    use EncryptionMode::*;
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+
+    // (被控端设置, 主控端设置, 是否启用加密；None 表示应返回加密要求冲突)
+    let cases: &[(EncryptionMode, EncryptionMode, Option<bool>)] = &[
+        (Preferred, Preferred, Some(true)),
+        (Required, Required, Some(true)),
+        (Required, Preferred, Some(true)),
+        (Preferred, Required, Some(true)),
+        (Off, Off, Some(false)),
+        (Off, Preferred, Some(false)),
+        (Preferred, Off, Some(false)),
+        (Required, Off, None),
+        (Off, Required, None),
+    ];
+    for (host_mode, client_mode, expect) in cases {
+        state.set_encryption(*host_mode);
+        match connect_with_encryption(addr, *client_mode) {
+            Ok(mut session) => {
+                let encrypted = expect.unwrap_or_else(|| panic!("{host_mode:?}/{client_mode:?} 应冲突"));
+                assert_eq!(
+                    session.is_encrypted(),
+                    encrypted,
+                    "host={host_mode:?} client={client_mode:?}"
+                );
+                // 加密或明文模式下都能正常完成心跳与输入
+                let got = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Latency(_)));
+                assert!(got.is_some(), "host={host_mode:?} client={client_mode:?} 应收到心跳");
+                session.send_input(&InputEvent::MouseMove { x: 1, y: 2 }).unwrap();
+                assert!(wait_until(Duration::from_secs(3), || {
+                    backend.input_events().contains(&InputEvent::MouseMove { x: 1, y: 2 })
+                }));
+                session.close();
+                assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+            }
+            Err(ConnectError::Auth(AuthFail::EncryptionMismatch)) => {
+                assert!(expect.is_none(), "host={host_mode:?} client={client_mode:?} 不应冲突");
+            }
+            Err(other) => panic!("host={host_mode:?} client={client_mode:?} 连接失败: {other:?}"),
+        }
+    }
+    host.stop();
+}
+
+#[test]
+fn 多显示器切换会更换采集源并更新输入视口() {
+    let backend = TestBackend::new(320, 240);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    // 初始视口为主显示器（0 号，320x240）
+    assert!(wait_until(Duration::from_secs(3), || {
+        backend.input().viewport() == Some((0, 0, 320, 240))
+    }));
+
+    session.send_display(1).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Display(_)));
+    match ev {
+        Some(ClientEvent::Display(info)) => {
+            assert_eq!(info.index, 1);
+            assert_eq!((info.width, info.height), (640, 480));
+            assert_eq!((info.origin_x, info.origin_y), (320, 0));
+        }
+        other => panic!("应收到显示器切换事件: {other:?}"),
+    }
+    // 输入视口切换为第二显示器
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            backend.input().viewport() == Some((320, 0, 640, 480))
+        }),
+        "输入视口应更新为第二显示器: {:?}",
+        backend.input().viewport()
+    );
+    // 后续视频帧尺寸应变为 640x480
+    let frame = wait_for(&session, Duration::from_secs(4), |e| {
+        matches!(e, ClientEvent::Frame(f) if f.width == 640 && f.height == 480)
+    });
+    assert!(frame.is_some(), "切换后应收到 640x480 的视频帧");
+
+    // 请求不存在的显示器：回复当前显示器信息，不改变视口
+    session.send_display(99).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Display(_)));
+    assert!(matches!(ev, Some(ClientEvent::Display(ref d)) if d.index == 1));
+    assert_eq!(backend.input().viewport(), Some((320, 0, 640, 480)));
+
+    // 切回主显示器
+    session.send_display(0).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Display(_)));
+    assert!(matches!(ev, Some(ClientEvent::Display(ref d)) if d.index == 0 && d.width == 320));
+    assert!(wait_until(Duration::from_secs(3), || {
+        backend.input().viewport() == Some((0, 0, 320, 240))
+    }));
+
+    session.close();
+    host.stop();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+}
+
+#[test]
+fn 画质缩放后视频帧尺寸按比例缩小() {
+    let backend = TestBackend::new(320, 240);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    session.send_quality(15, 60, 50).unwrap();
+    let frame = wait_for(&session, Duration::from_secs(4), |e| {
+        matches!(e, ClientEvent::Frame(f) if f.width == 160 && f.height == 120)
+    });
+    assert!(frame.is_some(), "50% 缩放后应收到 160x120 的帧");
+    session.send_quality(15, 60, 100).unwrap();
+    let frame = wait_for(&session, Duration::from_secs(4), |e| {
+        matches!(e, ClientEvent::Frame(f) if f.width == 320 && f.height == 240)
+    });
+    assert!(frame.is_some(), "恢复 100% 后应收到 320x240 的帧");
+    session.close();
+    host.stop();
+}
+
+/// 构造带合法 PNG 签名与 IHDR 宽高的测试图片数据。
+fn sample_png(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&width.to_be_bytes());
+    png.extend_from_slice(&height.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png.extend_from_slice(payload);
+    png
+}
+
+#[test]
+fn 剪贴板图片支持双向同步() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 被控端 -> 主控端
+    let host_png = sample_png(12, 8, b"host-image");
+    backend.clipboard().lock().unwrap().set_image_png(&host_png);
+    let ev = wait_for(&session, Duration::from_secs(4), |e| {
+        matches!(e, ClientEvent::ClipboardImage { .. })
+    });
+    match ev {
+        Some(ClientEvent::ClipboardImage { width, height, png }) => {
+            assert_eq!((width, height), (12, 8));
+            assert_eq!(png, host_png);
+        }
+        other => panic!("应收到剪贴板图片事件: {other:?}"),
+    }
+
+    // 主控端 -> 被控端
+    let client_png = sample_png(3, 2, b"client-image");
+    session.send_clipboard_image(3, 2, &client_png).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            backend.clipboard().lock().unwrap().get_image_png().as_deref() == Some(client_png.as_slice())
+        }),
+        "被控端剪贴板应写入主控端图片"
+    );
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 被控端剪贴板文件可拉取下载且支持按路径下载() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let src = TempDir::new("remote-src");
+    let data: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let remote_file = src.path().join("远端文件.bin");
+    std::fs::write(&remote_file, &data).unwrap();
+
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    // 模拟被控端本地复制文件到剪贴板
+    backend.clipboard().lock().unwrap().set_files(&[remote_file.clone()]);
+    let ev = wait_for(&session, Duration::from_secs(4), |e| {
+        matches!(e, ClientEvent::RemoteClipboardFiles { .. })
+    });
+    let (batch, files) = match ev {
+        Some(ClientEvent::RemoteClipboardFiles { batch, files }) => (batch, files),
+        other => panic!("应收到远端剪贴板文件列表: {other:?}"),
+    };
+    assert!(batch > 0);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "远端文件.bin");
+    assert_eq!(files[0].size, data.len() as u64);
+
+    // 按批次下载
+    let save = TempDir::new("dl-batch");
+    let id = session
+        .pull_remote_file(batch, 0, None, save.path(), false)
+        .unwrap();
+    let finished = collect_finished_transfers(&session, 1, Duration::from_secs(10));
+    let u = finished.get(&id).expect("应收到下载完成事件");
+    assert!(u.finished && u.ok, "{u:?}");
+    assert_eq!(u.direction, TransferDirection::Download);
+    assert_eq!(u.error, None);
+    let local = u.local_path.clone().expect("下载成功应带本地保存路径");
+    assert_eq!(std::fs::read(&local).unwrap(), data);
+    assert_eq!(local.parent(), Some(save.path()));
+
+    // 按远端绝对路径下载到另一个目录
+    let save2 = TempDir::new("dl-path");
+    let id2 = session
+        .pull_remote_file(0, 0, Some(remote_file.to_string_lossy().to_string()), save2.path(), false)
+        .unwrap();
+    let finished2 = collect_finished_transfers(&session, 1, Duration::from_secs(10));
+    let u2 = finished2.get(&id2).expect("应收到按路径下载完成事件");
+    assert!(u2.ok, "{u2:?}");
+    let local2 = u2.local_path.clone().unwrap();
+    assert_eq!(std::fs::read(&local2).unwrap(), data);
+    assert_eq!(local2.file_name().unwrap().to_string_lossy(), "远端文件.bin");
+
+    // 下载不存在的路径：收到失败事件
+    let save3 = TempDir::new("dl-missing");
+    let id3 = session
+        .pull_remote_file(0, 0, Some(src.path().join("不存在.bin").to_string_lossy().to_string()), save3.path(), false)
+        .unwrap();
+    let finished3 = collect_finished_transfers(&session, 1, Duration::from_secs(5));
+    let u3 = finished3.get(&id3).expect("应收到下载失败事件");
+    assert!(u3.finished && !u3.ok, "{u3:?}");
+    assert_eq!(u3.direction, TransferDirection::Download);
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 递归发送目录保留目录结构与空目录() {
+    let recv = TempDir::new("recv-dir");
+    let src = TempDir::new("src-dir");
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) =
+        start_test_host_with_dir(&backend, "880012", recv.path().to_path_buf());
+
+    let bundle = src.path().join("资料夹");
+    std::fs::create_dir_all(bundle.join("sub")).unwrap();
+    std::fs::create_dir_all(bundle.join("empty")).unwrap();
+    std::fs::write(bundle.join("a.txt"), b"AAA").unwrap();
+    std::fs::write(bundle.join("sub").join("b.txt"), b"BBBB").unwrap();
+
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let ids = session.send_files(&[bundle.clone()], false).unwrap();
+    // 目录 + a.txt + empty + sub + sub/b.txt
+    assert_eq!(ids.len(), 5, "ids={ids:?}");
+    let finished = collect_finished_transfers(&session, ids.len(), Duration::from_secs(10));
+    assert_eq!(finished.len(), ids.len(), "所有目录/文件条目都应完成: {finished:?}");
+    for (id, u) in &finished {
+        assert!(u.ok, "条目 {id} 应成功: {u:?}");
+        assert_eq!(u.direction, TransferDirection::Upload);
+    }
+    assert_eq!(std::fs::read(recv.path().join("资料夹").join("a.txt")).unwrap(), b"AAA");
+    assert_eq!(std::fs::read(recv.path().join("资料夹").join("sub").join("b.txt")).unwrap(), b"BBBB");
+    assert!(recv.path().join("资料夹").join("empty").is_dir(), "空目录应被创建");
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn unicode文本与修饰键事件原样送达被控端() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    session.send_input(&InputEvent::Text { text: "中文输入😀".into() }).unwrap();
+    session
+        .send_input(&InputEvent::Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+            meta: true,
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || backend.input_events().len() >= 2));
+    let events = backend.input_events();
+    assert_eq!(events[0], InputEvent::Text { text: "中文输入😀".into() });
+    assert_eq!(
+        events[1],
+        InputEvent::Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: false,
+            meta: true,
+        }
+    );
+    session.close();
     host.stop();
 }

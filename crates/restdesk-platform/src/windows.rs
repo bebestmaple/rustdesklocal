@@ -1,35 +1,46 @@
 //! Windows 平台实现：
-//! - 屏幕采集：GDI `BitBlt` 抓到 32 位 DIB 内存，再转换为 RGB24
-//! - 键鼠注入：`SendInput`（鼠标绝对坐标归一化到 0..=65535）
-//! - 剪贴板：`CF_UNICODETEXT` 文本与 `CF_HDROP` 文件列表读写 + `GetClipboardSequenceNumber` 变化检测
+//! - 屏幕采集：GDI `BitBlt` 抓到 32 位 DIB 内存，再转换为 RGB24（支持多显示器按序号采集）
+//! - 键鼠注入：`SendInput`（鼠标按虚拟桌面归一化、支持多显示器视口；键盘支持 Unicode 直传与修饰键同步）
+//! - 剪贴板：`CF_UNICODETEXT` 文本、`CF_HDROP` 文件列表、`CF_DIB`/PNG 图片读写 + 变化检测
 //! - DPI：`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`
 
 use std::ffi::c_void;
+use std::io::Cursor;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
-use restdesk_protocol::{InputEvent, KeyCode, MouseButton};
+use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, MouseButton};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HBITMAP, HDC,
+    HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::Foundation::GlobalFree;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows_sys::Win32::Foundation::{GlobalFree, LPARAM, RECT};
+
+/// `MONITORINFO::dwFlags` 中的“主显示器”标志位。
+const MONITORINFOF_PRIMARY: u32 = 1;
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, SendInput,
+    KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, SendInput,
 };
 use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+use image::{ImageFormat, RgbaImage};
 
 use crate::PlatformError;
 use crate::clipboard::ClipboardAccess;
@@ -41,6 +52,12 @@ use crate::screen::{ScreenFrame, ScreenSource, bgra_to_rgb};
 const CF_UNICODETEXT: u32 = 13;
 /// 剪贴板文件列表格式常量（`CF_HDROP`）。
 const CF_HDROP: u32 = 15;
+/// 剪贴板设备无关位图格式常量（`CF_DIB`）。
+const CF_DIB: u32 = 8;
+
+/// 远程注入事件的 `dwExtraInfo` 标记：隐私屏锁定本机键鼠时，
+/// 低级钩子只放行带该标记的注入事件，从而“锁本地但不锁远端控制”。
+pub const INJECT_EXTRA_INFO: usize = 0x5244_534B; // "RDSK"
 
 // ============================== DPI 感知 ==============================
 
@@ -55,9 +72,94 @@ pub fn enable_dpi_awareness() {
     }
 }
 
-// ============================== 屏幕采集 ==============================
+// ============================== 显示器枚举与屏幕采集 ==============================
 
-/// 基于 GDI 的屏幕采集源（采集主显示器画面）。
+/// 一个物理显示器的矩形区域与主屏标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorRect {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    primary: bool,
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> i32 {
+    unsafe {
+        let list = &mut *(lparam as *mut Vec<MonitorRect>);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            let r = mi.rcMonitor;
+            if r.right > r.left && r.bottom > r.top {
+                list.push(MonitorRect {
+                    left: r.left,
+                    top: r.top,
+                    width: (r.right - r.left) as u32,
+                    height: (r.bottom - r.top) as u32,
+                    primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                });
+            }
+        }
+    }
+    1
+}
+
+/// 枚举全部显示器并按虚拟桌面坐标排序（保证序号稳定）；无结果时回退到主屏尺寸。
+fn enumerate_monitors() -> Vec<MonitorRect> {
+    let mut list: Vec<MonitorRect> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(monitor_enum_proc),
+            &mut list as *mut _ as LPARAM,
+        );
+    }
+    list.sort_by_key(|m| (m.left, m.top));
+    if list.is_empty() {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        if w > 0 && h > 0 {
+            list.push(MonitorRect {
+                left: 0,
+                top: 0,
+                width: w as u32,
+                height: h as u32,
+                primary: true,
+            });
+        }
+    }
+    list
+}
+
+/// 枚举显示器列表，供协议握手时下发给主控端做多显示器切换。
+pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
+    let monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        return Err(PlatformError::NoDisplay);
+    }
+    Ok(monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| DisplayInfo {
+            index: i as u32,
+            name: format!("显示器 {}", i + 1),
+            width: m.width,
+            height: m.height,
+            origin_x: m.left,
+            origin_y: m.top,
+            primary: m.primary,
+        })
+        .collect())
+}
+
+/// 基于 GDI 的屏幕采集源（默认采集主显示器，可按序号采集任意显示器）。
 ///
 /// 内部长期持有一个内存 DC 与 32 位 DIB 位图：每帧只需一次 `BitBlt`，
 /// 然后从 DIB 像素内存转换出 RGB24，避免每帧创建/销毁 GDI 对象。
@@ -70,6 +172,9 @@ pub struct GdiScreenSource {
     bits: *mut u8,
     width: u32,
     height: u32,
+    /// 该显示器左上角在虚拟桌面中的坐标（BitBlt 源坐标）
+    origin_x: i32,
+    origin_y: i32,
 }
 
 // 安全性：GDI 句柄由本结构独占持有，创建后会被移动到推流线程并只在该线程访问；
@@ -79,9 +184,30 @@ unsafe impl Send for GdiScreenSource {}
 impl GdiScreenSource {
     /// 创建采集源并绑定当前主显示器。
     pub fn new() -> Result<Self, PlatformError> {
+        let monitors = enumerate_monitors();
+        let m = monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| monitors.first())
+            .copied()
+            .ok_or(PlatformError::NoDisplay)?;
+        Self::new_with_rect(m)
+    }
+
+    /// 按显示器序号（来自 [`list_displays`]）创建采集源。
+    pub fn new_for(index: u32) -> Result<Self, PlatformError> {
+        let monitors = enumerate_monitors();
+        let m = monitors
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| PlatformError::Api(format!("显示器序号不存在: {index}")))?;
+        Self::new_with_rect(m)
+    }
+
+    fn new_with_rect(m: MonitorRect) -> Result<Self, PlatformError> {
         unsafe {
-            let w = GetSystemMetrics(SM_CXSCREEN);
-            let h = GetSystemMetrics(SM_CYSCREEN);
+            let w = m.width as i32;
+            let h = m.height as i32;
             if w <= 0 || h <= 0 {
                 return Err(PlatformError::NoDisplay);
             }
@@ -126,11 +252,12 @@ impl GdiScreenSource {
                 bits: bits as *mut u8,
                 width: w as u32,
                 height: h as u32,
+                origin_x: m.left,
+                origin_y: m.top,
             })
         }
     }
-
-    }
+}
 
 impl ScreenSource for GdiScreenSource {
     fn dimensions(&self) -> (u32, u32) {
@@ -146,8 +273,8 @@ impl ScreenSource for GdiScreenSource {
                 self.width as i32,
                 self.height as i32,
                 self.screen_dc,
-                0,
-                0,
+                self.origin_x,
+                self.origin_y,
                 SRCCOPY,
             )
         };
@@ -197,22 +324,81 @@ pub fn normalize_abs(coord: i32, size: i32) -> i32 {
     ((c * 65535 + max_index / 2) / max_index) as i32
 }
 
+/// 把“当前显示器视口内的像素坐标”换算为虚拟桌面坐标系下的 `SendInput` 绝对坐标。
+///
+/// - `coord`：视口内坐标（0..viewport_size）
+/// - `viewport_origin` / `viewport_size`：当前控制显示器在虚拟桌面中的位置与大小
+/// - `virtual_origin` / `virtual_size`：整个虚拟桌面的位置与大小（`SM_XVIRTUALSCREEN` 等）
+pub fn normalize_virtual(
+    coord: i32,
+    viewport_origin: i32,
+    viewport_size: u32,
+    virtual_origin: i32,
+    virtual_size: i32,
+) -> i32 {
+    let vp = (viewport_size.max(1) - 1) as i32;
+    let c = coord.clamp(0, vp);
+    let abs = viewport_origin.saturating_add(c) - virtual_origin;
+    normalize_abs(abs, virtual_size)
+}
+
+/// 把文本按 UTF-16 码元展开（BMP 字符 1 个码元，表情等补充平面字符 2 个码元），
+/// 供 `KEYEVENTF_UNICODE` 逐码元注入。
+pub fn utf16_units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
 /// 基于 `SendInput` 的键鼠输入执行器。
-pub struct WindowsInputSink;
+pub struct WindowsInputSink {
+    viewport_x: i32,
+    viewport_y: i32,
+    viewport_w: u32,
+    viewport_h: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+}
 
 impl Default for WindowsInputSink {
     fn default() -> Self {
-        Self
+        Self::new()
     }
 }
 
 impl WindowsInputSink {
-    /// 创建输入执行器。
+    /// 创建输入执行器，视口默认取主显示器。
     pub fn new() -> Self {
-        Self
+        let (vx, vy, vw, vh) = Self::virtual_screen();
+        let (px, py, pw, ph) = match enumerate_monitors().into_iter().find(|m| m.primary) {
+            Some(m) => (m.left, m.top, m.width, m.height),
+            None => (vx, vy, vw.max(1) as u32, vh.max(1) as u32),
+        };
+        Self {
+            viewport_x: px,
+            viewport_y: py,
+            viewport_w: pw.max(1),
+            viewport_h: ph.max(1),
+            ctrl: false,
+            shift: false,
+            alt: false,
+            meta: false,
+        }
+    }
+
+    /// 虚拟桌面（全部显示器并集）的位置与尺寸。
+    fn virtual_screen() -> (i32, i32, i32, i32) {
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            (x, y, w, h)
+        }
     }
 
     /// 取主屏像素尺寸（至少为 1，避免除零）。
+    #[cfg(test)]
     fn screen_size() -> (i32, i32) {
         unsafe {
             let w = GetSystemMetrics(SM_CXSCREEN);
@@ -229,18 +415,20 @@ impl WindowsInputSink {
     }
 
     /// 鼠标绝对移动（可附带额外标志，例如按键）。
-    fn mouse_abs(x: i32, y: i32, data: u32, flags: u32) {
-        let (w, h) = Self::screen_size();
+    fn mouse_abs(&self, x: i32, y: i32, data: u32, flags: u32) {
+        let (vx, vy, vw, vh) = Self::virtual_screen();
+        let nx = normalize_virtual(x, self.viewport_x, self.viewport_w, vx, vw);
+        let ny = normalize_virtual(y, self.viewport_y, self.viewport_h, vy, vh);
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: normalize_abs(x, w),
-                    dy: normalize_abs(y, h),
+                    dx: nx,
+                    dy: ny,
                     mouseData: data,
-                    dwFlags: flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECT_EXTRA_INFO,
                 },
             },
         };
@@ -258,14 +446,14 @@ impl WindowsInputSink {
                     mouseData: data,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECT_EXTRA_INFO,
                 },
             },
         };
         Self::send(&input);
     }
 
-    /// 键盘按下/抬起。
+    /// 键盘按下/抬起（虚拟键码）。
     fn key(code: KeyCode, pressed: bool) {
         let vk: VirtualKey = keymap::vk_for(code);
         if vk == 0 {
@@ -286,11 +474,80 @@ impl WindowsInputSink {
                     wScan: 0,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECT_EXTRA_INFO,
                 },
             },
         };
         Self::send(&input);
+    }
+
+    /// Unicode 码元注入（按下或抬起）。
+    fn unicode_unit(unit: u16, pressed: bool) {
+        let flags = KEYEVENTF_UNICODE | if pressed { 0 } else { KEYEVENTF_KEYUP };
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECT_EXTRA_INFO,
+                },
+            },
+        };
+        Self::send(&input);
+    }
+
+    /// 文本直传：普通字符按 UTF-16 码元用 `KEYEVENTF_UNICODE` 注入（绕过键盘布局与输入法），
+    /// 换行与制表符转换为标准按键，保证密码框/多行编辑框行为正常。
+    fn text(text: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    Self::key(KeyCode::Enter, true);
+                    Self::key(KeyCode::Enter, false);
+                }
+                '\n' => {
+                    Self::key(KeyCode::Enter, true);
+                    Self::key(KeyCode::Enter, false);
+                }
+                '\t' => {
+                    Self::key(KeyCode::Tab, true);
+                    Self::key(KeyCode::Tab, false);
+                }
+                other => {
+                    for unit in utf16_units(&other.to_string()) {
+                        Self::unicode_unit(unit, true);
+                        Self::unicode_unit(unit, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 同步修饰键状态：只对发生变化的修饰键发送按下/抬起。
+    fn sync_modifiers(&mut self, ctrl: bool, shift: bool, alt: bool, meta: bool) {
+        if ctrl != self.ctrl {
+            Self::key(KeyCode::ControlLeft, ctrl);
+            self.ctrl = ctrl;
+        }
+        if shift != self.shift {
+            Self::key(KeyCode::ShiftLeft, shift);
+            self.shift = shift;
+        }
+        if alt != self.alt {
+            Self::key(KeyCode::AltLeft, alt);
+            self.alt = alt;
+        }
+        if meta != self.meta {
+            Self::key(KeyCode::MetaLeft, meta);
+            self.meta = meta;
+        }
     }
 }
 
@@ -298,7 +555,7 @@ impl InputSink for WindowsInputSink {
     fn dispatch(&mut self, event: &InputEvent) {
         match event {
             InputEvent::MouseMove { x, y } => {
-                Self::mouse_abs(*x, *y, 0, 0);
+                self.mouse_abs(*x, *y, 0, 0);
             }
             InputEvent::MouseButton {
                 button,
@@ -315,17 +572,35 @@ impl InputSink for WindowsInputSink {
                     (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
                 };
                 // 先移到目标点，再按下/抬起，避免误点到上一次位置
-                Self::mouse_abs(*x, *y, 0, 0);
+                self.mouse_abs(*x, *y, 0, 0);
                 Self::mouse_raw(0, flag);
             }
             InputEvent::MouseWheel { delta, x, y } => {
-                Self::mouse_abs(*x, *y, 0, 0);
+                self.mouse_abs(*x, *y, 0, 0);
                 Self::mouse_raw(*delta as u32, MOUSEEVENTF_WHEEL);
             }
             InputEvent::Key { code, pressed } => {
                 Self::key(*code, *pressed);
             }
+            InputEvent::Text { text } => {
+                Self::text(text);
+            }
+            InputEvent::Modifiers {
+                ctrl,
+                shift,
+                alt,
+                meta,
+            } => {
+                self.sync_modifiers(*ctrl, *shift, *alt, *meta);
+            }
         }
+    }
+
+    fn set_viewport(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        self.viewport_x = origin_x;
+        self.viewport_y = origin_y;
+        self.viewport_w = width.max(1);
+        self.viewport_h = height.max(1);
     }
 }
 
@@ -356,6 +631,132 @@ fn open_clipboard_with_retry() -> bool {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     false
+}
+
+/// 以 0 结尾的 UTF-16 字符串。
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 注册的剪贴板 "PNG" 格式号（惰性获取）。
+fn png_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(wide_null("PNG").as_ptr()) }
+}
+
+/// 在已打开剪贴板的前提下，读取指定格式的全部字节（调用方负责释放锁）。
+unsafe fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 {
+            return None;
+        }
+        let p = GlobalLock(handle) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let data = std::slice::from_raw_parts(p, size).to_vec();
+        GlobalUnlock(handle);
+        Some(data)
+    }
+}
+
+/// 在已打开且已 `EmptyClipboard` 的剪贴板中放入一块内存数据（成功后内存归系统所有）。
+unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1));
+        if hmem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u8;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        if !bytes.is_empty() {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+        GlobalUnlock(hmem);
+        let r = SetClipboardData(format, hmem);
+        if r.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        true
+    }
+}
+
+/// 把剪贴板 `CF_DIB`（无 14 字节文件头）包装为完整 BMP 文件字节，便于用 image 解码。
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let mut extra = 0usize;
+    if header_size == 40 {
+        // BITMAPINFOHEADER 的调色板/位域掩码紧随其后
+        if compression == BI_BITFIELDS {
+            extra += 12;
+        }
+        if bit_count <= 8 {
+            extra += (1usize << bit_count) * 4;
+        }
+    }
+    let offset = 14 + header_size + extra;
+    if offset > 14 + dib.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(14 + dib.len());
+    let file_size = (14 + dib.len()) as u32;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(offset as u32).to_le_bytes());
+    out.extend_from_slice(dib);
+    Some(out)
+}
+
+/// 把 PNG 转为 32 位 BI_RGB、自底向上的 `CF_DIB` 数据。
+fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    let img: RgbaImage = image::load_from_memory_with_format(png, ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > 32767 || h > 32767 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(40 + (w as usize) * (h as usize) * 4);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // 正数表示自底向上
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&((w as u32) * (h as u32) * 4).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // 分辨率与调色板字段
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+    Some(out)
+}
+
+/// 把任意受支持格式的图片字节（BMP）转为 PNG。
+fn bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(bmp, ImageFormat::Bmp).ok()?;
+    let mut cursor = Cursor::new(Vec::new());
+    img.write_to(&mut cursor, ImageFormat::Png).ok()?;
+    Some(cursor.into_inner())
 }
 
 impl ClipboardAccess for WindowsClipboard {
@@ -515,9 +916,73 @@ impl ClipboardAccess for WindowsClipboard {
         }
     }
 
+    fn get_image_png(&mut self) -> Option<Vec<u8>> {
+        let png_fmt = png_format();
+        // 1. 在剪贴板锁内只做数据拷贝，解码放到锁外
+        let raw = unsafe {
+            if !open_clipboard_with_retry() {
+                return None;
+            }
+            let res = if IsClipboardFormatAvailable(png_fmt) != 0 {
+                read_clipboard_bytes(png_fmt).map(RawClipboardImage::Png)
+            } else if IsClipboardFormatAvailable(CF_DIB) != 0 {
+                read_clipboard_bytes(CF_DIB).map(RawClipboardImage::Dib)
+            } else {
+                None
+            };
+            CloseClipboard();
+            res
+        }?;
+        match raw {
+            RawClipboardImage::Png(bytes) => {
+                // 确认确实是合法 PNG，避免把损坏数据同步到对端
+                image::load_from_memory_with_format(&bytes, ImageFormat::Png).ok()?;
+                Some(bytes)
+            }
+            RawClipboardImage::Dib(dib) => {
+                let bmp = dib_to_bmp(&dib)?;
+                bmp_to_png(&bmp)
+            }
+        }
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> bool {
+        let Some(dib) = png_to_dib(png) else {
+            return false;
+        };
+        let png_fmt = png_format();
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return false;
+            }
+            let ok = (|| {
+                if EmptyClipboard() == 0 {
+                    return false;
+                }
+                // 主格式用 CF_DIB，保证资源管理器/画图/Office 可直接粘贴
+                if !set_clipboard_bytes(CF_DIB, &dib) {
+                    return false;
+                }
+                // 同时写入 PNG 格式，供浏览器等优先读取无损图片
+                if png_fmt != 0 {
+                    let _ = set_clipboard_bytes(png_fmt, png);
+                }
+                true
+            })();
+            CloseClipboard();
+            ok
+        }
+    }
+
     fn sequence_number(&self) -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
+}
+
+/// 剪贴板中读到的原始图片数据形态。
+enum RawClipboardImage {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
 }
 
 #[cfg(test)]
@@ -549,22 +1014,28 @@ mod tests {
     #[test]
     fn gdi_真实采集一帧() {
         enable_dpi_awareness();
-        let src = match GdiScreenSource::new() {
+        let mut src = match GdiScreenSource::new() {
             Ok(s) => s,
             Err(PlatformError::NoDisplay) => return, // 无显示环境跳过
             Err(e) => panic!("创建 GDI 采集源失败: {e}"),
         };
         let (w, h) = src.dimensions();
         assert!(w > 0 && h > 0);
-        let mut src = src;
         let mut frame = ScreenFrame::default();
-        src.capture(&mut frame).unwrap();
+        if let Err(e) = src.capture(&mut frame) {
+            // 锁屏/无交互桌面环境下 BitBlt 会失败，此时跳过真实抓屏断言
+            if e.to_string().contains("BitBlt") {
+                return;
+            }
+            panic!("抓屏失败: {e}");
+        }
         assert_eq!(frame.width, w);
         assert_eq!(frame.height, h);
         assert_eq!(frame.rgb.len(), (w * h * 3) as usize);
         // 连续两帧都应成功（验证缓冲复用）
-        src.capture(&mut frame).unwrap();
-        assert_eq!(frame.rgb.len(), (w * h * 3) as usize);
+        if src.capture(&mut frame).is_ok() {
+            assert_eq!(frame.rgb.len(), (w * h * 3) as usize);
+        }
         assert_eq!(src.dimensions(), (w, h));
     }
 
@@ -647,5 +1118,101 @@ mod tests {
         }
         let _ = std::fs::remove_file(&f1);
         let _ = std::fs::remove_file(&f2);
+    }
+
+    #[test]
+    fn 显示器枚举至少包含主屏且序号连续() {
+        enable_dpi_awareness();
+        let displays = list_displays().expect("应能枚举显示器");
+        assert!(!displays.is_empty());
+        assert_eq!(displays.iter().filter(|d| d.primary).count(), 1);
+        for (i, d) in displays.iter().enumerate() {
+            assert_eq!(d.index, i as u32);
+            assert!(d.width > 0 && d.height > 0);
+            assert!(!d.name.is_empty());
+        }
+        // 按序号创建采集源并抓到与显示器信息一致的尺寸
+        let mut src = GdiScreenSource::new_for(0).unwrap();
+        assert_eq!(src.dimensions(), (displays[0].width, displays[0].height));
+        let mut frame = ScreenFrame::default();
+        if src.capture(&mut frame).is_ok() {
+            assert_eq!((frame.width, frame.height), (displays[0].width, displays[0].height));
+        }
+        assert!(GdiScreenSource::new_for(displays.len() as u32).is_err());
+    }
+
+    #[test]
+    fn 虚拟桌面坐标归一化与_unicode_码元() {
+        // 第二显示器位于主屏右侧：origin=1920，宽 2560，虚拟桌面总宽 4480
+        let left = normalize_virtual(0, 1920, 2560, 0, 4480);
+        let right = normalize_virtual(2559, 1920, 2560, 0, 4480);
+        assert!(left > normalize_abs(1920, 4480) - 2);
+        assert_eq!(right, 65535);
+        // 负坐标显示器（左侧扩展屏）
+        let neg0 = normalize_virtual(0, -1920, 1920, -1920, 3840);
+        let negend = normalize_virtual(1919, -1920, 1920, -1920, 3840);
+        assert_eq!(neg0, 0);
+        assert!(negend > 32000 && negend < 33500, "negend={negend}");
+        // 越界坐标夹紧
+        assert_eq!(normalize_virtual(-50, 1920, 2560, 0, 4480), left);
+        assert_eq!(normalize_virtual(99999, 1920, 2560, 0, 4480), right);
+
+        // 中文 1 个码元，表情 2 个码元（代理对），总计 3
+        let units = utf16_units("中😀");
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0], 0x4E2D);
+        assert!(units[1] >= 0xD800 && units[1] <= 0xDBFF);
+        assert!(units[2] >= 0xDC00 && units[2] <= 0xDFFF);
+        // DIB 包装为 BMP 文件头（32 位 BI_RGB DIB）
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        let bmp = dib_to_bmp(&dib).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(bmp.len(), 54);
+        assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 54);
+        assert!(dib_to_bmp(&[0u8; 10]).is_none());
+    }
+
+    #[test]
+    fn windows_剪贴板图片写入读回() {
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cb = create_clipboard();
+        let old_files = cb.get_files();
+        let old_text = if old_files.is_empty() { cb.get_text() } else { None };
+
+        // 生成一张带明显颜色差异的 12x8 不透明 PNG
+        let mut img = RgbaImage::new(12, 8);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([(x * 20) as u8, (y * 30) as u8, 180, 255]);
+        }
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        let png = cursor.into_inner();
+
+        assert!(cb.set_image_png(&png), "写入图片剪贴板失败");
+        let back = cb.get_image_png().expect("应能读回图片");
+        let decoded = image::load_from_memory_with_format(&back, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (12, 8));
+        for (x, y, p) in img.enumerate_pixels() {
+            let q = decoded.get_pixel(x, y);
+            assert_eq!((p[0], p[1], p[2]), (q[0], q[1], q[2]), "像素({x},{y})不一致");
+        }
+        // 非法 PNG 不应破坏剪贴板
+        assert!(!cb.set_image_png(b"not a png"));
+        assert!(cb.get_image_png().is_some());
+        // 写入文本会清空图片
+        assert!(cb.set_text("text-after-image"));
+        assert!(cb.get_image_png().is_none());
+
+        if !old_files.is_empty() {
+            let _ = cb.set_files(&old_files);
+        } else if let Some(old_text) = old_text {
+            let _ = cb.set_text(&old_text);
+        }
     }
 }

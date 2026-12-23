@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use restdesk_protocol::frame::{FrameKind, MAX_FRAME_LEN};
 
+use crate::cipher::FrameCipher;
+
 /// 从任意可读流中读取一帧（阻塞直到读完或出错）。
 ///
 /// 返回 `io::ErrorKind::UnexpectedEof` 表示对端已正常关闭连接。
@@ -62,8 +64,13 @@ pub fn write_frame_to<W: Write>(writer: &mut W, kind: FrameKind, payload: &[u8])
 ///
 /// `TcpStream` 支持 `try_clone`，可以通过 [`Conn::try_clone`] 得到独立的读写句柄，
 /// 从而在一个线程阻塞读、另一个线程阻塞写。实际使用时写端常配合 `Arc<Mutex<Conn>>`。
+///
+/// 握手完成并协商启用加密后，可分别通过 [`Conn::set_send_cipher`] 与
+/// [`Conn::set_recv_cipher`] 为写方向/读方向启用帧级 AEAD 加密；读写的计数器彼此独立。
 pub struct Conn {
     stream: TcpStream,
+    send_cipher: Option<FrameCipher>,
+    recv_cipher: Option<FrameCipher>,
 }
 
 impl Conn {
@@ -71,7 +78,31 @@ impl Conn {
     pub fn new(stream: TcpStream) -> io::Result<Self> {
         // 关闭 Nagle 算法，降低键鼠事件与小控制消息的延迟
         let _ = stream.set_nodelay(true);
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            send_cipher: None,
+            recv_cipher: None,
+        })
+    }
+
+    /// 为写方向启用帧级加密（发送计数器从 0 开始）。
+    pub fn set_send_cipher(&mut self, key: &[u8; 32]) {
+        self.send_cipher = Some(FrameCipher::new(key));
+    }
+
+    /// 为读方向启用帧级加密（接收计数器从 0 开始）。
+    pub fn set_recv_cipher(&mut self, key: &[u8; 32]) {
+        self.recv_cipher = Some(FrameCipher::new(key));
+    }
+
+    /// 写方向是否已启用加密。
+    pub fn is_send_encrypted(&self) -> bool {
+        self.send_cipher.is_some()
+    }
+
+    /// 读方向是否已启用加密。
+    pub fn is_recv_encrypted(&self) -> bool {
+        self.recv_cipher.is_some()
     }
 
     /// 主动连接到远端并封装。
@@ -84,20 +115,38 @@ impl Conn {
     }
 
     /// 克隆出一个指向同一底层连接的句柄（用于读写分离）。
+    ///
+    /// 加密状态不会复制：克隆后用 [`Conn::set_send_cipher`] / [`Conn::set_recv_cipher`]
+    /// 按方向单独配置（或直接对克隆前的连接配置后再克隆的旧用法仅适用于明文）。
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             stream: self.stream.try_clone()?,
+            send_cipher: None,
+            recv_cipher: None,
         })
     }
 
-    /// 阻塞读取一帧。
+    /// 阻塞读取一帧（已启用接收加密时自动解密并校验）。
     pub fn read_frame(&mut self) -> io::Result<(FrameKind, Vec<u8>)> {
-        read_frame_from(&mut self.stream)
+        let (kind, payload) = read_frame_from(&mut self.stream)?;
+        match self.recv_cipher.as_mut() {
+            Some(cipher) => {
+                let plain = cipher.open(kind, &payload)?;
+                Ok((kind, plain))
+            }
+            None => Ok((kind, payload)),
+        }
     }
 
-    /// 阻塞写入一帧并刷新。
+    /// 阻塞写入一帧并刷新（已启用发送加密时先加密）。
     pub fn write_frame(&mut self, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
-        write_frame_to(&mut self.stream, kind, payload)
+        match self.send_cipher.as_mut() {
+            Some(cipher) => {
+                let sealed = cipher.seal(kind, payload)?;
+                write_frame_to(&mut self.stream, kind, &sealed)
+            }
+            None => write_frame_to(&mut self.stream, kind, payload),
+        }
     }
 
     /// 设置读超时（`None` 表示永久阻塞）。
@@ -242,5 +291,70 @@ mod tests {
         drop(listener);
         let result = Conn::connect(addr, Some(Duration::from_millis(500)));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn 加密连接双向收发并拒绝被篡改的帧() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c2h = [0x11u8; 32];
+        let h2c = [0x22u8; 32];
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = Conn::new(stream).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            conn.set_recv_cipher(&c2h);
+            // 克隆句柄单独设置写方向密钥
+            let mut writer = conn.try_clone().unwrap();
+            writer.set_send_cipher(&h2c);
+            assert!(writer.is_send_encrypted());
+            assert!(conn.is_recv_encrypted());
+            let (kind, payload) = conn.read_frame().unwrap();
+            assert_eq!(kind, FrameKind::Input);
+            assert_eq!(payload, b"hello");
+            writer.write_frame(FrameKind::Quality, b"world").unwrap();
+            writer.write_frame(FrameKind::Ping, b"again").unwrap();
+        });
+        let mut conn = Conn::connect(addr, Some(Duration::from_secs(5))).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.set_send_cipher(&c2h);
+        let mut reader = conn.try_clone().unwrap();
+        reader.set_recv_cipher(&h2c);
+        conn.write_frame(FrameKind::Input, b"hello").unwrap();
+        let (kind, payload) = reader.read_frame().unwrap();
+        assert_eq!(kind, FrameKind::Quality);
+        assert_eq!(payload, b"world");
+        let (kind, payload) = reader.read_frame().unwrap();
+        assert_eq!(kind, FrameKind::Ping);
+        assert_eq!(payload, b"again");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn 加密帧在网络上不可读且篡改后读取失败() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = [5u8; 32];
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // 直接抓取原始线上字节，确认不是明文
+            let (kind, raw) = read_frame_from(&mut stream).unwrap();
+            assert_eq!(kind, FrameKind::Clipboard);
+            assert_ne!(raw, b"secret-text");
+            // 改一个字节后回写同样长度的坏帧
+            let mut bad = raw.clone();
+            bad[0] ^= 0x55;
+            write_frame_to(&mut stream, kind, &bad).unwrap();
+        });
+        let mut conn = Conn::connect(addr, Some(Duration::from_secs(5))).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.set_send_cipher(&key);
+        conn.write_frame(FrameKind::Clipboard, b"secret-text").unwrap();
+        let mut reader = conn.try_clone().unwrap();
+        reader.set_recv_cipher(&key);
+        let err = reader.read_frame().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("解密失败"));
+        server.join().unwrap();
     }
 }

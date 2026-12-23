@@ -29,6 +29,44 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// 将 RGB24 图像按百分比缩小（25..=100，最近邻采样），用于低带宽下的画质/带宽自适应。
+///
+/// 返回 `(缩放后 RGB 数据, 宽, 高)`；`scale_percent >= 100` 时直接复制原图并保持尺寸。
+pub fn downscale_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    scale_percent: u8,
+) -> Result<(Vec<u8>, u16, u16), EncodeError> {
+    if width == 0 || height == 0 {
+        return Err(EncodeError::ZeroDimension);
+    }
+    let expected = (width as usize) * (height as usize) * 3;
+    if rgb.len() != expected {
+        return Err(EncodeError::DimensionMismatch {
+            expected,
+            actual: rgb.len(),
+        });
+    }
+    let scale = scale_percent.clamp(25, 100);
+    if scale == 100 {
+        return Ok((rgb.to_vec(), width as u16, height as u16));
+    }
+    let dw = (((width as u64) * scale as u64 + 50) / 100).max(1) as u32;
+    let dh = (((height as u64) * scale as u64 + 50) / 100).max(1) as u32;
+    let mut out = Vec::with_capacity((dw as usize) * (dh as usize) * 3);
+    let sw = width as usize;
+    for dy in 0..dh {
+        let sy = ((dy as u64) * height as u64 / dh as u64) as usize;
+        for dx in 0..dw {
+            let sx = ((dx as u64) * width as u64 / dw as u64) as usize;
+            let idx = (sy * sw + sx) * 3;
+            out.extend_from_slice(&rgb[idx..idx + 3]);
+        }
+    }
+    Ok((out, dw as u16, dh as u16))
+}
+
 /// 将 RGB24 图像编码为 JPEG 写入 `out`（会先清空 `out`，可复用其内存）。
 ///
 /// `quality` 取值范围 1..=100，越界会被夹紧。
@@ -140,5 +178,53 @@ mod tests {
         let e = EncodeError::Jpeg("x".into());
         assert!(e.to_string().contains("JPEG"));
         let _: &dyn std::error::Error = &e;
+    }
+
+    #[test]
+    fn 缩小图像尺寸与采样正确() {
+        // 4x4 图像：左上红、右上绿、左下蓝、右下白
+        let mut rgb = Vec::with_capacity(4 * 4 * 3);
+        for y in 0..4 {
+            for x in 0..4 {
+                let px: [u8; 3] = match (x < 2, y < 2) {
+                    (true, true) => [255, 0, 0],
+                    (false, true) => [0, 255, 0],
+                    (true, false) => [0, 0, 255],
+                    (false, false) => [255, 255, 255],
+                };
+                rgb.extend_from_slice(&px);
+            }
+        }
+        let (half, w, h) = downscale_rgb(&rgb, 4, 4, 50).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(half.len(), 2 * 2 * 3);
+        // 最近邻采样取每个象限左上角像素
+        assert_eq!(&half[0..3], &[255, 0, 0]);
+        assert_eq!(&half[3..6], &[0, 255, 0]);
+        assert_eq!(&half[6..9], &[0, 0, 255]);
+        assert_eq!(&half[9..12], &[255, 255, 255]);
+
+        // 100% 与越界值夹紧：输出与原图一致
+        let (full, w, h) = downscale_rgb(&rgb, 4, 4, 100).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(full, rgb);
+        let (clamped, w, h) = downscale_rgb(&rgb, 4, 4, 5).unwrap();
+        assert_eq!((w, h), (1, 1)); // 25% 时 4*0.25=1
+        assert_eq!(&clamped[..], &[255, 0, 0]);
+
+        // 非方形尺寸按比例取整
+        let src = vec![0u8; 320 * 240 * 3];
+        let (_, w, h) = downscale_rgb(&src, 320, 240, 75).unwrap();
+        assert_eq!((w, h), (240, 180));
+
+        // 参数错误
+        assert_eq!(
+            downscale_rgb(&[], 0, 10, 50).unwrap_err(),
+            EncodeError::ZeroDimension
+        );
+        assert!(matches!(
+            downscale_rgb(&[0u8; 5], 2, 2, 50).unwrap_err(),
+            EncodeError::DimensionMismatch { .. }
+        ));
     }
 }

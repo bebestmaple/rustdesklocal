@@ -8,6 +8,10 @@ use restdesk_protocol::InputEvent;
 pub trait InputSink: Send {
     /// 执行一条输入事件。
     fn dispatch(&mut self, event: &InputEvent);
+
+    /// 设置当前控制目标显示器的视口（虚拟桌面坐标）：
+    /// 鼠标坐标是相对于该显示器左上角的像素，实际注入时需加上 `origin_x/origin_y`。
+    fn set_viewport(&mut self, _origin_x: i32, _origin_y: i32, _width: u32, _height: u32) {}
 }
 
 /// 空实现：不执行任何输入（无显示环境或不需要真实注入时使用）。
@@ -24,12 +28,18 @@ impl InputSink for NullInputSink {
 #[derive(Debug, Clone, Default)]
 pub struct RecordingInputSink {
     events: Arc<Mutex<Vec<InputEvent>>>,
+    viewport: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
 }
 
 impl RecordingInputSink {
     /// 创建空的记录器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 读取最近一次设置的视口。
+    pub fn viewport(&self) -> Option<(i32, i32, u32, u32)> {
+        *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 获取共享的事件列表。
@@ -62,6 +72,11 @@ impl InputSink for RecordingInputSink {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(event.clone());
+    }
+
+    fn set_viewport(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((origin_x, origin_y, width, height));
     }
 }
 
