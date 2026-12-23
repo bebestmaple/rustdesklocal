@@ -28,7 +28,8 @@ use restdesk_protocol::auth::{NONCE_BYTES, random_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
+    ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg, DisplayInfo, DisplayMsg,
+    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
     FileResult, InputEvent, PermissionKind, Permissions, PingMsg, PongMsg, PrivacyMsg, QualityMsg,
     RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk, decode_image_payload,
     decode_json, encode_file_chunk, encode_image_payload, encode_json, encode_video_payload,
@@ -336,13 +337,15 @@ pub fn handle_connection(
     // 在回复认证成功之前获取剪贴板基准，避免主控端收到成功响应后立即复制的内容被误当成“旧内容”而漏同步
     let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> =
         Arc::new(Mutex::new(backend.create_clipboard()));
-    let (initial_seq, initial_files, initial_image, initial_text) = {
+    let (initial_seq, initial_files, initial_image, initial_text, initial_html, initial_rtf) = {
         let mut cb = lock_clip(&clipboard);
         (
             cb.sequence_number(),
             cb.get_files(),
             cb.get_image_png(),
             cb.get_text(),
+            cb.get_html(),
+            cb.get_rtf(),
         )
     };
 
@@ -391,7 +394,12 @@ pub fn handle_connection(
     // 会话期间读超时放宽到空闲超时；主控端每 2 秒一次的 Ping 会持续刷新
     let _ = conn.set_read_timeout(Some(SESSION_IDLE_TIMEOUT));
 
-    let last_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_text));
+    let last_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_text.clone()));
+    let last_rich: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(rich_hash(
+        &initial_html,
+        &initial_rtf,
+        &initial_text,
+    )));
     let last_image: Arc<Mutex<Option<u64>>> =
         Arc::new(Mutex::new(initial_image.as_deref().map(content_hash)));
     let last_files_sig: Arc<Mutex<Option<u64>>> =
@@ -425,6 +433,7 @@ pub fn handle_connection(
         let stop = Arc::clone(&stop);
         let clipboard = Arc::clone(&clipboard);
         let last_clip = Arc::clone(&last_clip);
+        let last_rich = Arc::clone(&last_rich);
         let last_image = Arc::clone(&last_image);
         let last_files_sig = Arc::clone(&last_files_sig);
         let remote_batches = Arc::clone(&remote_batches);
@@ -437,6 +446,7 @@ pub fn handle_connection(
                     &writer,
                     initial_seq,
                     &last_clip,
+                    &last_rich,
                     &last_image,
                     &last_files_sig,
                     &remote_batches,
@@ -505,9 +515,39 @@ pub fn handle_connection(
                         let ok = lock_clip(&clipboard).set_text(&msg.text);
                         if ok {
                             *lock_mutex(&last_clip) = Some(msg.text);
+                            *lock_mutex(&last_rich) = None;
                             *lock_mutex(&last_image) = None;
                             *lock_mutex(&last_files_sig) = None;
                             lock_mutex(&remote_batches).clear();
+                        }
+                    }
+                }
+                FrameKind::ClipboardRich => {
+                    if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
+                        log::debug!("剪贴板权限未开启，忽略富文本同步");
+                    } else if let Ok(msg) = decode_json::<ClipboardRichMsg>(&payload) {
+                        if msg.is_empty() {
+                            continue;
+                        }
+                        let ok = lock_clip(&clipboard).set_rich(
+                            msg.html.as_deref(),
+                            msg.rtf.as_deref(),
+                            msg.text.as_deref(),
+                        );
+                        if ok {
+                            *lock_mutex(&last_rich) =
+                                rich_hash(&msg.html, &msg.rtf, &msg.text);
+                            *lock_mutex(&last_clip) = msg.text.clone();
+                            *lock_mutex(&last_image) = None;
+                            *lock_mutex(&last_files_sig) = None;
+                            lock_mutex(&remote_batches).clear();
+                            log::debug!(
+                                "已写入主控端同步的富文本剪贴板（HTML={} RTF={}）",
+                                msg.html.is_some(),
+                                msg.rtf.is_some()
+                            );
+                        } else {
+                            log::warn!("写入富文本剪贴板失败");
                         }
                     }
                 }
@@ -523,6 +563,7 @@ pub fn handle_connection(
                                 if ok {
                                     *lock_mutex(&last_image) = Some(content_hash(&png));
                                     *lock_mutex(&last_clip) = None;
+                                    *lock_mutex(&last_rich) = None;
                                     *lock_mutex(&last_files_sig) = None;
                                     lock_mutex(&remote_batches).clear();
                                     log::debug!("已写入主控端同步的剪贴板图片（{w}x{h}）");
@@ -583,6 +624,43 @@ pub fn handle_connection(
                 }
                 FrameKind::Display => {
                     if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
+                        // 全部显示器合并视图：按虚拟桌面坐标拼接各显示器采集源
+                        if req.index == ALL_DISPLAYS_INDEX && current_index != ALL_DISPLAYS_INDEX {
+                            let reply_info = match backend.create_all_screens() {
+                                Ok(merged) => {
+                                    let info = merged.info().clone();
+                                    {
+                                        let mut slot = lock_mutex(&screen_slot);
+                                        slot.screen = Box::new(merged);
+                                        slot.generation = slot.generation.wrapping_add(1);
+                                    }
+                                    input_sink.set_viewport(
+                                        info.origin_x,
+                                        info.origin_y,
+                                        info.width,
+                                        info.height,
+                                    );
+                                    log::info!(
+                                        "切换到全部显示器合并视图（{}x{}，起点 {},{}）",
+                                        info.width,
+                                        info.height,
+                                        info.origin_x,
+                                        info.origin_y
+                                    );
+                                    current_index = ALL_DISPLAYS_INDEX;
+                                    current_display = info.clone();
+                                    DisplayMsg::from_info(&info)
+                                }
+                                Err(e) => {
+                                    log::warn!("创建全部显示器合并采集源失败: {e}");
+                                    DisplayMsg::from_info(&current_display)
+                                }
+                            };
+                            if let Ok(bytes) = encode_json(&reply_info) {
+                                let _ = write_locked(&writer, FrameKind::Display, &bytes);
+                            }
+                            continue;
+                        }
                         let target = displays.iter().find(|d| d.index == req.index).cloned();
                         let reply_info = match target {
                             Some(info) if info.index != current_index => {
@@ -780,6 +858,7 @@ pub fn handle_connection(
                         let ok = lock_clip(&clipboard).set_files(&paths);
                         if ok {
                             *lock_mutex(&last_clip) = None;
+                            *lock_mutex(&last_rich) = None;
                             *lock_mutex(&last_image) = None;
                             *lock_mutex(&last_files_sig) = Some(files_signature(&paths));
                             lock_mutex(&remote_batches).clear();
@@ -1332,6 +1411,7 @@ fn clipboard_loop(
     writer: &Mutex<Conn>,
     initial_seq: u32,
     last_clip: &Mutex<Option<String>>,
+    last_rich: &Mutex<Option<u64>>,
     last_image: &Mutex<Option<u64>>,
     last_files_sig: &Mutex<Option<u64>>,
     remote_batches: &Mutex<RemoteBatches>,
@@ -1347,14 +1427,20 @@ fn clipboard_loop(
         if !permission_enabled(permissions, PermissionKind::Clipboard) {
             continue;
         }
-        let (files, image_png, text) = {
+        let (files, image_png, html, rtf, text) = {
             let mut cb = lock_clip(clipboard);
             let seq = cb.sequence_number();
             if seq == last_seq {
                 continue;
             }
             last_seq = seq;
-            (cb.get_files(), cb.get_image_png(), cb.get_text())
+            (
+                cb.get_files(),
+                cb.get_image_png(),
+                cb.get_html(),
+                cb.get_rtf(),
+                cb.get_text(),
+            )
         };
 
         // 1. 文件优先
@@ -1386,6 +1472,7 @@ fn clipboard_loop(
                 Ok(()) => {
                     *lock_mutex(last_files_sig) = Some(sig);
                     *lock_mutex(last_clip) = None;
+                    *lock_mutex(last_rich) = None;
                     *lock_mutex(last_image) = None;
                 }
                 Err(e) => {
@@ -1408,6 +1495,7 @@ fn clipboard_loop(
                 Ok(()) => {
                     *lock_mutex(last_image) = Some(hash);
                     *lock_mutex(last_clip) = None;
+                    *lock_mutex(last_rich) = None;
                     *lock_mutex(last_files_sig) = None;
                     lock_mutex(remote_batches).clear();
                 }
@@ -1419,7 +1507,38 @@ fn clipboard_loop(
             continue;
         }
 
-        // 3. 文本最后
+        // 3. 富文本（HTML / RTF），优先于纯文本以保留格式
+        let rich = ClipboardRichMsg {
+            html: html.filter(|s| !s.is_empty()),
+            rtf: rtf.filter(|s| !s.is_empty()),
+            text: text.clone().filter(|s| !s.is_empty()),
+        };
+        // 仅当确实带有 HTML/RTF 时才走富文本帧；只有纯文本仍走 Clipboard 帧保持兼容
+        if rich.html.is_some() || rich.rtf.is_some() {
+            let sig = rich_hash(&rich.html, &rich.rtf, &rich.text);
+            if *lock_mutex(last_rich) == sig {
+                continue;
+            }
+            let Ok(payload) = encode_json(&rich) else {
+                continue;
+            };
+            match write_locked(writer, FrameKind::ClipboardRich, &payload) {
+                Ok(()) => {
+                    *lock_mutex(last_rich) = sig;
+                    *lock_mutex(last_clip) = rich.text.clone();
+                    *lock_mutex(last_image) = None;
+                    *lock_mutex(last_files_sig) = None;
+                    lock_mutex(remote_batches).clear();
+                }
+                Err(e) => {
+                    log::debug!("推送剪贴板富文本失败（连接已断开）: {e}");
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 4. 纯文本最后
         let Some(text) = text else { continue };
         if text.is_empty() {
             continue;
@@ -1434,6 +1553,7 @@ fn clipboard_loop(
         match write_locked(writer, FrameKind::Clipboard, &payload) {
             Ok(()) => {
                 *lock_mutex(last_clip) = Some(text);
+                *lock_mutex(last_rich) = None;
                 *lock_mutex(last_image) = None;
                 *lock_mutex(last_files_sig) = None;
                 lock_mutex(remote_batches).clear();
@@ -1444,6 +1564,35 @@ fn clipboard_loop(
             }
         }
     }
+}
+
+/// 计算富文本剪贴板内容的指纹；没有任何富文本格式时返回 `None`。
+fn rich_hash(
+    html: &Option<String>,
+    rtf: &Option<String>,
+    text: &Option<String>,
+) -> Option<u64> {
+    let has = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
+    if !has(html) && !has(rtf) {
+        return None;
+    }
+    let mut data = Vec::new();
+    if let Some(html) = html.as_deref().filter(|s| !s.is_empty()) {
+        data.extend_from_slice(b"H");
+        data.extend_from_slice(&(html.len() as u64).to_be_bytes());
+        data.extend_from_slice(html.as_bytes());
+    }
+    if let Some(rtf) = rtf.as_deref().filter(|s| !s.is_empty()) {
+        data.extend_from_slice(b"R");
+        data.extend_from_slice(&(rtf.len() as u64).to_be_bytes());
+        data.extend_from_slice(rtf.as_bytes());
+    }
+    if let Some(text) = text.as_deref().filter(|s| !s.is_empty()) {
+        data.extend_from_slice(b"T");
+        data.extend_from_slice(&(text.len() as u64).to_be_bytes());
+        data.extend_from_slice(text.as_bytes());
+    }
+    Some(content_hash(&data))
 }
 
 #[cfg(test)]

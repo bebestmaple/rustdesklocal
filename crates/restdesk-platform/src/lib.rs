@@ -29,7 +29,7 @@ pub use privacy::{
     PrivacyOptions, PrivacyReport, PrivacyShield, create_privacy_shield, list_privacy_modes,
 };
 pub use screen::{
-    ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source,
+    CompositeScreenSource, ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source,
     create_screen_source_for, list_displays,
 };
 

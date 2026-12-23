@@ -655,6 +655,56 @@ fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(wide_null("PNG").as_ptr()) }
 }
 
+/// 注册的剪贴板 `HTML Format`（CF_HTML）格式号。
+fn cf_html_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(wide_null("HTML Format").as_ptr()) }
+}
+
+/// 注册的剪贴板 `Rich Text Format`（RTF）格式号。
+fn rtf_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(wide_null("Rich Text Format").as_ptr()) }
+}
+
+/// 用 HTML 片段构造 Windows `CF_HTML` 负载（含 10 位偏移量的文本头与片段标记）。
+///
+/// 偏移量按 UTF-8 字节计算；头部的数字宽度固定为 10，因此先以 0 占位计算长度即可得到稳定偏移。
+pub(crate) fn build_cf_html(fragment: &str) -> Vec<u8> {
+    let prefix = "<html><body>\r\n<!--StartFragment-->";
+    let suffix = "<!--EndFragment-->\r\n</body></html>";
+    let header = |start_html: usize,
+                  end_html: usize,
+                  start_fragment: usize,
+                  end_fragment: usize|
+     -> String {
+        format!(
+            "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+        )
+    };
+    let header_len = header(0, 0, 0, 0).len();
+    let start_fragment = header_len + prefix.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + suffix.len();
+    let mut out = Vec::with_capacity(end_html);
+    out.extend_from_slice(header(header_len, end_html, start_fragment, end_fragment).as_bytes());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(suffix.as_bytes());
+    out
+}
+
+/// 从 Windows `CF_HTML` 负载中提取 HTML 片段；找不到标记时按 UTF-8 文本原样返回。
+pub(crate) fn extract_cf_html(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let text = text.trim_end_matches('\0');
+    if let Some(start) = text.find("<!--StartFragment-->") {
+        let body_start = start + "<!--StartFragment-->".len();
+        if let Some(rel_end) = text[body_start..].find("<!--EndFragment-->") {
+            return text[body_start..body_start + rel_end].to_string();
+        }
+    }
+    text.to_string()
+}
+
 /// 在已打开剪贴板的前提下，读取指定格式的全部字节（调用方负责释放锁）。
 unsafe fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
     unsafe {
@@ -990,6 +1040,97 @@ impl ClipboardAccess for WindowsClipboard {
         }
     }
 
+    fn get_html(&mut self) -> Option<String> {
+        let fmt = cf_html_format();
+        if fmt == 0 {
+            return None;
+        }
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return None;
+            }
+            let bytes = if IsClipboardFormatAvailable(fmt) != 0 {
+                read_clipboard_bytes(fmt)
+            } else {
+                None
+            };
+            CloseClipboard();
+            let bytes = bytes?;
+            let html = extract_cf_html(&bytes);
+            if html.is_empty() { None } else { Some(html) }
+        }
+    }
+
+    fn get_rtf(&mut self) -> Option<String> {
+        let fmt = rtf_format();
+        if fmt == 0 {
+            return None;
+        }
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return None;
+            }
+            let bytes = if IsClipboardFormatAvailable(fmt) != 0 {
+                read_clipboard_bytes(fmt)
+            } else {
+                None
+            };
+            CloseClipboard();
+            let bytes = bytes?;
+            let rtf = String::from_utf8_lossy(&bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            if rtf.is_empty() { None } else { Some(rtf) }
+        }
+    }
+
+    fn set_rich(&mut self, html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> bool {
+        let html = html.filter(|s| !s.is_empty());
+        let rtf = rtf.filter(|s| !s.is_empty());
+        let text = text.filter(|s| !s.is_empty());
+        if html.is_none() && rtf.is_none() && text.is_none() {
+            return false;
+        }
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return false;
+            }
+            let ok = (|| {
+                if EmptyClipboard() == 0 {
+                    return false;
+                }
+                if let Some(html) = html {
+                    let fmt = cf_html_format();
+                    if fmt == 0 {
+                        return false;
+                    }
+                    let mut bytes = build_cf_html(html);
+                    // 末尾补 0 兼容按 C 字符串读取的旧应用
+                    bytes.push(0);
+                    if !set_clipboard_bytes(fmt, &bytes) {
+                        return false;
+                    }
+                }
+                if let Some(rtf) = rtf {
+                    let fmt = rtf_format();
+                    if fmt == 0 || !set_clipboard_bytes(fmt, rtf.as_bytes()) {
+                        return false;
+                    }
+                }
+                if let Some(text) = text {
+                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+                    if !set_clipboard_bytes(CF_UNICODETEXT, &bytes) {
+                        return false;
+                    }
+                }
+                true
+            })();
+            CloseClipboard();
+            ok
+        }
+    }
+
     fn sequence_number(&self) -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
@@ -1263,5 +1404,72 @@ mod tests {
         } else if let Some(old_text) = old_text {
             let _ = cb.set_text(&old_text);
         }
+    }
+
+    #[test]
+    fn cf_html头偏移正确且可提取片段() {
+        let fragment = "<p>你好 <b>world</b></p>";
+        let bytes = build_cf_html(fragment);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        // 头部固定 10 位偏移量，StartHTML 指向 "<html>"
+        let start_html: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("StartHTML:"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let start_fragment: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("StartFragment:"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let end_fragment: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("EndFragment:"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let end_html: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("EndHTML:"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(&bytes[start_html..start_html + 6], b"<html>");
+        assert_eq!(&bytes[start_fragment..end_fragment], fragment.as_bytes());
+        assert_eq!(end_html, bytes.len());
+        assert_eq!(extract_cf_html(&bytes), fragment);
+        // 带尾随 0 也能正确提取
+        let mut nul_terminated = bytes.clone();
+        nul_terminated.push(0);
+        assert_eq!(extract_cf_html(&nul_terminated), fragment);
+        // 无标记时原样返回并去掉尾随 0
+        assert_eq!(extract_cf_html(b"plain html\0"), "plain html");
+    }
+
+    #[test]
+    fn windows_剪贴板富文本写入读回() {
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cb = create_clipboard();
+        let html = "<p><b>粗体</b> &amp; 中文</p>";
+        let rtf = r"{\rtf1\ansi\b \u31895?\u20307? plain}";
+        assert!(
+            cb.set_rich(Some(html), Some(rtf), Some("粗体 plain")),
+            "写入富文本剪贴板失败"
+        );
+        assert_eq!(cb.get_html().as_deref(), Some(html));
+        assert_eq!(cb.get_rtf().as_deref(), Some(rtf));
+        assert_eq!(cb.get_text().as_deref(), Some("粗体 plain"));
+        // 仅写 RTF 时 HTML 应为空
+        assert!(cb.set_rich(None, Some(rtf), None));
+        assert!(cb.get_html().is_none());
+        assert_eq!(cb.get_rtf().as_deref(), Some(rtf));
+        // 普通文本会清空富文本格式
+        assert!(cb.set_text("clean"));
+        assert!(cb.get_html().is_none());
+        assert!(cb.get_rtf().is_none());
     }
 }

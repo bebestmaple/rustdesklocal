@@ -18,8 +18,8 @@ use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState};
 use restdesk_platform::ClipboardAccess;
 use restdesk_protocol::{
-    ApprovalMode, AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode, MouseButton,
-    OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, VerificationMethod,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode,
+    MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -1256,11 +1256,18 @@ fn 会话权限限制键鼠与剪贴板并可实时恢复() {
 
     // 禁用剪贴板：主控端写入被忽略
     session.send_clipboard("blocked").unwrap();
+    session
+        .send_clipboard_rich(Some("<b>blocked</b>"), None, Some("blocked"))
+        .unwrap();
     sleep(Duration::from_millis(250));
     assert_eq!(
         backend.clipboard().lock().unwrap().get_text().as_deref(),
         None,
         "未授权时不应写入剪贴板"
+    );
+    assert!(
+        backend.clipboard().lock().unwrap().get_html().is_none(),
+        "未授权时不应写入富文本剪贴板"
     );
 
     // 被控端实时开启权限后立即生效
@@ -1304,5 +1311,87 @@ fn 永久密码模式仅接受永久密码() {
     let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端"))
         .expect("永久密码应可连接");
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 可切换到全部显示器合并视图并更新输入视口() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let info = session.info();
+    assert_eq!(info.displays.len(), 2);
+    session.send_display(ALL_DISPLAYS_INDEX).unwrap();
+    let merged = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Display(d) if d.index == ALL_DISPLAYS_INDEX)
+    });
+    let Some(ClientEvent::Display(d)) = merged else {
+        panic!("应收到全部显示器合并视图信息");
+    };
+    // 主屏 64x48 位于 (0,0)，副屏 128x96 位于 (64,0)，合并后为 192x96
+    assert_eq!((d.width, d.height), (192, 96));
+    assert_eq!((d.origin_x, d.origin_y), (0, 0));
+    assert_eq!(d.name, "全部显示器");
+    assert_eq!(backend.input().viewport(), Some((0, 0, 192, 96)));
+
+    // 切回单显示器后输入视口应恢复
+    session.send_display(0).unwrap();
+    let back = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Display(d) if d.index == 0)
+    });
+    assert!(back.is_some(), "应能切回主显示器");
+    assert_eq!(backend.input().viewport(), Some((0, 0, 64, 48)));
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 富文本剪贴板可双向同步html与rtf() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 主控端 -> 被控端：HTML + RTF + 纯文本回退一次性写入
+    session
+        .send_clipboard_rich(
+            Some("<p><b>主控端</b></p>"),
+            Some(r"{\rtf1\b 主控端}"),
+            Some("主控端"),
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        let cb = backend.clipboard();
+        let cb = cb.lock().unwrap();
+        let mut cb = cb;
+        cb.get_html().as_deref() == Some("<p><b>主控端</b></p>")
+            && cb.get_rtf().as_deref() == Some(r"{\rtf1\b 主控端}")
+            && cb.get_text().as_deref() == Some("主控端")
+    }));
+
+    // 被控端 -> 主控端：被控端复制富文本后应推送 ClipboardRich 事件
+    {
+        let cb = backend.clipboard();
+        let mut cb = cb.lock().unwrap();
+        assert!(cb.set_rich(
+            Some("<i>被控端</i>"),
+            Some(r"{\rtf1\i 被控端}"),
+            Some("被控端")
+        ));
+    }
+    let got = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            ClientEvent::ClipboardRich { html: Some(h), rtf: Some(r), text: Some(t) }
+                if h == "<i>被控端</i>" && r == r"{\rtf1\i 被控端}" && t == "被控端"
+        )
+    });
+    assert!(got.is_some(), "应收到被控端富文本剪贴板事件");
+
+    // 空富文本不允许发送
+    assert!(session.send_clipboard_rich(None, None, None).is_err());
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !_state.is_busy()));
     host.stop();
 }

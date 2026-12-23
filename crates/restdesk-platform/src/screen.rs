@@ -1,6 +1,6 @@
 //! 屏幕采集抽象与测试用的合成屏幕源。
 
-use restdesk_protocol::DisplayInfo;
+use restdesk_protocol::{ALL_DISPLAYS_INDEX, DisplayInfo};
 
 use crate::PlatformError;
 
@@ -108,6 +108,128 @@ pub fn create_screen_source_for(index: u32) -> Result<Box<dyn ScreenSource>, Pla
     {
         let _ = index;
         Err(PlatformError::Unsupported("多显示器屏幕采集"))
+    }
+}
+
+/// 把多个显示器采集源合并成一张虚拟桌面画面（对应 RustDesk 的“显示全部显示器”）。
+///
+/// 各显示器按虚拟桌面坐标摆放，显示器之间的空隙填充黑色；宽高取自实际采集源尺寸。
+pub struct CompositeScreenSource {
+    tiles: Vec<CompositeTile>,
+    info: DisplayInfo,
+    scratch: ScreenFrame,
+}
+
+struct CompositeTile {
+    origin_x: i64,
+    origin_y: i64,
+    width: u32,
+    height: u32,
+    source: Box<dyn ScreenSource>,
+}
+
+impl CompositeScreenSource {
+    /// 用带虚拟桌面坐标的采集源构造合成源；列表为空或尺寸无效时返回错误。
+    pub fn new(tiles: Vec<(DisplayInfo, Box<dyn ScreenSource>)>) -> Result<Self, PlatformError> {
+        if tiles.is_empty() {
+            return Err(PlatformError::NoDisplay);
+        }
+        let mut prepared = Vec::with_capacity(tiles.len());
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
+        for (display, source) in tiles {
+            let (width, height) = source.dimensions();
+            if width == 0 || height == 0 {
+                return Err(PlatformError::Api(format!(
+                    "显示器 {} 尺寸无效: {width}x{height}",
+                    display.name
+                )));
+            }
+            let x0 = display.origin_x as i64;
+            let y0 = display.origin_y as i64;
+            let Some(x1) = x0.checked_add(width as i64) else {
+                return Err(PlatformError::Api("虚拟桌面坐标溢出".into()));
+            };
+            let Some(y1) = y0.checked_add(height as i64) else {
+                return Err(PlatformError::Api("虚拟桌面坐标溢出".into()));
+            };
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            prepared.push(CompositeTile {
+                origin_x: x0,
+                origin_y: y0,
+                width,
+                height,
+                source,
+            });
+        }
+        let width = u32::try_from(max_x - min_x)
+            .ok()
+            .filter(|w| *w > 0)
+            .ok_or_else(|| PlatformError::Api("虚拟桌面宽度无效".into()))?;
+        let height = u32::try_from(max_y - min_y)
+            .ok()
+            .filter(|h| *h > 0)
+            .ok_or_else(|| PlatformError::Api("虚拟桌面高度无效".into()))?;
+        let info = DisplayInfo {
+            index: ALL_DISPLAYS_INDEX,
+            name: "全部显示器".to_string(),
+            width,
+            height,
+            origin_x: i32::try_from(min_x)
+                .map_err(|_| PlatformError::Api("虚拟桌面横向坐标超出范围".into()))?,
+            origin_y: i32::try_from(min_y)
+                .map_err(|_| PlatformError::Api("虚拟桌面纵向坐标超出范围".into()))?,
+            primary: false,
+        };
+        Ok(Self {
+            tiles: prepared,
+            info,
+            scratch: ScreenFrame::default(),
+        })
+    }
+
+    /// 合并后虚拟桌面的显示器信息（序号为 [`ALL_DISPLAYS_INDEX`]）。
+    pub fn info(&self) -> &DisplayInfo {
+        &self.info
+    }
+}
+
+impl ScreenSource for CompositeScreenSource {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.info.width, self.info.height)
+    }
+
+    fn capture(&mut self, out: &mut ScreenFrame) -> Result<(), PlatformError> {
+        out.resize(self.info.width, self.info.height);
+        out.rgb.fill(0);
+        let out_w = self.info.width as usize;
+        let out_h = self.info.height as usize;
+        for tile in &mut self.tiles {
+            tile.source.capture(&mut self.scratch)?;
+            let tw = tile.width as usize;
+            let th = tile.height as usize;
+            if self.scratch.rgb.len() < tw * th * 3 {
+                return Err(PlatformError::Api("采集源返回的帧长度不足".into()));
+            }
+            let dst_x0 = (tile.origin_x - self.info.origin_x as i64).max(0) as usize;
+            let dst_y0 = (tile.origin_y - self.info.origin_y as i64).max(0) as usize;
+            for row in 0..th {
+                let dy = dst_y0 + row;
+                if dy >= out_h {
+                    break;
+                }
+                let src_off = row * tw * 3;
+                let dst_off = (dy * out_w + dst_x0) * 3;
+                out.rgb[dst_off..dst_off + tw * 3]
+                    .copy_from_slice(&self.scratch.rgb[src_off..src_off + tw * 3]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -248,5 +370,111 @@ mod tests {
         }
         let io_err: PlatformError = std::io::Error::new(std::io::ErrorKind::Other, "a").into();
         assert!(matches!(io_err, PlatformError::Io(_)));
+    }
+
+    struct SolidSource {
+        width: u32,
+        height: u32,
+        rgb: [u8; 3],
+    }
+
+    impl ScreenSource for SolidSource {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn capture(&mut self, out: &mut ScreenFrame) -> Result<(), PlatformError> {
+            out.resize(self.width, self.height);
+            for px in out.rgb.chunks_exact_mut(3) {
+                px.copy_from_slice(&self.rgb);
+            }
+            Ok(())
+        }
+    }
+
+    fn display(index: u32, x: i32, y: i32) -> DisplayInfo {
+        DisplayInfo {
+            index,
+            name: format!("D{index}"),
+            width: 0,
+            height: 0,
+            origin_x: x,
+            origin_y: y,
+            primary: index == 0,
+        }
+    }
+
+    #[test]
+    fn 合并采集源按虚拟坐标拼接并填充空隙() {
+        let tiles = vec![
+            (
+                display(0, 0, 0),
+                Box::new(SolidSource {
+                    width: 2,
+                    height: 2,
+                    rgb: [255, 0, 0],
+                }) as Box<dyn ScreenSource>,
+            ),
+            (
+                display(1, 2, 1),
+                Box::new(SolidSource {
+                    width: 1,
+                    height: 1,
+                    rgb: [0, 255, 0],
+                }),
+            ),
+        ];
+        let mut merged = CompositeScreenSource::new(tiles).unwrap();
+        assert_eq!(merged.info().index, ALL_DISPLAYS_INDEX);
+        assert_eq!(merged.dimensions(), (3, 2));
+        let mut frame = ScreenFrame::default();
+        merged.capture(&mut frame).unwrap();
+        // 左上是主屏红色，右下是副屏绿色，其余空隙为黑色
+        assert_eq!(frame.pixel(0, 0), Some([255, 0, 0]));
+        assert_eq!(frame.pixel(1, 1), Some([255, 0, 0]));
+        assert_eq!(frame.pixel(2, 1), Some([0, 255, 0]));
+        assert_eq!(frame.pixel(2, 0), Some([0, 0, 0]));
+        // 再次采集复用缓冲且结果一致
+        merged.capture(&mut frame).unwrap();
+        assert_eq!(frame.pixel(2, 1), Some([0, 255, 0]));
+    }
+
+    #[test]
+    fn 合并采集源支持负坐标并拒绝空输入() {
+        let tiles = vec![
+            (
+                display(0, 0, 0),
+                Box::new(SolidSource {
+                    width: 2,
+                    height: 2,
+                    rgb: [1, 2, 3],
+                }) as Box<dyn ScreenSource>,
+            ),
+            (
+                display(1, -2, 0),
+                Box::new(SolidSource {
+                    width: 2,
+                    height: 2,
+                    rgb: [4, 5, 6],
+                }),
+            ),
+        ];
+        let mut merged = CompositeScreenSource::new(tiles).unwrap();
+        assert_eq!(merged.info().origin_x, -2);
+        assert_eq!(merged.dimensions(), (4, 2));
+        let mut frame = ScreenFrame::default();
+        merged.capture(&mut frame).unwrap();
+        assert_eq!(frame.pixel(0, 0), Some([4, 5, 6]));
+        assert_eq!(frame.pixel(2, 0), Some([1, 2, 3]));
+        assert!(CompositeScreenSource::new(Vec::new()).is_err());
+        let invalid = vec![(
+            display(0, 0, 0),
+            Box::new(SolidSource {
+                width: 0,
+                height: 2,
+                rgb: [0, 0, 0],
+            }) as Box<dyn ScreenSource>,
+        )];
+        assert!(CompositeScreenSource::new(invalid).is_err());
     }
 }

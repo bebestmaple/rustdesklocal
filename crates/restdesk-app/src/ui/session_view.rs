@@ -16,6 +16,7 @@ use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDi
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
     DisplayInfo, InputEvent, KeyCode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo,
+    merged_display_info,
 };
 
 use crate::file_dialog;
@@ -194,6 +195,15 @@ pub fn image_signature(png: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// 富文本剪贴板签名（HTML / RTF / 纯文本回退），用于避免已同步的富文本又被传回被控端。
+pub fn rich_signature(html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    html.hash(&mut hasher);
+    rtf.hash(&mut hasher);
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 判断路径是否可发送（普通文件）。
 pub fn is_sendable_file(path: &Path) -> bool {
     std::fs::metadata(path)
@@ -312,6 +322,8 @@ pub struct SessionView {
     last_synced_clip: Option<String>,
     /// 最近一次已同步的图片签名
     last_synced_image: Option<u64>,
+    /// 最近一次已同步的富文本签名（HTML / RTF / 回退文本）
+    last_synced_rich: Option<u64>,
     /// 最近一次已同步到剪贴板的文件列表签名
     last_synced_files: Option<String>,
     last_clip_poll: Instant,
@@ -393,6 +405,10 @@ impl SessionView {
                 primary: true,
             });
         }
+        // 下拉框末尾追加“全部显示器”合并视图（被控端按虚拟桌面坐标拼接）
+        if let Some(merged) = merged_display_info(&displays) {
+            displays.push(merged);
+        }
         let fps = info.fps.clamp(1, 60);
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
@@ -409,6 +425,7 @@ impl SessionView {
             last_clip_seq,
             last_synced_clip: None,
             last_synced_image: None,
+            last_synced_rich: None,
             last_synced_files: None,
             last_clip_poll: Instant::now(),
             clipboard_flash: None,
@@ -486,6 +503,7 @@ impl SessionView {
                     self.last_synced_files = Some(sig);
                     self.last_synced_clip = None;
                     self.last_synced_image = None;
+                    self.last_synced_rich = None;
                     self.set_notice(format!(
                         "检测到复制的 {} 个文件，正在发送到被控端剪贴板（Ctrl+V 可粘贴）…",
                         files.len()
@@ -511,6 +529,7 @@ impl SessionView {
                             self.last_synced_image = Some(sig);
                             self.last_synced_clip = None;
                             self.last_synced_files = None;
+                            self.last_synced_rich = None;
                             self.set_notice(format!("已同步本机剪贴板图片（{w}×{h}）"));
                         }
                         Err(e) => {
@@ -523,7 +542,37 @@ impl SessionView {
             }
             return;
         }
-        if let Some(text) = self.local_clipboard.get_text() {
+        // 富文本（HTML / RTF）优先于纯文本，保留字体、颜色、链接等格式
+        let html = self.local_clipboard.get_html();
+        let rtf = self.local_clipboard.get_rtf();
+        let fallback_text = self.local_clipboard.get_text();
+        if html.is_some() || rtf.is_some() {
+            let sig = rich_signature(html.as_deref(), rtf.as_deref(), fallback_text.as_deref());
+            if self.last_synced_rich == Some(sig) {
+                return;
+            }
+            match self.session.send_clipboard_rich(
+                html.as_deref(),
+                rtf.as_deref(),
+                fallback_text.as_deref(),
+            ) {
+                Ok(()) => {
+                    self.last_synced_rich = Some(sig);
+                    self.last_synced_clip = fallback_text;
+                    self.last_synced_files = None;
+                    self.last_synced_image = None;
+                    self.clipboard_flash = Some(Instant::now());
+                    self.set_notice(if html.is_some() {
+                        "已同步本机剪贴板富文本（HTML）"
+                    } else {
+                        "已同步本机剪贴板富文本（RTF）"
+                    });
+                }
+                Err(e) => log::debug!("发送富文本剪贴板失败: {e}"),
+            }
+            return;
+        }
+        if let Some(text) = fallback_text {
             let is_echo = self.last_synced_clip.as_deref() == Some(text.as_str());
             if !text.is_empty() && !is_echo {
                 if let Err(e) = self.session.send_clipboard(&text) {
@@ -532,6 +581,7 @@ impl SessionView {
                     self.last_synced_clip = Some(text);
                     self.last_synced_files = None;
                     self.last_synced_image = None;
+                    self.last_synced_rich = None;
                     self.clipboard_flash = Some(Instant::now());
                 }
             }
@@ -711,7 +761,32 @@ impl SessionView {
                         self.last_synced_clip = Some(text);
                         self.last_synced_files = None;
                         self.last_synced_image = None;
+                        self.last_synced_rich = None;
                         self.clipboard_flash = Some(Instant::now());
+                    }
+                }
+                Ok(ClientEvent::ClipboardRich { html, rtf, text }) => {
+                    if self.clipboard_sync {
+                        let ok = self.local_clipboard.set_rich(
+                            html.as_deref(),
+                            rtf.as_deref(),
+                            text.as_deref(),
+                        );
+                        if ok {
+                            self.last_clip_seq = self.local_clipboard.sequence_number();
+                        }
+                        self.last_synced_rich =
+                            Some(rich_signature(html.as_deref(), rtf.as_deref(), text.as_deref()));
+                        self.last_synced_clip = text;
+                        self.last_synced_files = None;
+                        self.last_synced_image = None;
+                        self.record_clipboard_seq();
+                        self.clipboard_flash = Some(Instant::now());
+                        self.set_notice(if html.is_some() {
+                            "已同步被控端剪贴板富文本（HTML）"
+                        } else {
+                            "已同步被控端剪贴板富文本（RTF）"
+                        });
                     }
                 }
                 Ok(ClientEvent::ClipboardImage { width, height, png }) => {
@@ -723,6 +798,7 @@ impl SessionView {
                         self.last_synced_image = Some(image_signature(&png));
                         self.last_synced_clip = None;
                         self.last_synced_files = None;
+                        self.last_synced_rich = None;
                         self.record_clipboard_seq();
                         self.clipboard_flash = Some(Instant::now());
                         self.set_notice(format!("已同步被控端剪贴板图片（{width}×{height}）"));
@@ -836,6 +912,7 @@ impl SessionView {
                                 self.last_synced_files = Some(files_signature(&paths));
                                 self.last_synced_clip = None;
                                 self.last_synced_image = None;
+                                self.last_synced_rich = None;
                             }
                             self.set_notice(format!(
                                 "已从远端剪贴板保存 {} 个文件到本机并写入剪贴板",
@@ -1701,6 +1778,35 @@ mod tests {
         assert_eq!(image_signature(b"abc"), image_signature(b"abc"));
         assert_ne!(image_signature(b"abc"), image_signature(b"abd"));
         assert_ne!(image_signature(b""), image_signature(b"a"));
+    }
+
+    #[test]
+    fn 显示器标签支持全部显示器且富文本签名敏感() {
+        let merged = DisplayInfo {
+            index: restdesk_protocol::ALL_DISPLAYS_INDEX,
+            name: "全部显示器".into(),
+            width: 4480,
+            height: 1640,
+            origin_x: -1920,
+            origin_y: 0,
+            primary: false,
+        };
+        let s = display_label(&merged);
+        assert!(s.contains("全部显示器"));
+        assert!(s.contains("4480×1640"));
+        assert!(!s.contains("主屏"));
+
+        let base = rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"));
+        assert_eq!(
+            base,
+            rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"))
+        );
+        assert_ne!(base, rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x")));
+        assert_ne!(base, rich_signature(Some("<b>x</b>"), None, Some("x")));
+        assert_ne!(
+            base,
+            rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("y"))
+        );
     }
 
     #[test]

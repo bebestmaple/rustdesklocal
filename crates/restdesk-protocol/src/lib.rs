@@ -24,14 +24,15 @@ pub use frame::{
 };
 pub use key::KeyCode;
 pub use message::{
-    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg,
+    ClipboardRichMsg, DisplayInfo,
     DisplayMsg, DownloadStart, FILE_CHUNK_HEADER_LEN, FileAccept, FileCancel, FileDone, FileOffer,
     FilePullRequest, FileResult, IMAGE_PAYLOAD_HEADER_LEN, ImagePayloadData, InputEvent,
     MAX_FILE_CHUNK_DATA, MouseButton, OwnedClipboardImage, OwnedVideoFrame, PermissionKind,
     Permissions, PingMsg, PongMsg, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, VerificationMethod, VideoFrameData, decode_file_chunk,
     decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
-    encode_image_payload, encode_json, encode_video_payload,
+    encode_image_payload, encode_json, encode_video_payload, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{

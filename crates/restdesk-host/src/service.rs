@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use restdesk_platform::system::default_receive_dir;
 use restdesk_platform::{
-    ClipboardAccess, InputSink, PlatformError, PrivacyShield, ScreenSource, create_clipboard,
-    create_input_sink, create_privacy_shield, create_screen_source, create_screen_source_for,
-    list_displays,
+    ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield, ScreenSource,
+    create_clipboard, create_input_sink, create_privacy_shield, create_screen_source,
+    create_screen_source_for, list_displays,
 };
 use restdesk_protocol::auth::verify_hmac;
 use restdesk_protocol::{
@@ -53,6 +53,19 @@ pub trait HostBackend: Send + Sync {
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         let _ = index;
         self.create_screen()
+    }
+    /// 为一次会话创建“全部显示器”合并采集源（按虚拟桌面坐标拼接）。
+    fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
+        let displays = self.list_displays();
+        if displays.is_empty() {
+            return Err(PlatformError::NoDisplay);
+        }
+        let mut tiles = Vec::with_capacity(displays.len());
+        for display in displays {
+            let source = self.create_screen_for(display.index)?;
+            tiles.push((display, source));
+        }
+        CompositeScreenSource::new(tiles)
     }
 }
 

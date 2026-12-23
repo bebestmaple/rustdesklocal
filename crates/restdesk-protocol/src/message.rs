@@ -255,6 +255,49 @@ impl AuthFail {
     }
 }
 
+/// 特殊显示器序号：请求被控端把所有显示器合并为一张虚拟桌面画面（参照 RustDesk 的“显示全部显示器”）。
+pub const ALL_DISPLAYS_INDEX: u32 = u32::MAX;
+
+/// 根据全部显示器信息计算合并视图的虚拟桌面边界。
+///
+/// 坐标可为负（副屏位于主屏左侧/上方）；任一显示器宽高为 0 或结果溢出时返回 `None`。
+pub fn merged_display_info(displays: &[DisplayInfo]) -> Option<DisplayInfo> {
+    if displays.is_empty() {
+        return None;
+    }
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for d in displays {
+        if d.width == 0 || d.height == 0 {
+            return None;
+        }
+        let x0 = d.origin_x as i64;
+        let y0 = d.origin_y as i64;
+        let x1 = x0.checked_add(d.width as i64)?;
+        let y1 = y0.checked_add(d.height as i64)?;
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+    let width = u32::try_from(max_x.checked_sub(min_x)?).ok()?;
+    let height = u32::try_from(max_y.checked_sub(min_y)?).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(DisplayInfo {
+        index: ALL_DISPLAYS_INDEX,
+        name: "全部显示器".to_string(),
+        width,
+        height,
+        origin_x: i32::try_from(min_x).ok()?,
+        origin_y: i32::try_from(min_y).ok()?,
+        primary: false,
+    })
+}
+
 /// 单个显示器的信息（多显示器切换使用）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplayInfo {
@@ -567,6 +610,27 @@ pub enum InputEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClipboardMsg {
     pub text: String,
+}
+
+/// 双向：剪贴板富文本（参照 RustDesk 同时同步 HTML 与 RTF 剪贴板格式）。
+///
+/// 三种字段均可选，通常 HTML 与 RTF 会附带纯文本回退；空字段不参与序列化。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardRichMsg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl ClipboardRichMsg {
+    /// 是否没有携带任何有效内容。
+    pub fn is_empty(&self) -> bool {
+        let empty = |v: &Option<String>| v.as_deref().is_none_or(str::is_empty);
+        empty(&self.html) && empty(&self.rtf) && empty(&self.text)
+    }
 }
 
 /// 客户端 -> 服务端：心跳探测。
@@ -1436,5 +1500,66 @@ mod tests {
             decode_json::<DownloadStart>(&encode_json(&failed).unwrap()).unwrap(),
             failed
         );
+    }
+
+    #[test]
+    fn 合并显示器边界支持负坐标与并排布局() {
+        let mk = |i, x, y, w, h| DisplayInfo {
+            index: i,
+            name: format!("D{i}"),
+            width: w,
+            height: h,
+            origin_x: x,
+            origin_y: y,
+            primary: i == 1,
+        };
+        // 主屏在右、副屏在左上方：虚拟桌面左上角为负坐标
+        let displays = vec![mk(0, -1920, -200, 1920, 1080), mk(1, 0, 0, 2560, 1440)];
+        let merged = merged_display_info(&displays).unwrap();
+        assert_eq!(merged.index, ALL_DISPLAYS_INDEX);
+        assert_eq!(merged.name, "全部显示器");
+        assert!(!merged.primary);
+        assert_eq!(merged.origin_x, -1920);
+        assert_eq!(merged.origin_y, -200);
+        assert_eq!(merged.width, 4480);
+        assert_eq!(merged.height, 1640);
+
+        assert!(merged_display_info(&[]).is_none());
+        assert!(merged_display_info(&[mk(0, 0, 0, 0, 10)]).is_none());
+        // 单显示器也允许合并视图
+        let single = merged_display_info(&[mk(0, 0, 0, 800, 600)]).unwrap();
+        assert_eq!((single.width, single.height), (800, 600));
+    }
+
+    #[test]
+    fn 富文本剪贴板报文往返并省略空字段() {
+        let msg = ClipboardRichMsg {
+            html: Some("<b>你好</b>".into()),
+            rtf: Some(r"{\rtf1\ansi 你好}".into()),
+            text: Some("你好".into()),
+        };
+        assert!(!msg.is_empty());
+        let back: ClipboardRichMsg =
+            decode_json(&encode_json(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+
+        let only_html = ClipboardRichMsg {
+            html: Some("<i>x</i>".into()),
+            rtf: None,
+            text: None,
+        };
+        let json = String::from_utf8(encode_json(&only_html).unwrap()).unwrap();
+        assert!(!json.contains("rtf"));
+        assert!(!json.contains("text"));
+        // 旧报文缺省字段解析为 None
+        let legacy: ClipboardRichMsg = decode_json(br#"{"html":"<p>a</p>"}"#).unwrap();
+        assert_eq!(legacy.html.as_deref(), Some("<p>a</p>"));
+        assert!(legacy.rtf.is_none() && legacy.text.is_none());
+        assert!(ClipboardRichMsg::default().is_empty());
+        assert!(ClipboardRichMsg {
+            html: Some(String::new()),
+            ..Default::default()
+        }
+        .is_empty());
     }
 }

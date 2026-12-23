@@ -21,7 +21,8 @@ use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo,
+    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg,
+    DisplayInfo,
     DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
     FileResult, InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
@@ -329,6 +330,12 @@ pub enum ClientEvent {
         height: u32,
         png: Vec<u8>,
     },
+    /// 被控端剪贴板富文本变化（HTML / RTF / 纯文本回退）
+    ClipboardRich {
+        html: Option<String>,
+        rtf: Option<String>,
+        text: Option<String>,
+    },
     /// 被控端剪贴板中出现文件列表（可按批次拉取同步）
     RemoteClipboardFiles {
         batch: u32,
@@ -546,6 +553,25 @@ impl ClientSession {
         };
         let payload = encode_json(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Clipboard, &payload).map_err(|e| e.to_string())
+    }
+
+    /// 发送剪贴板富文本（HTML / RTF / 纯文本回退）到被控端。
+    pub fn send_clipboard_rich(
+        &self,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<(), String> {
+        let msg = ClipboardRichMsg {
+            html: html.map(str::to_string),
+            rtf: rtf.map(str::to_string),
+            text: text.map(str::to_string),
+        };
+        if msg.is_empty() {
+            return Err("富文本内容为空".to_string());
+        }
+        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        write_locked(&self.writer, FrameKind::ClipboardRich, &payload).map_err(|e| e.to_string())
     }
 
     /// 发送剪贴板图片（PNG）到被控端。
@@ -1378,6 +1404,17 @@ fn reader_loop(
                         }
                         Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
                     },
+                    FrameKind::ClipboardRich => {
+                        if let Ok(msg) = decode_json::<ClipboardRichMsg>(&payload) {
+                            if !msg.is_empty() {
+                                let _ = tx.send(ClientEvent::ClipboardRich {
+                                    html: msg.html,
+                                    rtf: msg.rtf,
+                                    text: msg.text,
+                                });
+                            }
+                        }
+                    }
                     FrameKind::ClipboardRemoteFiles => {
                         if let Ok(msg) = decode_json::<RemoteClipboardFiles>(&payload) {
                             let _ = tx.send(ClientEvent::RemoteClipboardFiles {

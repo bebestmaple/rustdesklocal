@@ -1,4 +1,4 @@
-//! 剪贴板读写抽象：支持文本（`CF_UNICODETEXT`）、文件列表（`CF_HDROP`）与图片（PNG）。
+//! 剪贴板读写抽象：支持文本（`CF_UNICODETEXT`）、富文本（HTML/RTF）、文件列表（`CF_HDROP`）与图片（PNG）。
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -29,6 +29,21 @@ pub trait ClipboardAccess: Send {
     fn set_image_png(&mut self, _png: &[u8]) -> bool {
         false
     }
+    /// 读取剪贴板中的 HTML 片段（已去除 `CF_HTML` 头），没有时返回 `None`。
+    fn get_html(&mut self) -> Option<String> {
+        None
+    }
+    /// 读取剪贴板中的 RTF 文本，没有时返回 `None`。
+    fn get_rtf(&mut self) -> Option<String> {
+        None
+    }
+    /// 一次性写入富文本剪贴板（HTML / RTF / 纯文本回退），三者均可选；成功返回 `true`。
+    ///
+    /// 合并为单次写入是为了让 Windows 剪贴板中同时保留 `HTML Format`、`Rich Text Format`
+    /// 与 `CF_UNICODETEXT`，不同应用可按自己支持的格式粘贴。
+    fn set_rich(&mut self, _html: Option<&str>, _rtf: Option<&str>, _text: Option<&str>) -> bool {
+        false
+    }
     /// 剪贴板序列号：内容每变化一次系统会使其递增，可用于轮询检测变化。
     fn sequence_number(&self) -> u32;
 }
@@ -39,6 +54,8 @@ pub struct MemoryClipboard {
     text: Mutex<String>,
     files: Mutex<Vec<PathBuf>>,
     image: Mutex<Option<Vec<u8>>>,
+    html: Mutex<Option<String>>,
+    rtf: Mutex<Option<String>>,
     seq: AtomicU32,
 }
 
@@ -57,9 +74,11 @@ impl ClipboardAccess for MemoryClipboard {
 
     fn set_text(&mut self, text: &str) -> bool {
         *self.text.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
-        // 写入文本会清空文件列表与图片
+        // 写入文本会清空文件列表、图片与富文本
         self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -73,9 +92,11 @@ impl ClipboardAccess for MemoryClipboard {
             return false;
         }
         *self.files.lock().unwrap_or_else(|e| e.into_inner()) = paths.to_vec();
-        // 写入文件列表会清空文本与图片
+        // 写入文件列表会清空文本、图片与富文本
         self.text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -91,6 +112,34 @@ impl ClipboardAccess for MemoryClipboard {
         *self.image.lock().unwrap_or_else(|e| e.into_inner()) = Some(png.to_vec());
         self.text.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn get_html(&mut self) -> Option<String> {
+        self.html.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn get_rtf(&mut self) -> Option<String> {
+        self.rtf.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_rich(&mut self, html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> bool {
+        let html = html.filter(|s| !s.is_empty());
+        let rtf = rtf.filter(|s| !s.is_empty());
+        let text = text.filter(|s| !s.is_empty());
+        if html.is_none() && rtf.is_none() && text.is_none() {
+            return false;
+        }
+        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html.map(str::to_string);
+        *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = rtf.map(str::to_string);
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) =
+            text.map(str::to_string).unwrap_or_default();
+        // 富文本 / 图片 / 文件列表互斥
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -206,5 +255,45 @@ mod tests {
         // 写入文件列表清空图片
         assert!(cb.set_files(&[PathBuf::from("a.txt")]));
         assert!(cb.get_image_png().is_none());
+    }
+
+    #[test]
+    fn 内存剪贴板富文本同时保留格式与纯文本回退() {
+        let mut cb = MemoryClipboard::new();
+        assert!(cb.get_html().is_none());
+        assert!(cb.get_rtf().is_none());
+        assert!(!cb.set_rich(None, None, None), "全空不得写入");
+        assert!(!cb.set_rich(Some(""), None, Some("")), "空字符串不得写入");
+        assert_eq!(cb.sequence_number(), 0);
+
+        assert!(cb.set_rich(
+            Some("<b>粗体</b>"),
+            Some(r"{\rtf1\b 粗体}"),
+            Some("粗体")
+        ));
+        assert_eq!(cb.get_html().as_deref(), Some("<b>粗体</b>"));
+        assert_eq!(cb.get_rtf().as_deref(), Some(r"{\rtf1\b 粗体}"));
+        assert_eq!(cb.get_text().as_deref(), Some("粗体"));
+        assert_eq!(cb.sequence_number(), 1);
+
+        // 写入富文本清空文件列表与图片
+        assert!(cb.set_image_png(&[1, 2, 3]));
+        assert!(cb.set_rich(Some("<i>x</i>"), None, None));
+        assert!(cb.get_image_png().is_none());
+        assert!(cb.get_rtf().is_none());
+        assert_eq!(cb.get_html().as_deref(), Some("<i>x</i>"));
+        // 写入普通文本清空富文本
+        assert!(cb.set_text("plain"));
+        assert!(cb.get_html().is_none());
+        assert!(cb.get_rtf().is_none());
+        assert_eq!(cb.get_text().as_deref(), Some("plain"));
+        // 写入图片清空富文本
+        assert!(cb.set_rich(Some("<u>u</u>"), None, None));
+        assert!(cb.set_image_png(&[9]));
+        assert!(cb.get_html().is_none());
+        // 写入文件清空富文本
+        assert!(cb.set_rich(None, Some(r"{\rtf1 x}"), None));
+        assert!(cb.set_files(&[PathBuf::from("b.txt")]));
+        assert!(cb.get_rtf().is_none());
     }
 }
