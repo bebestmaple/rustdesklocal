@@ -16,6 +16,7 @@ mod keymap_egui;
 mod logger;
 mod selftest;
 mod session_mgr;
+mod system_integration;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -186,6 +187,11 @@ fn run_selftest_cli(out_dir: &Path) -> ExitCode {
     let code = match selftest::run_selftest(out_dir) {
         Ok(report) => {
             lines.push(format!("  被控端主屏尺寸: {}x{}", report.screen_width, report.screen_height));
+            lines.push(format!(
+                "  传输加密: {}（显示器数量 {}）",
+                if report.encrypted { "已开启（帧级 AEAD）" } else { "已关闭（明文）" },
+                report.display_count
+            ));
             lines.push(format!(
                 "  收到画面帧: {} 帧，共 {} 字节（{:.1} KiB）",
                 report.frames_received,

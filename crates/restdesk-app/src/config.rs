@@ -1,4 +1,4 @@
-//! 应用配置：设备码、端口、自动发现开关、密码模式、默认帧率与画质。
+//! 应用配置：设备码、端口、自动发现开关、密码模式、默认帧率与画质、加密模式与系统集成选项。
 //!
 //! 配置文件以 JSON 保存在 `%APPDATA%\restdesk-local\config.json`，
 //! 首次启动时自动生成设备码并落盘。
@@ -7,8 +7,23 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use restdesk_protocol::{DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, device};
+use restdesk_protocol::{DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, device};
 use serde::{Deserialize, Serialize};
+
+/// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentEntry {
+    /// 连接地址（`IP:端口`）
+    pub addr: String,
+    /// 设备名称（局域网发现的主机名或手动输入的地址）
+    pub hostname: String,
+    /// 最近连接时间（Unix 毫秒时间戳，仅用于展示与排序）
+    #[serde(default)]
+    pub last_time_ms: u64,
+}
+
+/// 最近连接与收藏的最大条数。
+pub const MAX_RECENT: usize = 12;
 
 /// 运行时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +43,20 @@ pub struct AppConfig {
     pub fps: u8,
     /// 默认 JPEG 质量（10..=95）
     pub quality: u8,
+    /// 被控端传输加密设置（关闭 / 优先 / 强制，默认优先）
+    pub encryption_mode: EncryptionMode,
+    /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
+    pub privacy_lock_input: bool,
+    /// 远程会话默认开启 Unicode/输入法文本直传
+    pub text_input_mode: bool,
+    /// 关闭主窗口时最小化到系统托盘（后台继续提供被控服务）
+    pub minimize_to_tray: bool,
+    /// 启动后直接隐藏到系统托盘
+    pub start_minimized: bool,
+    /// 收藏的设备地址列表（`IP:端口`）
+    pub favorites: Vec<String>,
+    /// 最近连接记录（最近在前）
+    pub recent: Vec<RecentEntry>,
 }
 
 impl Default for AppConfig {
@@ -40,7 +69,54 @@ impl Default for AppConfig {
             fixed_password: String::new(),
             fps: 15,
             quality: 70,
+            encryption_mode: EncryptionMode::Preferred,
+            privacy_lock_input: false,
+            text_input_mode: true,
+            minimize_to_tray: true,
+            start_minimized: false,
+            favorites: Vec::new(),
+            recent: Vec::new(),
         }
+    }
+}
+
+impl AppConfig {
+    /// 记录一次成功连接：写入最近连接（按地址去重、最近在前、超过上限截断）。
+    pub fn record_recent(&mut self, addr: &str, hostname: &str, now_ms: u64) {
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return;
+        }
+        self.recent.retain(|r| r.addr != addr);
+        self.recent.insert(
+            0,
+            RecentEntry {
+                addr: addr.to_string(),
+                hostname: hostname.to_string(),
+                last_time_ms: now_ms,
+            },
+        );
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// 切换某个地址的收藏状态，返回切换后是否已收藏。
+    pub fn toggle_favorite(&mut self, addr: &str) -> bool {
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.favorites.iter().position(|a| a == addr) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            self.favorites.push(addr.to_string());
+            true
+        }
+    }
+
+    /// 是否已收藏某个地址。
+    pub fn is_favorite(&self, addr: &str) -> bool {
+        self.favorites.iter().any(|a| a == addr)
     }
 }
 
@@ -111,6 +187,17 @@ impl AppConfig {
                 self.fixed_password = p.to_string();
                 changed = true;
             }
+        }
+        // 收藏与最近连接：去掉空白项并截断到上限，避免配置文件被异常数据撑大
+        let before_fav = self.favorites.len();
+        self.favorites.retain(|a| !a.trim().is_empty());
+        self.favorites.dedup();
+        if self.favorites.len() != before_fav {
+            changed = true;
+        }
+        if self.recent.len() > MAX_RECENT {
+            self.recent.truncate(MAX_RECENT);
+            changed = true;
         }
         changed
     }
@@ -273,6 +360,48 @@ mod tests {
         assert!(device::normalize_device_id(&c2.device_id).is_ok());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn 旧配置缺少新增字段时使用安全默认值() {
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fixed_password":"","fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.encryption_mode, EncryptionMode::Preferred);
+        assert!(!cfg.privacy_lock_input);
+        assert!(cfg.text_input_mode);
+        assert!(cfg.minimize_to_tray);
+        assert!(!cfg.start_minimized);
+        assert!(cfg.favorites.is_empty());
+        assert!(cfg.recent.is_empty());
+    }
+
+    #[test]
+    fn 最近连接去重且最近在前并限制条数() {
+        let mut cfg = AppConfig::default();
+        for i in 0..(MAX_RECENT + 3) {
+            cfg.record_recent(&format!("192.168.1.{}:21118", i + 1), "PC", i as u64);
+        }
+        assert_eq!(cfg.recent.len(), MAX_RECENT);
+        assert_eq!(cfg.recent[0].addr, format!("192.168.1.{}:21118", MAX_RECENT + 3));
+        // 重复地址去重并移到最前
+        cfg.record_recent("192.168.1.5:21118", "NEW", 999);
+        assert_eq!(cfg.recent[0].hostname, "NEW");
+        assert_eq!(cfg.recent.iter().filter(|r| r.addr == "192.168.1.5:21118").count(), 1);
+        // 空地址忽略
+        let n = cfg.recent.len();
+        cfg.record_recent("  ", "x", 1);
+        assert_eq!(cfg.recent.len(), n);
+    }
+
+    #[test]
+    fn 收藏地址可切换与查询() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.is_favorite("192.168.1.20:21118"));
+        assert!(cfg.toggle_favorite("192.168.1.20:21118"));
+        assert!(cfg.is_favorite("192.168.1.20:21118"));
+        assert!(!cfg.toggle_favorite("192.168.1.20:21118"));
+        assert!(!cfg.is_favorite("192.168.1.20:21118"));
+        assert!(!cfg.toggle_favorite(""));
     }
 
     #[test]

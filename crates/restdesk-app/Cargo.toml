@@ -25,3 +25,5 @@ eframe.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+tray-icon = "0.21"
+winreg = "0.55"

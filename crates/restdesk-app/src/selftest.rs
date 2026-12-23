@@ -26,6 +26,10 @@ pub struct SelfTestReport {
     /// 被控端报告的主屏宽高
     pub screen_width: u32,
     pub screen_height: u32,
+    /// 握手协商后是否启用了传输加密
+    pub encrypted: bool,
+    /// 被控端上报的显示器数量
+    pub display_count: usize,
     /// 自检期间收到的画面帧数
     pub frames_received: usize,
     /// 已保存为证据文件的帧数
@@ -59,6 +63,8 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
         .map_err(|e| format!("连接本机被控端失败: {e}"))?;
 
     let info = session.info().clone();
+    let encrypted = session.is_encrypted();
+    let display_count = info.displays.len();
     let started = Instant::now();
 
     // 等待屏幕帧：画面静止时被控端不会重新推送，因此“收到若干帧”或“等待超时”都视为正常结束
@@ -70,7 +76,11 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             Ok(ClientEvent::Frame(f)) => frames.push(f),
             Ok(ClientEvent::Latency(_))
             | Ok(ClientEvent::Clipboard(_))
+            | Ok(ClientEvent::ClipboardImage { .. })
+            | Ok(ClientEvent::RemoteClipboardFiles { .. })
             | Ok(ClientEvent::Privacy(_))
+            | Ok(ClientEvent::PrivacyState { .. })
+            | Ok(ClientEvent::Display(_))
             | Ok(ClientEvent::FileTransfer(_)) => {}
             Ok(ClientEvent::Disconnected(reason)) => {
                 disconnected = Some(reason);
@@ -81,13 +91,20 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
     }
     let elapsed = started.elapsed();
 
+    // 诊断信息：被控端推流线程已发送的帧数与字节数（收不到帧时便于区分“未采集/未发送/未送达”）
+    let host_sent_frames = host
+        .state()
+        .active()
+        .map(|a| a.frames.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0);
+
     session.close();
     host.stop();
 
     if frames.is_empty() {
         return Err(match disconnected {
             Some(reason) => format!("未收到屏幕帧，连接已断开: {reason}"),
-            None => "6 秒内未收到任何屏幕帧".to_string(),
+            None => format!("6 秒内未收到任何屏幕帧（被控端已发出 {host_sent_frames} 帧）"),
         });
     }
 
@@ -139,6 +156,8 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
     Ok(SelfTestReport {
         screen_width: info.screen_width,
         screen_height: info.screen_height,
+        encrypted,
+        display_count,
         frames_received: frames.len(),
         frames_saved,
         total_bytes,

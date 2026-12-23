@@ -83,6 +83,48 @@ pub fn pick_files() -> Vec<PathBuf> {
     parse_open_file_buffer(&items)
 }
 
+/// 弹出系统“选择文件夹”对话框让用户选择要发送的目录；取消时返回空列表。
+#[cfg(windows)]
+pub fn pick_folder() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+    };
+
+    // 显示名缓冲：max_path * 4 个宽字符足够长路径显示
+    let mut display_name = vec![0u16; 1024];
+    let title: Vec<u16> = "选择要发送的文件夹\0".encode_utf16().collect();
+    // SAFETY: BROWSEINFOW 为纯 C 结构体，全零初始化后填充字段；title 与显示名缓冲在调用期间有效。
+    let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    bi.pszDisplayName = display_name.as_mut_ptr();
+    bi.lpszTitle = title.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    if pidl.is_null() {
+        return Vec::new();
+    }
+    let mut path_buf = vec![0u16; 32 * 1024];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+    // PIDL 由 Shell 分配，必须用 CoTaskMemFree 释放
+    unsafe { CoTaskMemFree(pidl as *const core::ffi::c_void) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    let path = String::from_utf16_lossy(&path_buf[..len]);
+    vec![PathBuf::from(path)]
+}
+
+/// 非 Windows 平台没有系统文件夹对话框，直接返回空列表。
+#[cfg(not(windows))]
+pub fn pick_folder() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// 非 Windows 平台没有系统文件对话框，直接返回空列表。
 #[cfg(not(windows))]
 pub fn pick_files() -> Vec<PathBuf> {

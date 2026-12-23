@@ -12,23 +12,28 @@ use eframe::egui::{
 };
 use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
 use restdesk_host::{HostConfig, HostService, SystemBackend};
-use restdesk_protocol::DEFAULT_CONTROL_PORT;
+use restdesk_protocol::{DEFAULT_CONTROL_PORT, EncryptionMode};
 use restdesk_transport::discovery::{
     self, DeviceBook, DeviceEntry, DiscoveryConfig, DiscoveryHandle, start_discovery,
 };
 
 use crate::config::AppConfig;
+use crate::system_integration::{self, Tray, TrayCommand};
 use crate::ui::session_view::{SessionAction, SessionView};
 use crate::ui::theme::{self, colors};
 
-/// 顶部导航页签。
+/// 侧边栏导航项（仿 RustDesk 布局）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     /// 本机：设备码、访问密码、被控开关、连接地址
     Local,
     /// 局域网设备：自动发现的设备列表
     Devices,
-    /// 设置：端口、帧率、质量、固定密码、安全说明
+    /// 收藏的设备
+    Favorites,
+    /// 最近连接
+    Recent,
+    /// 设置：端口、帧率、质量、固定密码、加密、系统集成
     Settings,
 }
 
@@ -40,6 +45,8 @@ struct ConnectDialog {
     addr: String,
     /// 访问密码
     password: String,
+    /// 本次连接的加密要求
+    encryption: EncryptionMode,
     /// 上次连接失败的原因
     error: Option<String>,
     /// 是否正在后台连接中
@@ -49,6 +56,8 @@ struct ConnectDialog {
 /// 后台连接线程的接收端。
 struct PendingConnect {
     rx: Receiver<Result<ClientSession, ConnectError>>,
+    /// 本次连接的目标地址（成功后写入最近连接）
+    addr: String,
 }
 
 /// 底部短暂提示。
@@ -122,6 +131,26 @@ pub fn firewall_commands(discovery_port: u16, control_port: u16) -> [String; 2] 
     ]
 }
 
+/// 把 Unix 毫秒时间戳格式化为“刚刚 / N 分钟前 / N 小时前 / N 天前”。
+pub fn format_ago(now_ms: u64, then_ms: u64) -> String {
+    if then_ms == 0 {
+        return "时间未知".to_string();
+    }
+    if now_ms <= then_ms {
+        return "刚刚".to_string();
+    }
+    let secs = (now_ms - then_ms) / 1000;
+    if secs < 60 {
+        "刚刚".to_string()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else if secs < 86400 {
+        format!("{} 小时前", secs / 3600)
+    } else {
+        format!("{} 天前", secs / 86400)
+    }
+}
+
 /// 绘制错误横幅。
 fn error_banner(ui: &mut egui::Ui, text: &str) {
     Frame::NONE
@@ -166,21 +195,53 @@ pub struct RestDeskApp {
     settings_fixed_pwd: String,
     /// 设置页密码模式：`true` 使用自定义密码，`false` 使用每次启动随机生成的密码
     settings_use_custom_pwd: bool,
+    settings_encryption: EncryptionMode,
+    settings_privacy_lock: bool,
+    settings_text_input: bool,
+    settings_minimize_tray: bool,
+    settings_start_minimized: bool,
+    settings_autostart: bool,
+    /// 当前系统里实际生效的开机自启状态
+    autostart_current: bool,
     settings_message: Option<(String, bool)>,
+    /// 系统托盘图标（创建失败时为 None，关闭窗口即退出）
+    tray: Option<Tray>,
+    /// 是否已由用户选择“退出 RestDesk”（区分关闭到托盘）
+    quitting: bool,
+    /// 启动隐藏到托盘是否已执行
+    startup_hidden: bool,
 }
 
 impl RestDeskApp {
-    /// 创建主应用：加载主题、启动被控端与局域网发现服务。
+    /// 创建主应用：加载主题、启动被控端、局域网发现服务与系统托盘。
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, cfg_path: PathBuf) -> Self {
         theme::apply(&cc.egui_ctx);
         let hostname = restdesk_platform::system::hostname();
+        let autostart_current = system_integration::autostart_enabled();
+        let tray = match Tray::new(cc.egui_ctx.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("系统托盘不可用: {e}");
+                None
+            }
+        };
         let mut app = Self {
             settings_port: cfg.control_port.to_string(),
             settings_fps: cfg.fps,
             settings_quality: cfg.quality,
             settings_fixed_pwd: cfg.fixed_password.clone(),
             settings_use_custom_pwd: !cfg.fixed_password.is_empty(),
+            settings_encryption: cfg.encryption_mode,
+            settings_privacy_lock: cfg.privacy_lock_input,
+            settings_text_input: cfg.text_input_mode,
+            settings_minimize_tray: cfg.minimize_to_tray,
+            settings_start_minimized: cfg.start_minimized,
+            settings_autostart: autostart_current,
+            autostart_current,
             settings_message: None,
+            tray,
+            quitting: false,
+            startup_hidden: false,
             cfg,
             cfg_path,
             hostname,
@@ -215,6 +276,7 @@ impl RestDeskApp {
         );
         hc.fps = self.cfg.fps;
         hc.quality = self.cfg.quality;
+        hc.encryption = self.cfg.encryption_mode;
         if !self.cfg.fixed_password.is_empty() {
             hc.password = self.cfg.fixed_password.clone();
         }
@@ -342,13 +404,69 @@ impl RestDeskApp {
         }
     }
 
-    /// 每帧的后台推进：连接结果、会话事件、发现状态同步。
+    /// 每帧的后台推进：连接结果、会话事件、发现状态同步、系统托盘命令。
     fn tick(&mut self, ctx: &egui::Context) {
+        self.poll_tray(ctx);
         self.drain_connect_result(ctx);
         if let Some(session) = &mut self.session {
             session.poll(ctx);
         }
         self.sync_discovery();
+    }
+
+    /// 处理系统托盘的“显示主界面 / 退出”命令。
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let commands: Vec<TrayCommand> = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
+        for cmd in commands {
+            match cmd {
+                TrayCommand::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// 关闭窗口时最小化到托盘（后台继续提供被控服务）。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        // 托盘菜单“退出 RestDesk”：直接走正常关闭流程，不再拦截至托盘
+        if system_integration::tray_quit_requested() {
+            self.quitting = true;
+            return;
+        }
+        if self.cfg.minimize_to_tray && self.tray.is_some() && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info!("主窗口已最小化到系统托盘，被控服务继续运行");
+        }
+    }
+
+    /// 切换收藏并保存配置。
+    fn toggle_favorite(&mut self, addr: &str) {
+        let added = self.cfg.toggle_favorite(addr);
+        if let Err(e) = self.cfg.save(&self.cfg_path) {
+            log::warn!("保存收藏失败: {e}");
+            self.push_toast(format!("保存收藏失败：{e}"), true);
+        } else if added {
+            self.push_toast(format!("已收藏 {addr}"), false);
+        } else {
+            self.push_toast(format!("已取消收藏 {addr}"), false);
+        }
+    }
+
+    /// 当前 Unix 毫秒时间戳（用于最近连接记录）。
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 
     /// 检查后台连接线程的结果。
@@ -359,10 +477,29 @@ impl RestDeskApp {
         match pending.rx.try_recv() {
             Ok(Ok(session)) => {
                 let info = session.info().clone();
-                log::info!("已连接到 {}（{}）@ {}×{}", info.hostname, info.device_id, info.screen_width, info.screen_height);
+                let encrypted = session.is_encrypted();
+                let addr = pending.addr.clone();
+                log::info!(
+                    "已连接到 {}（{}）@ {}×{}，加密={}",
+                    info.hostname,
+                    info.device_id,
+                    info.screen_width,
+                    info.screen_height,
+                    if encrypted { "开" } else { "关" }
+                );
+                // 写入最近连接并持久化
+                self.cfg.record_recent(&addr, &info.hostname, Self::now_ms());
+                if let Err(e) = self.cfg.save(&self.cfg_path) {
+                    log::warn!("保存最近连接失败: {e}");
+                }
                 self.connecting = None;
                 self.connect_dialog = None;
-                self.session = Some(SessionView::new(session, ctx));
+                self.session = Some(SessionView::new(
+                    session,
+                    ctx,
+                    self.cfg.text_input_mode,
+                    self.cfg.privacy_lock_input,
+                ));
             }
             Ok(Err(e)) => {
                 log::warn!("连接失败: {e}");
@@ -412,17 +549,21 @@ impl RestDeskApp {
             return;
         }
         let client_name = format!("{} (RestDesk)", self.hostname);
+        let encryption = dialog.encryption;
+        let addr_text = addr.to_string();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
         let spawned = std::thread::Builder::new()
             .name("restdesk-app-connect".to_string())
             .spawn(move || {
-                let result = ClientSession::connect(ConnectOptions::new(addr, password, client_name));
+                let mut opts = ConnectOptions::new(addr, password, client_name);
+                opts.encryption = encryption;
+                let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
         match spawned {
             Ok(_) => {
                 log::info!("正在连接 {addr} …");
-                self.connecting = Some(PendingConnect { rx });
+                self.connecting = Some(PendingConnect { rx, addr: addr_text });
                 dialog.busy = true;
                 dialog.error = None;
             }
@@ -438,6 +579,7 @@ impl RestDeskApp {
             title,
             addr,
             password: String::new(),
+            encryption: self.cfg.encryption_mode,
             error: None,
             busy: false,
         });
@@ -447,45 +589,69 @@ impl RestDeskApp {
     // 界面绘制
     // ============================================================
 
-    /// 顶部导航栏。
-    fn show_nav(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("restdesk-nav")
+    /// 左侧主导航栏（仿 RustDesk 布局）：本机、局域网设备、收藏、最近连接、设置与本机被控状态。
+    fn show_sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("restdesk-sidebar")
+            .resizable(false)
+            .exact_size(200.0)
             .frame(
                 Frame::NONE
                     .fill(colors::PANEL)
-                    .inner_margin(Margin::symmetric(20, 10))
+                    .inner_margin(Margin::symmetric(12, 14))
                     .stroke(Stroke::new(1.0, colors::BORDER)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("RestDesk").size(20.0).strong().color(colors::PRIMARY));
-                    ui.label(RichText::new("局域网远程桌面").size(13.0).color(colors::MUTED));
-                    ui.add_space(24.0);
-                    for (tab, label) in [
-                        (Tab::Local, "本机"),
-                        (Tab::Devices, "局域网设备"),
-                        (Tab::Settings, "设置"),
-                    ] {
-                        let selected = self.tab == tab;
-                        let text = if selected {
-                            RichText::new(label).strong().color(Color32::WHITE)
-                        } else {
-                            RichText::new(label).color(colors::MUTED)
-                        };
-                        if ui.selectable_label(selected, text).clicked() {
-                            self.tab = tab;
-                        }
+                    ui.label(RichText::new("RestDesk").size(21.0).strong().color(colors::PRIMARY));
+                });
+                ui.label(RichText::new("局域网远程桌面").size(12.0).color(colors::MUTED));
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                for (tab, icon, label) in [
+                    (Tab::Local, "", "本机"),
+                    (Tab::Devices, "", "局域网设备"),
+                    (Tab::Favorites, "★", "收藏"),
+                    (Tab::Recent, "", "最近连接"),
+                    (Tab::Settings, "", "设置"),
+                ] {
+                    let selected = self.tab == tab;
+                    let base = if icon.is_empty() {
+                        label.to_string()
+                    } else {
+                        format!("{icon} {label}")
+                    };
+                    let text = if selected {
+                        RichText::new(format!("  {base}")).strong().color(Color32::WHITE)
+                    } else {
+                        RichText::new(format!("  {base}")).color(colors::TEXT)
+                    };
+                    let resp = ui.add_sized(
+                        [ui.available_width(), 36.0],
+                        egui::Button::new(text)
+                            .fill(if selected { colors::PRIMARY } else { colors::PANEL })
+                            .corner_radius(CornerRadius::same(8)),
+                    );
+                    if resp.clicked() {
+                        self.tab = tab;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (text, color) = match (&self.host, &self.session) {
-                            (Some(_), Some(s)) => {
-                                (format!("正在控制 {}", s.host_name()), colors::SUCCESS)
-                            }
-                            (Some(_), None) => ("本机可被控".to_string(), colors::SUCCESS),
-                            (None, _) => ("被控端未启动".to_string(), colors::DANGER),
-                        };
-                        ui.label(RichText::new(format!("● {text}")).color(color).size(13.0));
-                    });
+                }
+
+                // 底部状态区
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    let (text, color) = match (&self.host, &self.session) {
+                        (Some(_), Some(s)) => (format!("正在控制 {}", s.host_name()), colors::SUCCESS),
+                        (Some(_), None) => ("本机可被控".to_string(), colors::SUCCESS),
+                        (None, _) => ("被控端未启动".to_string(), colors::DANGER),
+                    };
+                    ui.label(RichText::new(format!("● {text}")).color(color).size(12.5));
+                    ui.label(
+                        theme::muted(format!("设备码 {}", theme::format_device_code(&self.cfg.device_id)))
+                            .size(11.5),
+                    );
+                    ui.separator();
+                    ui.label(theme::muted(format!("版本 {}", env!("CARGO_PKG_VERSION"))).size(11.5));
                 });
             });
     }
@@ -497,6 +663,8 @@ impl RestDeskApp {
             .show(ui, |ui| match self.tab {
                 Tab::Local => self.ui_local(ui),
                 Tab::Devices => self.ui_devices(ui),
+                Tab::Favorites => self.ui_favorites(ui),
+                Tab::Recent => self.ui_recent(ui),
                 Tab::Settings => self.ui_settings(ui),
             });
     }
@@ -698,6 +866,15 @@ impl RestDeskApp {
                                         "未开启"
                                     }
                                 )));
+                                ui.label(theme::muted(format!(
+                                    "传输加密：{} · 本机键鼠锁定：{}",
+                                    if client.is_encrypted() {
+                                        "帧级加密（ChaCha20-Poly1305）"
+                                    } else {
+                                        "关闭（明文传输）"
+                                    },
+                                    if client.is_privacy_locked() { "已锁定" } else { "未锁定" }
+                                )));
                             }
                             None => {
                                 ui.label(theme::muted("当前没有主控端连接本机"));
@@ -751,7 +928,7 @@ impl RestDeskApp {
                 );
                 ui.label(
                     theme::muted(
-                        "隐私屏由主控端在远程会话中开启：开启后本机屏幕显示全屏黑色遮罩（遮罩不会被主控端截到），但本地键鼠仍可正常使用。",
+                        "隐私屏由主控端在远程会话中开启：开启后本机所有显示器都会显示置顶遮罩（遮罩不会被主控端截到），并可选择同时锁定本机键盘鼠标防止他人操作；被控端按 Ctrl+P 可强制解除锁定。",
                     )
                     .small(),
                 );
@@ -779,6 +956,7 @@ impl RestDeskApp {
     /// “局域网设备”页：刷新、手动添加发现目标、设备列表。
     fn ui_devices(&mut self, ui: &mut egui::Ui) {
         let mut connect_request: Option<(String, String)> = None;
+        let mut favorite_toggle: Option<String> = None;
 
         ui.horizontal(|ui| {
             ui.heading("局域网设备");
@@ -931,6 +1109,14 @@ impl RestDeskApp {
                                         dev.socket_addr().to_string(),
                                     ));
                                 }
+                                let addr = dev.socket_addr().to_string();
+                                let fav = self.cfg.is_favorite(&addr);
+                                if ui
+                                    .button(if fav { "★ 已收藏" } else { "☆ 收藏" })
+                                    .clicked()
+                                {
+                                    favorite_toggle = Some(addr);
+                                }
                             });
                         });
                     });
@@ -939,12 +1125,138 @@ impl RestDeskApp {
             }
         });
 
+        if let Some(addr) = favorite_toggle {
+            self.toggle_favorite(&addr);
+        }
         if let Some((title, addr)) = connect_request {
             self.open_connect_dialog(title, addr);
         }
     }
 
-    /// “设置”页：端口、帧率、质量、固定密码、文件位置、防火墙命令与安全说明。
+    /// “收藏”页：展示已收藏设备地址，可连接或取消收藏。
+    fn ui_favorites(&mut self, ui: &mut egui::Ui) {
+        let mut connect_request: Option<(String, String)> = None;
+        let mut favorite_toggle: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.heading("收藏");
+            ui.add_space(8.0);
+            ui.label(theme::muted("在“局域网设备”列表中点击“☆ 收藏”即可把常用电脑固定到这里"));
+        });
+        ui.add_space(10.0);
+        let favorites = self.cfg.favorites.clone();
+        let devices = self.book.list();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if favorites.is_empty() {
+                theme::card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("还没有收藏的设备").strong());
+                    ui.add_space(4.0);
+                    ui.label(theme::muted("打开“局域网设备”页，在设备右侧点击“☆ 收藏”；也可在“最近连接”页把历史地址加入收藏。"));
+                });
+            }
+            for addr in &favorites {
+                let dev = devices.iter().find(|d| d.socket_addr().to_string() == *addr);
+                let online = dev.is_some();
+                let hostname = dev.map(|d| d.hostname.clone()).unwrap_or_else(|| addr.clone());
+                theme::card_tight().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&hostname).size(16.0).strong().color(Color32::WHITE));
+                                if online {
+                                    ui.label(RichText::new("● 在线").color(colors::SUCCESS).size(13.0));
+                                } else {
+                                    ui.label(RichText::new("● 未发现（仍可直接按地址连接）").color(colors::MUTED).size(12.0));
+                                }
+                            });
+                            ui.label(theme::muted(addr.clone()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme::primary_button("连接")).clicked() {
+                                connect_request = Some((hostname.clone(), addr.clone()));
+                            }
+                            if ui.button("取消收藏").clicked() {
+                                favorite_toggle = Some(addr.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(addr) = favorite_toggle {
+            self.toggle_favorite(&addr);
+        }
+        if let Some((title, addr)) = connect_request {
+            self.open_connect_dialog(title, addr);
+        }
+    }
+
+    /// “最近连接”页：展示最近成功连接的设备，可快速重连或收藏。
+    fn ui_recent(&mut self, ui: &mut egui::Ui) {
+        let mut connect_request: Option<(String, String)> = None;
+        let mut favorite_toggle: Option<String> = None;
+        let mut clear_recent = false;
+        ui.horizontal(|ui| {
+            ui.heading("最近连接");
+            ui.add_space(8.0);
+            if ui.button("清空记录").clicked() {
+                clear_recent = true;
+            }
+        });
+        ui.add_space(10.0);
+        let recent = self.cfg.recent.clone();
+        let now = Self::now_ms();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if recent.is_empty() {
+                theme::card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("暂无最近连接记录").strong());
+                    ui.add_space(4.0);
+                    ui.label(theme::muted("成功连接过一台电脑后，会自动记录在这里，方便下次一键重连。"));
+                });
+            }
+            for entry in &recent {
+                let ago = format_ago(now, entry.last_time_ms);
+                theme::card_tight().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&entry.hostname).size(16.0).strong().color(Color32::WHITE));
+                            ui.label(theme::muted(format!("{}  ·  {}", entry.addr, ago)));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme::primary_button("重新连接")).clicked() {
+                                connect_request = Some((entry.hostname.clone(), entry.addr.clone()));
+                            }
+                            let fav = self.cfg.is_favorite(&entry.addr);
+                            if ui.button(if fav { "★ 已收藏" } else { "☆ 收藏" }).clicked() {
+                                favorite_toggle = Some(entry.addr.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        });
+        if clear_recent {
+            self.cfg.recent.clear();
+            if let Err(e) = self.cfg.save(&self.cfg_path) {
+                self.push_toast(format!("保存配置失败：{e}"), true);
+            } else {
+                self.push_toast("已清空最近连接记录", false);
+            }
+        }
+        if let Some(addr) = favorite_toggle {
+            self.toggle_favorite(&addr);
+        }
+        if let Some((title, addr)) = connect_request {
+            self.open_connect_dialog(title, addr);
+        }
+    }
+
+    /// “设置”页：端口、帧率、质量、密码、加密、系统集成与防火墙命令。
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("设置");
@@ -989,10 +1301,25 @@ impl RestDeskApp {
                             });
                         });
                         ui.end_row();
+
+                        ui.label("传输加密");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.settings_encryption, EncryptionMode::Off, "关闭（明文）");
+                            ui.radio_value(&mut self.settings_encryption, EncryptionMode::Preferred, "优先加密（推荐）");
+                            ui.radio_value(&mut self.settings_encryption, EncryptionMode::Required, "强制加密");
+                        });
+                        ui.end_row();
+
+                        ui.label("远程会话默认选项");
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut self.settings_privacy_lock, "开启隐私屏时锁定被控端本机键鼠（Ctrl+P 解除）");
+                            ui.checkbox(&mut self.settings_text_input, "启用 Unicode / 输入法文本直传");
+                        });
+                        ui.end_row();
                     });
                 ui.add_space(4.0);
                 ui.label(
-                    theme::muted("随机密码模式每次启动都会生成新的 6 位数字密码；自定义密码为 4-64 个字符，保存后立即生效并长期保持不变。控制端口需重启 RestDesk 后生效。")
+                    theme::muted("随机密码模式每次启动都会生成新的 6 位数字密码；自定义密码为 4-64 个字符，保存后立即生效并长期保持不变。传输加密默认“优先加密”：双方支持时启用 ChaCha20-Poly1305 帧级加密；一方强制、另一方关闭时连接会被拒绝。控制端口需重启 RestDesk 后生效。")
                         .small(),
                 );
                 ui.add_space(8.0);
@@ -1034,7 +1361,35 @@ impl RestDeskApp {
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Windows 防火墙放行").strong().size(15.0));
+                ui.label(RichText::new("系统集成与后台运行").strong().size(15.0));
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘（后台继续提供被控服务）");
+                ui.checkbox(&mut self.settings_start_minimized, "启动后直接隐藏到系统托盘");
+                ui.checkbox(&mut self.settings_autostart, "开机自动启动 RestDesk（当前用户注册表 Run 项）");
+                ui.label(
+                    theme::muted("托盘中右键图标可选择“显示主界面 / 退出 RestDesk”；若托盘创建失败，关闭窗口将直接退出。修改后请点击上方“保存并应用”。")
+                        .small(),
+                );
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Windows 防火墙放行").strong().size(15.0));
+                    if ui.button("一键放行（需管理员权限）").clicked() {
+                        match system_integration::apply_firewall_rules(self.cfg.discovery_port, self.cfg.control_port) {
+                            Ok(()) => {
+                                self.settings_message = Some(("已添加 Windows 防火墙入站放行规则".to_string(), false));
+                                self.push_toast("防火墙规则已添加", false);
+                            }
+                            Err(e) => {
+                                self.settings_message = Some((format!("一键放行失败：{e}"), true));
+                                self.push_toast("防火墙放行失败（请以管理员身份运行 RestDesk）", true);
+                            }
+                        }
+                    }
+                });
                 ui.add_space(2.0);
                 ui.label(theme::muted("如果其它电脑发现不了本机或连接超时，请以管理员身份运行命令提示符，执行以下命令放行端口：").small());
                 ui.add_space(4.0);
@@ -1054,13 +1409,15 @@ impl RestDeskApp {
                 ui.label(RichText::new("安全说明与已知限制").strong().size(15.0));
                 ui.add_space(4.0);
                 for line in [
-                    "• 仅接受来自私有网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8）的主控端连接，公网地址一律拒绝。",
+                    "• 仅接受来自私有网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8）的主控端连接，公网地址一律拒绝；不依赖任何中转节点或打洞服务器。",
                     "• 连接需要访问密码：密码经挑战-响应 HMAC-SHA256 验证，不在网络上明文传输；支持每次启动随机密码或自定义密码。",
-                    "• 同一来源 IP 在 2 分钟内连续 5 次密码错误将被锁定 60 秒。",
-                    "• 同一时间只允许一个主控端会话，忙碌时会自动拒绝新的连接；禁止主控端连接本机自身。",
-                    "• 隐私屏：主控端开启后本机显示全屏遮罩且遮罩不会被主控端截屏看到，需要 Windows 10 2004 及以上；遮罩只做视觉遮蔽，不阻断本地键鼠。",
-                    "• 文件传输：主控端可点击“发送文件”或直接复制文件（Ctrl+C）后粘贴到被控端（被控端 Ctrl+V），文件保存在接收目录；仅支持主控端 → 被控端方向，不支持断点续传。",
-                    "• 已知限制：屏幕、键鼠、剪贴板与文件数据在认证后以明文传输（未做链路加密），请仅在可信局域网内使用；暂不支持多显示器与输入法文本直传。",
+                    "• 传输加密可设置：关闭（明文）、优先加密（默认）、强制加密；开启后所有帧（画面、输入、剪贴板、文件）均使用 ChaCha20-Poly1305 加密与完整性校验，密钥由密码与双方随机数经 HKDF-SHA256 派生。",
+                    "• 同一来源 IP 在 2 分钟内连续 5 次密码错误将被锁定 60 秒；同一时间只允许一个主控端会话；禁止主控端连接本机自身。",
+                    "• 隐私屏：覆盖全部显示器且遮罩不会被主控端截到（需要 Windows 10 2004 及以上）；可同时锁定被控端本机键鼠，被控端按 Ctrl+P 强制解除。",
+                    "• 剪贴板：支持双向文本、图片与文件；主控端复制文件/目录后自动上传并可写入被控端剪贴板，被控端复制文件后主控端可下载并写入本机剪贴板。",
+                    "• 文件传输：支持多文件、整个目录（保留目录结构与空目录）、断点续传（.part 临时文件）与取消；支持上传到被控端、按绝对路径下载远端文件与下载远端剪贴板文件。",
+                    "• 多显示器：可在会话工具条中切换被控端的任意显示器；画质支持预设、帧率/质量/缩放微调与自适应调整；支持 Unicode/输入法文本直传与 Win 键粘滞转发。",
+                    "• 仅限局域网使用：本软件不提供公网中转、打洞或中继功能；请勿将控制端口直接暴露到公网。",
                 ] {
                     ui.label(theme::muted(line).size(13.0));
                 }
@@ -1093,6 +1450,30 @@ impl RestDeskApp {
         new_cfg.fixed_password = fixed;
         new_cfg.fps = self.settings_fps.clamp(1, 60);
         new_cfg.quality = self.settings_quality.clamp(10, 95);
+        new_cfg.encryption_mode = self.settings_encryption;
+        new_cfg.privacy_lock_input = self.settings_privacy_lock;
+        new_cfg.text_input_mode = self.settings_text_input;
+        new_cfg.minimize_to_tray = self.settings_minimize_tray;
+        new_cfg.start_minimized = self.settings_start_minimized;
+
+        // 开机自启：仅当用户改动勾选状态时写注册表
+        let mut autostart_note = String::new();
+        if self.settings_autostart != self.autostart_current {
+            match system_integration::set_autostart(self.settings_autostart) {
+                Ok(()) => {
+                    self.autostart_current = self.settings_autostart;
+                    autostart_note = if self.settings_autostart {
+                        "；已开启开机自启".to_string()
+                    } else {
+                        "；已关闭开机自启".to_string()
+                    };
+                }
+                Err(e) => {
+                    self.settings_message = Some((format!("设置开机自启失败：{e}"), true));
+                    return;
+                }
+            }
+        }
 
         let port_changed = new_cfg.control_port != self.cfg.control_port;
         if let Err(e) = new_cfg.save(&self.cfg_path) {
@@ -1100,13 +1481,14 @@ impl RestDeskApp {
             return;
         }
 
-        // 无需重启即可生效的项：帧率、质量、访问密码
+        // 无需重启即可生效的项：帧率、质量、访问密码、传输加密
         let previously_fixed = !self.cfg.fixed_password.is_empty();
         let now_random = new_cfg.fixed_password.is_empty();
         if let Some(h) = &self.host {
             let st = h.state();
             st.set_fps(new_cfg.fps);
             st.set_quality(new_cfg.quality);
+            st.set_encryption(new_cfg.encryption_mode);
             if !new_cfg.fixed_password.is_empty() {
                 st.set_password(&new_cfg.fixed_password);
             } else if previously_fixed && now_random {
@@ -1115,12 +1497,17 @@ impl RestDeskApp {
             }
         }
         self.cfg = new_cfg;
-        let msg = if port_changed {
-            "已保存：帧率、画质与密码已立即生效；控制端口修改需重启 RestDesk 后生效"
-        } else {
-            "设置已保存并生效"
-        };
-        self.settings_message = Some((msg.to_string(), false));
+        let msg = format!(
+            "{}{}{}",
+            if port_changed {
+                "已保存：帧率、画质、密码与加密设置已立即生效；控制端口修改需重启 RestDesk 后生效"
+            } else {
+                "设置已保存并生效"
+            },
+            autostart_note,
+            if self.cfg.minimize_to_tray { "；关闭窗口将最小化到托盘" } else { "" }
+        );
+        self.settings_message = Some((msg, false));
         self.push_toast("设置已保存", false);
     }
 
@@ -1155,6 +1542,20 @@ impl RestDeskApp {
                     .interactive(!dialog.busy),
             );
             let enter_pressed = !dialog.busy && pwd_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("传输加密").size(13.0));
+            ui.add_enabled_ui(!dialog.busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Off, "关闭（明文）");
+                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Preferred, "优先加密（推荐）");
+                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Required, "强制加密");
+                });
+                ui.label(
+                    theme::muted("与被控端协商：任一方“强制”且另一方“关闭”时拒绝连接；其余情况按优先加密处理")
+                        .small(),
+                );
+            });
 
             if let Some(err) = &dialog.error {
                 ui.add_space(6.0);
@@ -1246,6 +1647,13 @@ impl Drop for RestDeskApp {
 impl eframe::App for RestDeskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.handle_close_request(&ctx);
+        // 配置为“启动后隐藏到托盘”且托盘可用时，首帧隐藏窗口
+        if self.cfg.start_minimized && !self.startup_hidden && self.tray.is_some() {
+            self.startup_hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info!("已按配置在启动后隐藏到系统托盘");
+        }
         self.tick(&ctx);
 
         // 处于远程会话中：整屏显示会话视图
@@ -1264,10 +1672,12 @@ impl eframe::App for RestDeskApp {
             return;
         }
 
-        self.show_nav(ui);
+        self.show_sidebar(ui);
         self.show_page(ui);
         self.show_connect_dialog(&ctx);
         self.show_toast(&ctx);
+        // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
     }
 }
 
@@ -1319,6 +1729,16 @@ mod tests {
         let custom = firewall_commands(31000, 31001);
         assert!(custom[0].contains("localport=31000"));
         assert!(custom[1].contains("localport=31001"));
+    }
+
+    #[test]
+    fn 最近连接时间格式化() {
+        assert_eq!(format_ago(10_000, 0), "时间未知");
+        assert_eq!(format_ago(10_000, 9_000), "刚刚");
+        assert_eq!(format_ago(10_000, 15_000), "刚刚");
+        assert_eq!(format_ago(600_000, 0 + 60_000), "9 分钟前");
+        assert_eq!(format_ago(3_600_000 + 5_000, 5_000), "1 小时前");
+        assert_eq!(format_ago(86_400_000 * 3 + 1_000, 1_000), "3 天前");
     }
 
     #[test]

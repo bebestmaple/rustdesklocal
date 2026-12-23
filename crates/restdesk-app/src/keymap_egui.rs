@@ -73,6 +73,10 @@ pub fn map_key(key: Key) -> Option<KeyCode> {
         K::End => C::End,
         K::PageUp => C::PageUp,
         K::PageDown => C::PageDown,
+
+        // Windows 键 / Super / Meta 键直接转发
+        K::SuperLeft => C::MetaLeft,
+        K::SuperRight => C::MetaRight,
         K::ArrowUp => C::ArrowUp,
         K::ArrowDown => C::ArrowDown,
         K::ArrowLeft => C::ArrowLeft,
@@ -126,6 +130,19 @@ mod tests {
         assert_eq!(map_key(Key::Tab), Some(KeyCode::Tab));
         assert_eq!(map_key(Key::ArrowUp), Some(KeyCode::ArrowUp));
         assert_eq!(map_key(Key::PageDown), Some(KeyCode::PageDown));
+        assert_eq!(map_key(Key::SuperLeft), Some(KeyCode::MetaLeft));
+        assert_eq!(map_key(Key::SuperRight), Some(KeyCode::MetaRight));
+    }
+
+    #[test]
+    fn 文本直传按键判定覆盖字母数字符号但不含导航与功能键() {
+        use crate::ui::session_view::is_text_input_key;
+        for k in [Key::A, Key::Z, Key::Num0, Key::Space, Key::Comma, Key::Period, Key::Slash, Key::Minus] {
+            assert!(is_text_input_key(k), "{k:?} 应走文本直传");
+        }
+        for k in [Key::Enter, Key::Tab, Key::Escape, Key::Backspace, Key::Delete, Key::ArrowLeft, Key::F1, Key::F11] {
+            assert!(!is_text_input_key(k), "{k:?} 应走按键事件");
+        }
     }
 
     #[test]

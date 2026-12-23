@@ -1,19 +1,22 @@
-//! 远程会话视图：显示远端画面、把本机鼠标键盘事件转发给被控端、双向同步剪贴板（文本与文件）、
-//! 发送文件、开关隐私屏。
+//! 远程会话视图：显示远端画面、转发键鼠与 Unicode 文本、双向同步剪贴板（文本/图片/文件）、
+//! 上传文件与目录、下载远端文件、切换显示器、调整画质、开关隐私屏与锁定被控端键鼠。
 //!
 //! 坐标约定：界面上的显示矩形（`img_rect`）按比例适配画布居中；
-//! 鼠标位置按比例换算为被控端主屏像素坐标后发送。
+//! 鼠标位置按比例换算为被控端当前显示器像素坐标后发送。
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, Frame, Margin, Pos2, Rect, RichText, TextureHandle, TextureOptions,
 };
-use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate};
+use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDirection};
 use restdesk_platform::{ClipboardAccess, create_clipboard};
-use restdesk_protocol::{InputEvent, KeyCode, MouseButton, SessionInfo};
+use restdesk_protocol::{
+    DisplayInfo, InputEvent, KeyCode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo,
+};
 
 use crate::file_dialog;
 use crate::keymap_egui::{map_key, map_pointer_button};
@@ -27,6 +30,22 @@ pub enum SessionAction {
     None,
     /// 用户主动断开
     Disconnect,
+}
+
+/// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
+pub const QUALITY_PRESETS: [(&str, u8, u8, u8); 4] = [
+    ("流畅（省带宽）", 15, 55, 50),
+    ("均衡", 20, 75, 75),
+    ("高清", 30, 88, 100),
+    ("原始画质", 30, 95, 100),
+];
+
+/// 根据当前参数匹配最接近的预设序号；没有完全相等时返回 1（均衡）。
+pub fn preset_index(fps: u8, quality: u8, scale: u8) -> usize {
+    QUALITY_PRESETS
+        .iter()
+        .position(|&(_, f, q, s)| f == fps && q == quality && s == scale)
+        .unwrap_or(1)
 }
 
 // ============================================================
@@ -72,10 +91,6 @@ pub fn clamp_remote_pos(pos: Pos2, img_rect: Rect, frame_w: u32, frame_h: u32) -
 }
 
 /// 把 egui 滚轮增量换算为 Windows `WHEEL_DELTA` 的倍数（一格 = 120）。
-///
-/// - `Line`：滚轮格数（Windows 上 egui 通常给出该单位）
-/// - `Point`：逻辑像素，按 30 像素约一格换算
-/// - `Page`：翻页数，按每页 3 格换算
 pub fn wheel_to_delta(unit: egui::MouseWheelUnit, delta_y: f32) -> i32 {
     let notches = match unit {
         egui::MouseWheelUnit::Line => delta_y,
@@ -85,33 +100,70 @@ pub fn wheel_to_delta(unit: egui::MouseWheelUnit, delta_y: f32) -> i32 {
     (notches * 120.0).round() as i32
 }
 
-/// 修饰键状态。
+/// 需要同步给远端的修饰键状态（meta 表示 Win 键粘滞状态）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModState {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    pub meta: bool,
 }
 
-/// 计算修饰键状态变化：返回需要发送的 `(键码, 是否按下)` 列表。
-pub fn modifier_changes(prev: ModState, cur: ModState) -> Vec<(KeyCode, bool)> {
-    let mut out = Vec::new();
-    if prev.ctrl != cur.ctrl {
-        out.push((KeyCode::ControlLeft, cur.ctrl));
+impl ModState {
+    /// 构造同步修饰键的协议事件。
+    pub fn to_event(self) -> InputEvent {
+        InputEvent::Modifiers {
+            ctrl: self.ctrl,
+            shift: self.shift,
+            alt: self.alt,
+            meta: self.meta,
+        }
     }
-    if prev.shift != cur.shift {
-        out.push((KeyCode::ShiftLeft, cur.shift));
+}
+
+/// 判断某个物理按键在“文本直传”开启且未按 Ctrl/Alt/Meta 时是否应交给 `Event::Text`
+///（避免既发按键又发 Unicode 文本导致重复输入）。导航键、编辑键与功能键仍走按键事件。
+pub fn is_text_input_key(key: egui::Key) -> bool {
+    use egui::Key as K;
+    if map_key(key).is_none() {
+        return false;
     }
-    if prev.alt != cur.alt {
-        out.push((KeyCode::AltLeft, cur.alt));
-    }
-    out
+    !matches!(
+        key,
+        K::Escape
+            | K::Tab
+            | K::Enter
+            | K::Backspace
+            | K::Delete
+            | K::Insert
+            | K::Home
+            | K::End
+            | K::PageUp
+            | K::PageDown
+            | K::ArrowUp
+            | K::ArrowDown
+            | K::ArrowLeft
+            | K::ArrowRight
+            | K::F1
+            | K::F2
+            | K::F3
+            | K::F4
+            | K::F5
+            | K::F6
+            | K::F7
+            | K::F8
+            | K::F9
+            | K::F10
+            | K::F11
+            | K::F12
+            | K::SuperLeft
+            | K::SuperRight
+    )
 }
 
 /// 计算文件列表签名（路径 + 大小 + 修改时间），用于判断剪贴板中的文件是否与上次已同步的一致，
 /// 避免同一批文件被反复发送。
 pub fn files_signature(files: &[PathBuf]) -> String {
-    use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for path in files {
         path.hash(&mut hasher);
@@ -127,9 +179,32 @@ pub fn files_signature(files: &[PathBuf]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// 判断路径是否可发送（普通文件），用于测试与剪贴板同步前的过滤。
+/// 图片字节签名（用于避免刚写入的远端图片又被传回远端）。
+pub fn image_signature(png: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    png.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 判断路径是否可发送（普通文件）。
 pub fn is_sendable_file(path: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// 判断路径是否可发送（普通文件或目录，目录会递归展开上传）。
+pub fn is_sendable_path(path: &Path) -> bool {
+    is_sendable_file(path) || path.is_dir()
+}
+
+/// 显示器下拉框中的展示文字。
+pub fn display_label(d: &DisplayInfo) -> String {
+    let name = if d.name.trim().is_empty() {
+        format!("显示器 {}", d.index + 1)
+    } else {
+        d.name.clone()
+    };
+    let primary = if d.primary { " · 主屏" } else { "" };
+    format!("{name}（{}×{}）{primary}", d.width, d.height)
 }
 
 // ============================================================
@@ -198,6 +273,12 @@ struct TransferRow {
 /// 已结束的文件传输行保留时长。
 const TRANSFER_ROW_LINGER: Duration = Duration::from_secs(8);
 
+/// 被控端剪贴板文件批次。
+struct RemoteClipboardState {
+    batch: u32,
+    files: Vec<RemoteFileEntry>,
+}
+
 // ============================================================
 // 会话视图
 // ============================================================
@@ -219,6 +300,10 @@ pub struct SessionView {
     last_clip_seq: u32,
     /// 最近一次已同步的文本（避免两端来回回写）
     last_synced_clip: Option<String>,
+    /// 最近一次已同步的图片签名
+    last_synced_image: Option<u64>,
+    /// 最近一次已同步到剪贴板的文件列表签名
+    last_synced_files: Option<String>,
     last_clip_poll: Instant,
     /// 最近一次收到远端剪贴板的时刻（用于短暂提示）
     clipboard_flash: Option<Instant>,
@@ -228,15 +313,48 @@ pub struct SessionView {
     pressed_keys: HashMap<egui::Key, KeyCode>,
     /// 最近一次同步给远端的修饰键状态
     modifiers: ModState,
+    /// Win 键粘滞开关（开启后在修饰键事件里始终带 meta=true）
+    meta_sticky: bool,
+    /// Unicode/输入法文本直传开关
+    text_input_mode: bool,
     /// 最近一次发送给远端的鼠标坐标（远端像素）
     last_mouse: Option<(i32, i32)>,
     /// 是否处于全屏显示
     fullscreen: bool,
     /// 是否请求开启隐私屏（以被控端回发确认的实际状态为准）
     privacy_requested: bool,
-    /// 最近一次已同步到被控端剪贴板的文件列表签名（避免同一批文件重复发送）
-    last_synced_files: Option<String>,
-    /// 正在/最近发送的文件传输进度
+    /// 是否同时锁定被控端本机键鼠
+    privacy_lock_input: bool,
+    /// 被控端回发：本机键鼠是否实际已锁定
+    privacy_input_locked: bool,
+    /// 被控端回发的隐私屏说明
+    privacy_message: Option<String>,
+    /// 被控端显示器列表
+    displays: Vec<DisplayInfo>,
+    /// 当前采集的显示器序号
+    current_display: u32,
+    /// 当前画质参数
+    fps: u8,
+    quality: u8,
+    scale: u8,
+    /// 画质预设匹配序号
+    preset: usize,
+    /// 自适应画质（根据延迟/帧率自动微调 JPEG 质量）
+    adaptive: bool,
+    last_adaptive: Instant,
+    /// 是否展开画质微调面板
+    quality_panel: bool,
+    /// 远端剪贴板文件批次
+    remote_clipboard: Option<RemoteClipboardState>,
+    /// 正在下载并准备写入本机剪贴板的传输编号
+    pending_clipboard_dl: HashSet<u32>,
+    /// 已完成等待写入本机剪贴板的本地路径
+    pending_clipboard_paths: Vec<PathBuf>,
+    /// 是否展开“下载远端文件”面板
+    download_panel: bool,
+    /// “下载远端文件”输入的远端绝对路径
+    download_path: String,
+    /// 正在/最近发送或下载的文件传输进度
     transfers: Vec<TransferRow>,
     /// 工具条上的短暂提示（文案 + 到期时间）
     notice: Option<(String, Instant)>,
@@ -244,10 +362,30 @@ pub struct SessionView {
 
 impl SessionView {
     /// 基于已连接的会话创建视图，并启动帧解码线程。
-    pub fn new(session: ClientSession, ctx: &egui::Context) -> Self {
+    pub fn new(
+        session: ClientSession,
+        ctx: &egui::Context,
+        text_input_mode: bool,
+        privacy_lock_input: bool,
+    ) -> Self {
         let info = session.info().clone();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
+        let mut displays = info.displays.clone();
+        if displays.is_empty() {
+            displays.push(DisplayInfo {
+                index: info.display_index,
+                name: "显示器 1".to_string(),
+                width: info.screen_width,
+                height: info.screen_height,
+                origin_x: 0,
+                origin_y: 0,
+                primary: true,
+            });
+        }
+        let fps = info.fps.clamp(1, 60);
+        let quality = info.quality.clamp(10, 95);
+        let current_display = info.display_index;
         Self {
             session,
             info,
@@ -260,15 +398,35 @@ impl SessionView {
             local_clipboard,
             last_clip_seq,
             last_synced_clip: None,
+            last_synced_image: None,
+            last_synced_files: None,
             last_clip_poll: Instant::now(),
             clipboard_flash: None,
             held_buttons: HashSet::new(),
             pressed_keys: HashMap::new(),
             modifiers: ModState::default(),
+            meta_sticky: false,
+            text_input_mode,
             last_mouse: None,
             fullscreen: false,
             privacy_requested: false,
-            last_synced_files: None,
+            privacy_lock_input,
+            privacy_input_locked: false,
+            privacy_message: None,
+            current_display,
+            displays,
+            fps,
+            quality,
+            scale: 100,
+            preset: preset_index(fps, quality, 100),
+            adaptive: false,
+            last_adaptive: Instant::now(),
+            quality_panel: false,
+            remote_clipboard: None,
+            pending_clipboard_dl: HashSet::new(),
+            pending_clipboard_paths: Vec::new(),
+            download_panel: false,
+            download_path: String::new(),
             transfers: Vec::new(),
             notice: None,
         }
@@ -279,15 +437,15 @@ impl SessionView {
         self.notice = Some((text.into(), Instant::now() + Duration::from_secs(4)));
     }
 
-    /// 在后台线程中发送多个文件到被控端（普通“发送文件”，不写入被控端剪贴板）。
+    /// 在后台线程中发送多个文件/目录到被控端（普通“发送文件”，不写入被控端剪贴板）。
     fn start_send_files(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
         match self.session.send_files(paths, false) {
             Ok(ids) => {
-                log::info!("开始发送 {} 个文件到被控端（传输编号 {:?}）", ids.len(), ids);
-                self.set_notice(format!("开始发送 {} 个文件…", ids.len()));
+                log::info!("开始发送 {} 个条目到被控端（传输编号 {:?}）", ids.len(), ids);
+                self.set_notice(format!("开始发送 {} 个文件/目录…", ids.len()));
             }
             Err(e) => {
                 log::warn!("发送文件失败: {e}");
@@ -296,7 +454,7 @@ impl SessionView {
         }
     }
 
-    /// 本机剪贴板发生变化：优先按文件列表处理（复制文件 → 远程粘贴），否则按文本同步。
+    /// 本机剪贴板发生变化：优先按文件列表处理（复制文件/目录 → 远程粘贴），其次图片，最后文本。
     fn sync_local_clipboard(&mut self) {
         let files = self.local_clipboard.get_files();
         if !files.is_empty() {
@@ -307,12 +465,13 @@ impl SessionView {
             match self.session.send_files(&files, true) {
                 Ok(ids) => {
                     log::info!(
-                        "检测到本机复制了 {} 个文件，发送到被控端剪贴板（传输编号 {:?}）",
+                        "检测到本机复制了 {} 个文件/目录，发送到被控端剪贴板（传输编号 {:?}）",
                         files.len(),
                         ids
                     );
                     self.last_synced_files = Some(sig);
                     self.last_synced_clip = None;
+                    self.last_synced_image = None;
                     self.set_notice(format!(
                         "检测到复制的 {} 个文件，正在发送到被控端剪贴板（Ctrl+V 可粘贴）…",
                         files.len()
@@ -325,6 +484,31 @@ impl SessionView {
             }
             return;
         }
+        if let Some(png) = self.local_clipboard.get_image_png() {
+            let sig = image_signature(&png);
+            if self.last_synced_image == Some(sig) {
+                return;
+            }
+            match image::load_from_memory(&png) {
+                Ok(img) => {
+                    let (w, h) = (img.width(), img.height());
+                    match self.session.send_clipboard_image(w, h, &png) {
+                        Ok(()) => {
+                            self.last_synced_image = Some(sig);
+                            self.last_synced_clip = None;
+                            self.last_synced_files = None;
+                            self.set_notice(format!("已同步本机剪贴板图片（{w}×{h}）"));
+                        }
+                        Err(e) => {
+                            log::warn!("发送剪贴板图片失败: {e}");
+                            self.set_notice(format!("发送剪贴板图片失败：{e}"));
+                        }
+                    }
+                }
+                Err(e) => log::debug!("本机剪贴板图片无法解码，跳过同步: {e}"),
+            }
+            return;
+        }
         if let Some(text) = self.local_clipboard.get_text() {
             let is_echo = self.last_synced_clip.as_deref() == Some(text.as_str());
             if !text.is_empty() && !is_echo {
@@ -333,6 +517,8 @@ impl SessionView {
                 } else {
                     self.last_synced_clip = Some(text);
                     self.last_synced_files = None;
+                    self.last_synced_image = None;
+                    self.clipboard_flash = Some(Instant::now());
                 }
             }
         }
@@ -355,7 +541,123 @@ impl SessionView {
         }
     }
 
-    /// 后台轮询：消费会话事件、刷新纹理、结算统计、同步剪贴板。
+    /// 向被控端请求切换显示器。
+    fn request_display(&mut self, index: u32) {
+        if index == self.current_display {
+            return;
+        }
+        match self.session.send_display(index) {
+            Ok(()) => self.set_notice("正在切换显示器…"),
+            Err(e) => {
+                log::warn!("切换显示器失败: {e}");
+                self.set_notice(format!("切换显示器失败：{e}"));
+            }
+        }
+    }
+
+    /// 把当前画质参数发送给被控端。
+    fn apply_quality(&mut self) {
+        self.fps = self.fps.clamp(1, 60);
+        self.quality = self.quality.clamp(10, 95);
+        self.scale = if self.scale == 0 { 100 } else { self.scale.clamp(25, 100) };
+        self.preset = preset_index(self.fps, self.quality, self.scale);
+        match self.session.send_quality(self.fps, self.quality, self.scale) {
+            Ok(()) => self.set_notice(format!(
+                "画质已调整：{} fps · 质量 {} · 缩放 {}%",
+                self.fps, self.quality, self.scale
+            )),
+            Err(e) => {
+                log::warn!("调整画质失败: {e}");
+                self.set_notice(format!("调整画质失败：{e}"));
+            }
+        }
+    }
+
+    /// 发送隐私屏开关请求（同时携带是否锁定被控端本机键鼠）。
+    fn request_privacy(&mut self, enabled: bool, lock_input: bool) {
+        self.privacy_requested = enabled;
+        self.privacy_lock_input = lock_input;
+        if let Err(e) = self.session.send_privacy(enabled, lock_input, PrivacyMode::Auto) {
+            log::warn!("发送隐私屏指令失败: {e}");
+            self.set_notice(format!("发送隐私屏指令失败：{e}"));
+        }
+    }
+
+    /// 下载指定远端绝对路径到本机接收目录。
+    fn download_remote_path(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            self.set_notice("请输入要下载的远端文件绝对路径");
+            return;
+        }
+        let save_dir = restdesk_platform::system::default_receive_dir();
+        match self.session.pull_remote_file(0, 0, Some(path.to_string()), &save_dir, false) {
+            Ok(id) => {
+                log::info!("开始下载远端文件 {path}（传输编号 {id}）到 {}", save_dir.display());
+                self.download_panel = false;
+                self.set_notice(format!("开始下载远端文件：{path}"));
+            }
+            Err(e) => {
+                log::warn!("下载远端文件失败: {e}");
+                self.set_notice(format!("下载远端文件失败：{e}"));
+            }
+        }
+    }
+
+    /// 下载远端剪贴板批次中的单个文件到本机接收目录。
+    fn pull_remote_clipboard_one(&mut self, batch: u32, index: u32) {
+        let save_dir = restdesk_platform::system::default_receive_dir();
+        match self.session.pull_remote_file(batch, index, None, &save_dir, false) {
+            Ok(id) => {
+                log::info!("开始下载远端剪贴板文件（批次 {batch} 第 {index} 项，传输编号 {id}）");
+                self.set_notice(format!("开始下载远端文件（传输编号 {id}）…"));
+            }
+            Err(e) => {
+                log::warn!("下载远端剪贴板文件失败: {e}");
+                self.set_notice(format!("下载远端文件失败：{e}"));
+            }
+        }
+    }
+
+    /// 下载当前远端剪贴板中的全部文件到本机接收目录，完成后写入本机剪贴板。
+    fn download_remote_clipboard_all(&mut self) {
+        let Some(rc) = &self.remote_clipboard else {
+            self.set_notice("远端剪贴板当前没有文件列表");
+            return;
+        };
+        let batch = rc.batch;
+        let files: Vec<RemoteFileEntry> = rc.files.clone();
+        let save_dir = restdesk_platform::system::default_receive_dir();
+        let mut ids = HashSet::new();
+        let mut failed = 0usize;
+        for (idx, entry) in files.iter().enumerate() {
+            if entry.name.ends_with('/') || entry.name.ends_with('\\') {
+                continue;
+            }
+            match self.session.pull_remote_file(batch, idx as u32, None, &save_dir, true) {
+                Ok(id) => {
+                    ids.insert(id);
+                }
+                Err(e) => {
+                    failed += 1;
+                    log::warn!("拉取远端剪贴板文件 {} 失败: {e}", entry.name);
+                }
+            }
+        }
+        if ids.is_empty() {
+            self.set_notice("远端剪贴板中没有可下载的文件");
+            return;
+        }
+        self.pending_clipboard_dl = ids.clone();
+        self.pending_clipboard_paths.clear();
+        self.set_notice(if failed == 0 {
+            format!("正在从远端剪贴板下载 {} 个文件…", ids.len())
+        } else {
+            format!("正在下载 {} 个文件（{} 个拉取失败）…", ids.len(), failed)
+        });
+    }
+
+    /// 后台轮询：消费会话事件、刷新纹理、结算统计、同步剪贴板、自适应画质。
     pub fn poll(&mut self, ctx: &egui::Context) {
         // 1. 消费会话事件
         loop {
@@ -368,41 +670,131 @@ impl SessionView {
                     if self.clipboard_sync {
                         let ok = self.local_clipboard.set_text(&text);
                         if ok {
-                            // 记下序列号，防止本机轮询把刚写入的远端文本再发回去
                             self.last_clip_seq = self.local_clipboard.sequence_number();
                         }
                         self.last_synced_clip = Some(text);
-                        // 本机剪贴板已被远端文本覆盖，之后再复制文件应视为新的文件列表
                         self.last_synced_files = None;
+                        self.last_synced_image = None;
                         self.clipboard_flash = Some(Instant::now());
                     }
                 }
-                Ok(ClientEvent::Privacy(actual)) => {
-                    // 以被控端回发的实际状态为准；请求开启却被回发关闭说明系统不支持
+                Ok(ClientEvent::ClipboardImage { width, height, png }) => {
+                    if self.clipboard_sync {
+                        let ok = self.local_clipboard.set_image_png(&png);
+                        if ok {
+                            self.last_clip_seq = self.local_clipboard.sequence_number();
+                        }
+                        self.last_synced_image = Some(image_signature(&png));
+                        self.last_synced_clip = None;
+                        self.last_synced_files = None;
+                        self.record_clipboard_seq();
+                        self.clipboard_flash = Some(Instant::now());
+                        self.set_notice(format!("已同步被控端剪贴板图片（{width}×{height}）"));
+                    }
+                }
+                Ok(ClientEvent::RemoteClipboardFiles { batch, files }) => {
+                    if files.is_empty() {
+                        self.remote_clipboard = None;
+                    } else {
+                        let n = files.len();
+                        self.remote_clipboard = Some(RemoteClipboardState { batch, files });
+                        self.set_notice(format!(
+                            "被控端剪贴板有 {n} 个文件，点击“下载远端剪贴板文件”保存并写入本机剪贴板"
+                        ));
+                    }
+                }
+                Ok(ClientEvent::PrivacyState {
+                    enabled,
+                    input_locked,
+                    message,
+                }) => {
                     let requested = self.privacy_requested;
-                    self.privacy_requested = actual;
-                    if actual {
-                        self.set_notice("已开启隐私屏：被控端本地屏幕已遮蔽");
+                    self.privacy_requested = enabled;
+                    self.privacy_input_locked = input_locked;
+                    self.privacy_message = if message.trim().is_empty() { None } else { Some(message.clone()) };
+                    if enabled {
+                        if input_locked {
+                            self.set_notice("已开启隐私屏并锁定被控端本机键鼠（被控端按 Ctrl+P 可解除）");
+                        } else {
+                            self.set_notice("已开启隐私屏：被控端本地屏幕已遮蔽");
+                        }
                     } else if requested {
-                        self.set_notice("被控端不支持隐私屏（需要 Windows 10 2004 及以上）");
+                        self.set_notice(if message.is_empty() {
+                            "被控端不支持隐私屏（需要 Windows 10 2004 及以上）".to_string()
+                        } else {
+                            format!("隐私屏未开启：{message}")
+                        });
                     } else {
                         self.set_notice("已关闭隐私屏");
                     }
                 }
+                Ok(ClientEvent::Privacy(actual)) => {
+                    // 兼容旧事件：以被控端回发的实际状态为准
+                    self.privacy_requested = actual;
+                    if !actual {
+                        self.privacy_input_locked = false;
+                    }
+                }
+                Ok(ClientEvent::Display(info)) => {
+                    self.current_display = info.index;
+                    if let Some(existing) = self.displays.iter_mut().find(|d| d.index == info.index) {
+                        *existing = info.clone();
+                    } else {
+                        self.displays.push(info.clone());
+                        self.displays.sort_by_key(|d| (d.index, d.origin_x, d.origin_y));
+                    }
+                    // 切换显示器后旧画面尺寸不再适用，等待新显示器的首帧
+                    self.texture = None;
+                    self.texture_size = (0, 0);
+                    self.last_mouse = None;
+                    self.set_notice(format!("已切换显示器：{}", display_label(&info)));
+                }
                 Ok(ClientEvent::FileTransfer(update)) => {
                     if update.finished {
-                        if update.ok {
-                            log::info!(
+                        match (update.ok, update.direction) {
+                            (true, TransferDirection::Upload) => log::info!(
                                 "文件已发送到被控端：{} -> {}",
                                 update.name,
                                 update.remote_path.as_deref().unwrap_or("?")
-                            );
-                        } else {
-                            log::warn!(
-                                "文件发送失败：{} -> {}",
+                            ),
+                            (true, TransferDirection::Download) => log::info!(
+                                "已下载远端文件：{} -> {}",
+                                update.name,
+                                update
+                                    .local_path
+                                    .as_deref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "?".to_string())
+                            ),
+                            (false, _) => log::warn!(
+                                "文件传输失败：{}（{}）",
                                 update.name,
                                 update.error.as_deref().unwrap_or("未知错误")
-                            );
+                            ),
+                        }
+                    }
+                    // 远端剪贴板文件下载完成后统一写入本机剪贴板
+                    if update.finished
+                        && update.direction == TransferDirection::Download
+                        && self.pending_clipboard_dl.remove(&update.id)
+                    {
+                        if update.ok {
+                            if let Some(p) = &update.local_path {
+                                self.pending_clipboard_paths.push(p.clone());
+                            }
+                        }
+                        if self.pending_clipboard_dl.is_empty() && !self.pending_clipboard_paths.is_empty() {
+                            let paths = std::mem::take(&mut self.pending_clipboard_paths);
+                            if self.local_clipboard.set_files(&paths) {
+                                self.record_clipboard_seq();
+                                self.last_synced_files = Some(files_signature(&paths));
+                                self.last_synced_clip = None;
+                                self.last_synced_image = None;
+                            }
+                            self.set_notice(format!(
+                                "已从远端剪贴板保存 {} 个文件到本机并写入剪贴板",
+                                paths.len()
+                            ));
                         }
                     }
                     let now_row = Instant::now();
@@ -452,7 +844,25 @@ impl SessionView {
         self.transfers
             .retain(|row| row.done_at.map_or(true, |t| now.saturating_duration_since(t) < TRANSFER_ROW_LINGER));
 
-        // 4. 本机剪贴板变化 -> 发送到被控端（400ms 防抖；优先文件列表，其次文本）
+        // 4. 自适应画质：延迟偏高或帧率明显偏低时降低 JPEG 质量，网络良好时逐步恢复
+        if self.adaptive && now.saturating_duration_since(self.last_adaptive) >= Duration::from_secs(3) {
+            self.last_adaptive = now;
+            let slow = self.stats.latency_ms > 150
+                || (self.stats.fps > 0.0 && self.stats.fps < self.fps as f32 * 0.5);
+            let good = self.stats.latency_ms > 0 && self.stats.latency_ms < 60;
+            let old = self.quality;
+            if slow && self.quality > 30 {
+                self.quality = self.quality.saturating_sub(5).max(30);
+            } else if good && self.quality < 92 {
+                self.quality = (self.quality + 5).min(92);
+            }
+            if self.quality != old {
+                self.preset = preset_index(self.fps, self.quality, self.scale);
+                let _ = self.session.send_quality(self.fps, self.quality, self.scale);
+            }
+        }
+
+        // 5. 本机剪贴板变化 -> 发送到被控端（400ms 防抖；优先文件列表，其次图片，最后文本）
         if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
             self.last_clip_poll = now;
             let seq = self.local_clipboard.sequence_number();
@@ -467,8 +877,13 @@ impl SessionView {
             }
         }
 
-        // 5. 画面静止时也保持定时重绘（刷新统计与剪贴板轮询）
+        // 6. 画面静止时也保持定时重绘（刷新统计、自适应画质与剪贴板轮询）
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    /// 记录当前本机剪贴板序列号（刚由本端写入远端内容后调用，避免回传回声）。
+    fn record_clipboard_seq(&mut self) {
+        self.last_clip_seq = self.local_clipboard.sequence_number();
     }
 
     /// 切换全屏（通知窗口层）。
@@ -477,21 +892,22 @@ impl SessionView {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
-    /// 把当前修饰键状态同步给远端（只在状态变化时发送）。
+    /// 把当前修饰键状态同步给远端（只在状态变化时发送，包含 Win 键粘滞状态）。
     fn sync_modifiers(&mut self, ctx: &egui::Context) {
         let m = ctx.input(|i| i.modifiers);
         let cur = ModState {
             ctrl: m.ctrl,
             shift: m.shift,
             alt: m.alt,
+            meta: self.meta_sticky,
         };
-        for (code, pressed) in modifier_changes(self.modifiers, cur) {
-            self.send(InputEvent::Key { code, pressed });
+        if cur != self.modifiers {
+            self.send(cur.to_event());
+            self.modifiers = cur;
         }
-        self.modifiers = cur;
     }
 
-    /// 画面失去键盘焦点时释放所有按下的键和鼠标按键，避免远端“卡键”。
+    /// 画面失去键盘焦点时释放所有按下的键、鼠标按键与修饰键，避免远端“卡键”。
     fn release_all(&mut self) {
         if self.pressed_keys.is_empty()
             && self.held_buttons.is_empty()
@@ -499,15 +915,12 @@ impl SessionView {
         {
             return;
         }
-        // 先收集再发送，避免迭代器借用 self 与发送方法冲突
         let keys: Vec<KeyCode> = self.pressed_keys.drain().map(|(_, code)| code).collect();
         for code in keys {
             self.send(InputEvent::Key { code, pressed: false });
         }
-        for (code, pressed) in modifier_changes(self.modifiers, ModState::default()) {
-            if !pressed {
-                self.send(InputEvent::Key { code, pressed: false });
-            }
+        if self.modifiers != ModState::default() {
+            self.send(ModState::default().to_event());
         }
         self.modifiers = ModState::default();
         let (x, y) = self.last_mouse.unwrap_or((0, 0));
@@ -526,7 +939,7 @@ impl SessionView {
     pub fn show(&mut self, ui: &mut egui::Ui) -> SessionAction {
         let mut action = SessionAction::None;
 
-        // 支持把文件直接拖进窗口发送到被控端
+        // 支持把文件或目录直接拖进窗口发送到被控端
         let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw
                 .dropped_files
@@ -535,31 +948,96 @@ impl SessionView {
                 .collect()
         });
         if !dropped.is_empty() {
-            let files: Vec<PathBuf> = dropped.into_iter().filter(|p| is_sendable_file(p)).collect();
+            let files: Vec<PathBuf> = dropped.into_iter().filter(|p| is_sendable_path(p)).collect();
             if files.is_empty() {
-                self.set_notice("拖入的内容中没有可发送的文件");
+                self.set_notice("拖入的内容中没有可发送的文件或目录");
             } else {
                 self.start_send_files(&files);
             }
         }
+
+        // 工具条内的操作先暂存，绘制结束后统一执行，避免同时可变借用多个字段
+        let mut quality_changed = false;
+        let mut display_changed: Option<u32> = None;
+        let mut privacy_change: Option<(bool, bool)> = None;
+        let mut toggle_sticky_meta = false;
+        let mut pull_one: Option<(u32, u32)> = None;
 
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
             .frame(
                 Frame::NONE
                     .fill(colors::PANEL)
-                    .inner_margin(Margin::symmetric(16, 8))
+                    .inner_margin(Margin::symmetric(14, 8))
                     .stroke(egui::Stroke::new(1.0, colors::BORDER)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // 第一行：连接状态、设备信息、显示器、画质、性能统计与断开/全屏
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("● 已连接").color(colors::SUCCESS).strong());
                     ui.label(
                         RichText::new(format!("{}  ·  设备码 {}", self.info.hostname, self.info.device_id))
                             .strong(),
                     );
+                    let enc_text = if self.session.is_encrypted() { "帧级加密" } else { "明文传输" };
+                    let enc_color = if self.session.is_encrypted() { colors::SUCCESS } else { colors::WARN };
+                    ui.label(RichText::new(enc_text).color(enc_color).small());
+                    ui.separator();
+
+                    // 显示器下拉框
+                    let displays = self.displays.clone();
+                    let cur_label = displays
+                        .iter()
+                        .find(|d| d.index == self.current_display)
+                        .map(display_label)
+                        .unwrap_or_else(|| format!("显示器 {}", self.current_display + 1));
+                    let mut sel = self.current_display;
+                    egui::ComboBox::from_id_salt("restdesk-display-combo")
+                        .selected_text(cur_label)
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for d in &displays {
+                                ui.selectable_value(&mut sel, d.index, display_label(d));
+                            }
+                        });
+                    if sel != self.current_display {
+                        display_changed = Some(sel);
+                    }
+
+                    // 画质预设下拉框
+                    let mut preset = self.preset;
+                    egui::ComboBox::from_id_salt("restdesk-quality-preset")
+                        .selected_text(QUALITY_PRESETS[preset.min(QUALITY_PRESETS.len() - 1)].0)
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for (i, &(name, _, _, _)) in QUALITY_PRESETS.iter().enumerate() {
+                                if ui.selectable_value(&mut preset, i, name).clicked() {
+                                    let (_, f, q, s) = QUALITY_PRESETS[i];
+                                    self.fps = f;
+                                    self.quality = q;
+                                    self.scale = s;
+                                    quality_changed = true;
+                                }
+                            }
+                        });
+                    self.preset = preset;
+                    if ui.selectable_label(self.quality_panel, "画质微调").clicked() {
+                        self.quality_panel = !self.quality_panel;
+                    }
+                    let mut adaptive = self.adaptive;
+                    if ui.checkbox(&mut adaptive, "自适应").changed() {
+                        self.adaptive = adaptive;
+                        self.last_adaptive = Instant::now();
+                    }
+
                     ui.separator();
                     ui.label(theme::muted(format!("{}×{}", self.texture_size.0, self.texture_size.1)));
+                    ui.label(theme::muted(format!(
+                        "{}×{}",
+                        self.fps,
+                        self.quality
+                    )));
+                    ui.label(theme::muted(format!("缩放 {}%", self.scale)));
                     ui.label(theme::muted(format!("{:.0} fps", self.stats.fps)));
                     ui.label(theme::muted(format!("{:.0} kbps", self.stats.kbps)));
                     ui.label(theme::muted(format!("延迟 {} ms", self.stats.latency_ms)));
@@ -583,42 +1061,172 @@ impl SessionView {
                         if ui.button(full_label).clicked() {
                             self.toggle_fullscreen(ui.ctx());
                         }
-                        if ui.button("发送文件").clicked() {
-                            let paths = file_dialog::pick_files();
-                            self.start_send_files(&paths);
-                        }
-                        let mut privacy = self.privacy_requested;
-                        if ui.checkbox(&mut privacy, "隐私屏").changed() {
-                            self.privacy_requested = privacy;
-                            if let Err(e) = self.session.send_privacy(privacy) {
-                                log::warn!("发送隐私屏指令失败: {e}");
-                                self.set_notice(format!("发送隐私屏指令失败：{e}"));
-                            }
-                        }
-                        ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
                     });
                 });
+
+                // 第二行：隐私屏、剪贴板、文本直传、Win 键与文件传输入口
+                ui.horizontal_wrapped(|ui| {
+                    let mut privacy = self.privacy_requested;
+                    let mut lock_input = self.privacy_lock_input;
+                    let privacy_resp = ui.checkbox(&mut privacy, "隐私屏");
+                    if privacy_resp.changed() {
+                        privacy_change = Some((privacy, lock_input && privacy));
+                    }
+                    let lock_resp = ui.add_enabled(
+                        privacy,
+                        egui::Checkbox::new(&mut lock_input, "锁定被控端键鼠"),
+                    );
+                    if lock_resp.changed() {
+                        privacy_change = Some((privacy, lock_input));
+                    }
+                    if self.privacy_input_locked {
+                        ui.label(RichText::new("被控端键鼠已锁定（Ctrl+P 解除）").color(colors::WARN).small());
+                    } else if let Some(msg) = &self.privacy_message {
+                        if self.privacy_requested {
+                            ui.label(theme::muted(msg.clone()).small());
+                        }
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
+                    ui.checkbox(&mut self.text_input_mode, "文本直传");
+                    if ui
+                        .selectable_label(self.meta_sticky, "Win 键")
+                        .on_hover_text("粘滞 Win 键：开启后组合键会带上 Win 键，例如 Win+R；再次点击关闭")
+                        .clicked()
+                    {
+                        toggle_sticky_meta = true;
+                    }
+                    ui.separator();
+                    if ui.button("发送文件").clicked() {
+                        let paths = file_dialog::pick_files();
+                        self.start_send_files(&paths);
+                    }
+                    if ui.button("发送目录").clicked() {
+                        let paths = file_dialog::pick_folder();
+                        self.start_send_files(&paths);
+                    }
+                    let path_label = if self.download_panel {
+                        "收起远端下载"
+                    } else {
+                        "下载远端文件"
+                    };
+                    if ui.button(path_label).clicked() {
+                        self.download_panel = !self.download_panel;
+                    }
+                    let remote_count = self.remote_clipboard.as_ref().map(|r| r.files.len()).unwrap_or(0);
+                    let pull_label = format!("下载远端剪贴板文件 ({remote_count})");
+                    if ui
+                        .add_enabled(remote_count > 0, egui::Button::new(pull_label))
+                        .clicked()
+                    {
+                        self.download_remote_clipboard_all();
+                    }
+                });
+
+                // 画质微调面板（按需展开）
+                if self.quality_panel {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::muted("帧率"));
+                        ui.add(egui::Slider::new(&mut self.fps, 5..=60).suffix(" fps"));
+                        ui.label(theme::muted("JPEG 质量"));
+                        ui.add(egui::Slider::new(&mut self.quality, 10..=95));
+                        ui.label(theme::muted("缩放"));
+                        ui.add(egui::Slider::new(&mut self.scale, 25..=100).suffix("%"));
+                        if ui.add(theme::primary_button("应用画质")).clicked() {
+                            quality_changed = true;
+                        }
+                        ui.label(
+                            theme::muted("缩放由被控端采集后降采样，分辨率越低越省带宽").small(),
+                        );
+                    });
+                }
+
+                // 下载远端文件面板（按需展开）
+                if self.download_panel {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::muted("远端文件绝对路径："));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.download_path)
+                                .hint_text("例如 C:\\Users\\Public\\报告.pdf")
+                                .desired_width(340.0),
+                        );
+                        if ui.add(theme::primary_button("下载到本机")).clicked() {
+                            let p = self.download_path.clone();
+                            self.download_remote_path(&p);
+                        }
+                        ui.label(
+                            theme::muted(format!(
+                                "保存到：{}",
+                                restdesk_platform::system::default_receive_dir().display()
+                            ))
+                            .small(),
+                        );
+                    });
+                }
+
+                // 远端剪贴板文件列表（最多展示前 20 项）
+                if let Some(rc) = &self.remote_clipboard {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("远端剪贴板文件（批次 {}）", rc.batch)).strong().small());
+                        for (i, f) in rc.files.iter().take(20).enumerate() {
+                            if f.name.ends_with('/') || f.name.ends_with('\\') {
+                                ui.label(theme::muted(format!("{}（目录）", f.name)).small());
+                            } else {
+                                ui.label(
+                                    theme::muted(format!("{} ({})", f.name, theme::format_bytes(f.size))).small(),
+                                );
+                                if ui.small_button("下载").clicked() {
+                                    pull_one = Some((rc.batch, i as u32));
+                                }
+                            }
+                        }
+                    });
+                }
 
                 // 文件传输进度/结果列表（没有传输时隐藏）
                 if !self.transfers.is_empty() {
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(2.0);
+                    let mut cancel_id: Option<u32> = None;
                     for row in &self.transfers {
                         let u = &row.update;
+                        let arrow = match u.direction {
+                            TransferDirection::Upload => "↑",
+                            TransferDirection::Download => "↓",
+                        };
                         ui.horizontal(|ui| {
                             if u.finished {
                                 if u.ok {
-                                    let dest = u.remote_path.clone().unwrap_or_default();
+                                    let dest = match u.direction {
+                                        TransferDirection::Upload => {
+                                            u.remote_path.clone().unwrap_or_default()
+                                        }
+                                        TransferDirection::Download => u
+                                            .local_path
+                                            .as_deref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default(),
+                                    };
+                                    let verb = match u.direction {
+                                        TransferDirection::Upload => "已发送到",
+                                        TransferDirection::Download => "已保存到",
+                                    };
                                     ui.label(
-                                        RichText::new(format!("√ {} 已发送到 {dest}", u.name))
+                                        RichText::new(format!("√ {} {} {dest}", u.name, verb))
                                             .color(colors::SUCCESS)
                                             .small(),
                                     );
                                 } else {
                                     let err = u.error.clone().unwrap_or_else(|| "未知错误".to_string());
                                     ui.label(
-                                        RichText::new(format!("× {} 发送失败：{err}", u.name))
+                                        RichText::new(format!("× {} 传输失败：{err}", u.name))
                                             .color(colors::DANGER)
                                             .small(),
                                     );
@@ -629,7 +1237,7 @@ impl SessionView {
                                 } else {
                                     (u.transferred as f32 / u.total as f32).clamp(0.0, 1.0)
                                 };
-                                ui.label(RichText::new(format!("↑ {}", u.name)).small());
+                                ui.label(RichText::new(format!("{arrow} {}", u.name)).small());
                                 ui.add(
                                     egui::ProgressBar::new(frac)
                                         .desired_width(160.0)
@@ -643,11 +1251,42 @@ impl SessionView {
                                     ))
                                     .small(),
                                 );
+                                if ui.small_button("取消").clicked() {
+                                    cancel_id = Some(u.id);
+                                }
                             }
                         });
                     }
+                    if let Some(id) = cancel_id {
+                        match self.session.cancel_transfer(id) {
+                            Ok(()) => self.set_notice(format!("已请求取消传输 #{id}")),
+                            Err(e) => self.set_notice(format!("取消传输失败：{e}")),
+                        }
+                    }
                 }
             });
+
+        // 应用工具条中暂存的操作
+        if let Some((enabled, lock)) = privacy_change {
+            self.request_privacy(enabled, lock);
+        }
+        if toggle_sticky_meta {
+            self.meta_sticky = !self.meta_sticky;
+            self.set_notice(if self.meta_sticky {
+                "Win 键已粘滞：点击远端画面后按其它键即可组成 Win 组合键"
+            } else {
+                "Win 键粘滞已关闭"
+            });
+        }
+        if let Some(index) = display_changed {
+            self.request_display(index);
+        }
+        if quality_changed {
+            self.apply_quality();
+        }
+        if let Some((batch, index)) = pull_one {
+            self.pull_remote_clipboard_one(batch, index);
+        }
 
         // ---------- 中央远程画面 ----------
         let tex_id = self.texture.as_ref().map(|t| t.id());
@@ -695,8 +1334,9 @@ impl SessionView {
                     }
                 }
 
-                // 鼠标按键 / 滚轮 / 键盘事件
-                let events = ui.ctx().input(|i| i.events.clone());
+                // 鼠标按键 / 滚轮 / 键盘 / 文本事件
+                let (events, mods) = ui.ctx().input(|i| (i.events.clone(), i.modifiers));
+                let text_passthrough = self.text_input_mode && !mods.ctrl && !mods.alt && !self.meta_sticky;
                 for event in events {
                     match event {
                         egui::Event::PointerButton {
@@ -746,6 +1386,12 @@ impl SessionView {
                                 }
                             }
                         }
+                        egui::Event::Text(text) => {
+                            // Unicode / 输入法文本直传：绕开主控端键盘布局与输入法，直接注入字符
+                            if has_focus && self.text_input_mode && !text.is_empty() && !mods.ctrl && !mods.alt && !self.meta_sticky {
+                                self.send(InputEvent::Text { text });
+                            }
+                        }
                         egui::Event::Key {
                             key,
                             pressed,
@@ -757,10 +1403,19 @@ impl SessionView {
                                 self.toggle_fullscreen(ui.ctx());
                                 continue;
                             }
+                            // 全屏时 Esc 退出全屏，不转发到远端
+                            if key == egui::Key::Escape && pressed && self.fullscreen && !repeat {
+                                self.toggle_fullscreen(ui.ctx());
+                                continue;
+                            }
                             if !has_focus || repeat {
                                 continue;
                             }
                             if pressed {
+                                // 文本直传开启且未按 Ctrl/Alt 时，可打印字符交给 Event::Text，避免重复输入
+                                if text_passthrough && is_text_input_key(key) {
+                                    continue;
+                                }
                                 if let Some(code) = map_key(key) {
                                     self.pressed_keys.insert(key, code);
                                     self.send(InputEvent::Key { code, pressed: true });
@@ -781,10 +1436,15 @@ impl SessionView {
                 }
 
                 if has_focus {
+                    let hint = format!(
+                        "已接管键鼠 · 文本直传: {} · Win 键: {} · F11 全屏",
+                        if self.text_input_mode { "开" } else { "关" },
+                        if self.meta_sticky { "粘滞" } else { "关" }
+                    );
                     painter.text(
                         Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 12.0),
                         egui::Align2::CENTER_BOTTOM,
-                        "已接管键鼠 · 按 F11 切换全屏",
+                        hint,
                         egui::FontId::proportional(12.0),
                         Color32::from_rgba_unmultiplied(148, 163, 184, 150),
                     );
@@ -806,35 +1466,27 @@ mod tests {
 
     #[test]
     fn 画面等比适配并居中() {
-        // 宽屏画面：左右不留黑边，上下留黑边
         let r = fit_rect(canvas(), 1920, 1080);
         assert!((r.width() - 800.0).abs() < 0.01);
         assert!((r.height() - 450.0).abs() < 0.01);
         assert!((r.center().x - 400.0).abs() < 0.01);
         assert!((r.center().y - 300.0).abs() < 0.01);
-        // 竖屏画面：上下撑满，左右留黑边
         let r = fit_rect(canvas(), 600, 1200);
         assert!((r.height() - 600.0).abs() < 0.01);
         assert!((r.width() - 300.0).abs() < 0.01);
-        // 零尺寸不崩溃
         let r = fit_rect(canvas(), 0, 0);
         assert!(r.width().is_finite() && r.height().is_finite());
     }
 
     #[test]
     fn 坐标映射到远端像素() {
-        let img = fit_rect(canvas(), 1920, 1080); // 800x450，位于 y=75..525
-        // 左上角
+        let img = fit_rect(canvas(), 1920, 1080);
         assert_eq!(map_pos_to_remote(pos2(img.min.x, img.min.y), img, 1920, 1080), Some((0, 0)));
-        // 右下角像素（贴着右边界）
         let p = pos2(img.max.x - 0.01, img.max.y - 0.01);
         assert_eq!(map_pos_to_remote(p, img, 1920, 1080), Some((1919, 1079)));
-        // 中心
         let c = img.center();
         assert_eq!(map_pos_to_remote(c, img, 1920, 1080), Some((960, 540)));
-        // 画面外的黑边区域返回 None
         assert_eq!(map_pos_to_remote(pos2(10.0, 10.0), img, 1920, 1080), None);
-        // 0 尺寸画面返回 None
         assert_eq!(map_pos_to_remote(img.center(), img, 0, 1080), None);
     }
 
@@ -843,7 +1495,6 @@ mod tests {
         let img = fit_rect(canvas(), 1920, 1080);
         assert_eq!(clamp_remote_pos(pos2(-500.0, -500.0), img, 1920, 1080), (0, 0));
         assert_eq!(clamp_remote_pos(pos2(9999.0, 9999.0), img, 1920, 1080), (1919, 1079));
-        // 零尺寸返回 (0, 0)
         assert_eq!(clamp_remote_pos(pos2(1.0, 1.0), img, 0, 0), (0, 0));
     }
 
@@ -859,33 +1510,65 @@ mod tests {
     }
 
     #[test]
-    fn 修饰键状态差异计算() {
-        let none = ModState::default();
-        let ctrl = ModState { ctrl: true, ..Default::default() };
-        let ctrl_shift = ModState { ctrl: true, shift: true, ..Default::default() };
-
-        assert!(modifier_changes(none, none).is_empty());
-        assert_eq!(modifier_changes(none, ctrl), vec![(KeyCode::ControlLeft, true)]);
-        assert_eq!(modifier_changes(ctrl, ctrl_shift), vec![(KeyCode::ShiftLeft, true)]);
+    fn 修饰键事件包含四个修饰键状态() {
+        let s = ModState { ctrl: true, shift: true, alt: false, meta: true };
         assert_eq!(
-            modifier_changes(ctrl_shift, none),
-            vec![(KeyCode::ControlLeft, false), (KeyCode::ShiftLeft, false)]
+            s.to_event(),
+            InputEvent::Modifiers { ctrl: true, shift: true, alt: false, meta: true }
         );
-        let alt = ModState { alt: true, ..Default::default() };
-        assert_eq!(modifier_changes(none, alt), vec![(KeyCode::AltLeft, true)]);
+        assert_eq!(
+            ModState::default().to_event(),
+            InputEvent::Modifiers { ctrl: false, shift: false, alt: false, meta: false }
+        );
+    }
+
+    #[test]
+    fn 画质预设匹配与回退() {
+        assert_eq!(preset_index(15, 55, 50), 0);
+        assert_eq!(preset_index(20, 75, 75), 1);
+        assert_eq!(preset_index(30, 88, 100), 2);
+        assert_eq!(preset_index(30, 95, 100), 3);
+        // 未知组合回退到均衡
+        assert_eq!(preset_index(42, 63, 81), 1);
+    }
+
+    #[test]
+    fn 显示器标签包含尺寸与主屏标记() {
+        let mut d = DisplayInfo {
+            index: 0,
+            name: "\\\\.\\DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+        };
+        let s = display_label(&d);
+        assert!(s.contains("1920×1080"));
+        assert!(s.contains("主屏"));
+        d.primary = false;
+        d.name.clear();
+        let s = display_label(&d);
+        assert!(s.contains("显示器 1"));
+        assert!(!s.contains("主屏"));
+    }
+
+    #[test]
+    fn 图片签名随内容变化() {
+        assert_eq!(image_signature(b"abc"), image_signature(b"abc"));
+        assert_ne!(image_signature(b"abc"), image_signature(b"abd"));
+        assert_ne!(image_signature(b""), image_signature(b"a"));
     }
 
     #[test]
     fn 会话统计按秒结算帧率与码率() {
         let t0 = Instant::now();
         let mut stats = SessionStats::new(t0);
-        // 不足 1 秒不结算
         stats.on_frame(10_000);
         stats.tick(t0 + Duration::from_millis(500));
         assert_eq!(stats.fps, 0.0);
         assert_eq!(stats.total_frames, 1);
 
-        // 满 1 秒：2 帧共 20000 字节 -> 2 fps，160 kbps
         stats.on_frame(10_000);
         stats.tick(t0 + Duration::from_secs(1));
         assert!((stats.fps - 2.0).abs() < 1e-3);
@@ -893,9 +1576,8 @@ mod tests {
         assert_eq!(stats.total_frames, 2);
         assert_eq!(stats.total_bytes, 20_000);
 
-        // 下一个窗口重新计数
         stats.on_frame(5_000);
-        stats.tick(t0 + Duration::from_secs(3)); // 经过 2 秒
+        stats.tick(t0 + Duration::from_secs(3));
         assert!((stats.fps - 0.5).abs() < 1e-3);
         assert!((stats.kbps - 20.0).abs() < 1e-2);
         assert_eq!(stats.total_frames, 3);
@@ -911,21 +1593,21 @@ mod tests {
         std::fs::write(&a, b"hello").unwrap();
         std::fs::write(&b, b"world").unwrap();
 
-        // 同一列表签名稳定
         let s1 = files_signature(&[a.clone(), b.clone()]);
         assert_eq!(s1, files_signature(&[a.clone(), b.clone()]));
-        // 顺序、数量不同则签名不同
         assert_ne!(s1, files_signature(&[b.clone(), a.clone()]));
         assert_ne!(s1, files_signature(&[a.clone()]));
         assert_ne!(files_signature(&[]), s1);
-        // 文件内容（大小）变化后签名变化
         std::fs::write(&a, b"hello world, longer content").unwrap();
         assert_ne!(s1, files_signature(&[a.clone(), b.clone()]));
-        // 不存在的路径也能计算签名；is_sendable_file 仅接受普通文件
         let ghost = dir.join("不存在.bin");
         assert!(!is_sendable_file(&ghost));
         assert!(is_sendable_file(&a));
         assert!(!is_sendable_file(&dir));
+        // 目录可以整体发送（递归展开），存在的路径均可作为拖拽/发送入口
+        assert!(is_sendable_path(&dir));
+        assert!(is_sendable_path(&a));
+        assert!(!is_sendable_path(&ghost));
         assert_eq!(files_signature(&[ghost.clone()]), files_signature(&[ghost]));
 
         let _ = std::fs::remove_dir_all(&dir);
