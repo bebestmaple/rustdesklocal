@@ -81,7 +81,14 @@ mod tests {
 
     #[test]
     fn 非法设备码被拒绝() {
-        for bad in ["", "12345678", "1234567890", "12345678a", "12345-6789x", "abcdefghi"] {
+        for bad in [
+            "",
+            "12345678",
+            "1234567890",
+            "12345678a",
+            "12345-6789x",
+            "abcdefghi",
+        ] {
             assert!(normalize_device_id(bad).is_err(), "应被拒绝: {bad}");
         }
     }

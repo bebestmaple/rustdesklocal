@@ -3,10 +3,10 @@ name = "restdesk-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RestDesk 桌面程序：本机被控 + 局域网设备发现 + 远程控制会话"
+description = "RustDeskLocal 桌面程序：本机被控 + 局域网设备发现 + 远程控制会话"
 
 [[bin]]
-name = "restdesk"
+name = "RustDeskLocal"
 path = "src/main.rs"
 
 [dependencies]

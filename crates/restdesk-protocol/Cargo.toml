@@ -3,7 +3,7 @@ name = "restdesk-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RestDesk 公共协议：分帧、消息结构、挑战响应鉴权、设备码与私网地址判断（纯逻辑、无 IO）"
+description = "RustDeskLocal 公共协议：分帧、消息结构、挑战响应鉴权、设备码与私网地址判断（纯逻辑、无 IO）"
 
 [dependencies]
 serde.workspace = true

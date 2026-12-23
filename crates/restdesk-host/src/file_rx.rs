@@ -76,7 +76,13 @@ impl FileReceiver {
     }
 
     /// 处理旧的 `FileOffer`（不支持相对路径/目录/续传）：成功返回 `Ok(())`。
-    pub fn offer(&mut self, id: u32, name: &str, size: u64, to_clipboard: bool) -> Result<(), String> {
+    pub fn offer(
+        &mut self,
+        id: u32,
+        name: &str,
+        size: u64,
+        to_clipboard: bool,
+    ) -> Result<(), String> {
         self.offer_resumable(id, name, size, to_clipboard, "", false, None, 0)
             .map(|_| ())
     }
@@ -270,7 +276,9 @@ impl FileReceiver {
             if let Some(m) = meta_path {
                 let _ = fs::remove_file(m);
             }
-            return Err(format!("文件大小不匹配（收到 {received} 字节，声明 {size} 字节）"));
+            return Err(format!(
+                "文件大小不匹配（收到 {received} 字节，声明 {size} 字节）"
+            ));
         }
         // 传输期间目标路径可能被同名文件占用，重新选一个不冲突的名字
         if final_path.exists() {
@@ -382,26 +390,47 @@ mod tests {
 
     #[test]
     fn 文件名清洗规则() {
-        assert_eq!(sanitize_file_name("报告.docx").as_deref(), Some("报告.docx"));
+        assert_eq!(
+            sanitize_file_name("报告.docx").as_deref(),
+            Some("报告.docx")
+        );
         // 去掉路径部分
-        assert_eq!(sanitize_file_name(r"C:\Users\me\a.txt").as_deref(), Some("a.txt"));
-        assert_eq!(sanitize_file_name("../../etc/passwd").as_deref(), Some("passwd"));
-        assert_eq!(sanitize_file_name("dir/sub/b.bin").as_deref(), Some("b.bin"));
+        assert_eq!(
+            sanitize_file_name(r"C:\Users\me\a.txt").as_deref(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            sanitize_file_name("../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(
+            sanitize_file_name("dir/sub/b.bin").as_deref(),
+            Some("b.bin")
+        );
         // 非法字符替换为下划线
         assert_eq!(
             sanitize_file_name("a<b>c:d\"e|f?g*h.txt").as_deref(),
             Some("a_b_c_d_e_f_g_h.txt")
         );
-        assert_eq!(sanitize_file_name("tab\there.txt").as_deref(), Some("tab_here.txt"));
+        assert_eq!(
+            sanitize_file_name("tab\there.txt").as_deref(),
+            Some("tab_here.txt")
+        );
         // 末尾的点与空格去掉
         assert_eq!(sanitize_file_name("name. . .").as_deref(), Some("name"));
-        assert_eq!(sanitize_file_name("  name.txt   ").as_deref(), Some("name.txt"));
+        assert_eq!(
+            sanitize_file_name("  name.txt   ").as_deref(),
+            Some("name.txt")
+        );
         // 保留设备名加下划线
         assert_eq!(sanitize_file_name("CON").as_deref(), Some("_CON"));
         assert_eq!(sanitize_file_name("nul.txt").as_deref(), Some("_nul.txt"));
         assert_eq!(sanitize_file_name("COM1.log").as_deref(), Some("_COM1.log"));
         assert_eq!(sanitize_file_name("LPT9").as_deref(), Some("_LPT9"));
-        assert_eq!(sanitize_file_name("COM10.txt").as_deref(), Some("COM10.txt"));
+        assert_eq!(
+            sanitize_file_name("COM10.txt").as_deref(),
+            Some("COM10.txt")
+        );
         // 非法文件名
         assert_eq!(sanitize_file_name(""), None);
         assert_eq!(sanitize_file_name("   "), None);
@@ -430,7 +459,10 @@ mod tests {
         assert_eq!(unique_path(dir, "README"), dir.join("README (1)"));
         // 多个点
         fs::write(dir.join("archive.tar.gz"), "x").unwrap();
-        assert_eq!(unique_path(dir, "archive.tar.gz"), dir.join("archive.tar (1).gz"));
+        assert_eq!(
+            unique_path(dir, "archive.tar.gz"),
+            dir.join("archive.tar (1).gz")
+        );
         // 以点开头且无其它点：视为无扩展名
         assert_eq!(unique_path(dir, ".gitignore"), dir.join(".gitignore"));
     }
@@ -485,7 +517,11 @@ mod tests {
 
         rx.offer(2, "a.txt", 5, false).unwrap();
         // 已有文件在接收
-        assert!(rx.offer(3, "b.txt", 5, false).unwrap_err().contains("已有文件"));
+        assert!(
+            rx.offer(3, "b.txt", 5, false)
+                .unwrap_err()
+                .contains("已有文件")
+        );
         rx.abort();
         assert!(!rx.is_receiving());
     }
@@ -494,7 +530,11 @@ mod tests {
     fn 编号不匹配与没有接收任务时的错误() {
         let tmp = TempDir::new("mismatch");
         let mut rx = FileReceiver::new(tmp.path());
-        assert!(rx.write_chunk(1, b"x").unwrap_err().contains("没有正在接收"));
+        assert!(
+            rx.write_chunk(1, b"x")
+                .unwrap_err()
+                .contains("没有正在接收")
+        );
         assert!(rx.finish(1).unwrap_err().contains("没有正在接收"));
 
         rx.offer(5, "a.txt", 4, false).unwrap();
@@ -517,7 +557,10 @@ mod tests {
         let err = rx.write_chunk(1, b"e").unwrap_err();
         assert!(err.contains("超出声明"), "err={err}");
         assert!(!rx.is_receiving());
-        assert!(!tmp.path().join("big.bin.part").exists(), "失败的临时文件应被删除");
+        assert!(
+            !tmp.path().join("big.bin.part").exists(),
+            "失败的临时文件应被删除"
+        );
         assert!(!tmp.path().join("big.bin").exists());
         // 计数器饱和场景：磁盘上文件被外部改大也不至于 panic
         rx.offer(2, "sat.bin", u64::MAX, false).unwrap();
@@ -558,7 +601,10 @@ mod tests {
             rx.write_chunk(1, b"12345").unwrap();
             assert!(recv_dir.join("half.bin.part").exists());
         }
-        assert!(!recv_dir.join("half.bin.part").exists(), "Drop 应清理未完成的临时文件");
+        assert!(
+            !recv_dir.join("half.bin.part").exists(),
+            "Drop 应清理未完成的临时文件"
+        );
         assert!(!recv_dir.join("half.bin").exists());
     }
 
@@ -577,12 +623,14 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"hello");
 
         // 非法相对路径被拒绝
-        assert!(rx
-            .offer_resumable(2, "x", 1, false, "../evil.txt", false, None, 0)
-            .is_err());
-        assert!(rx
-            .offer_resumable(2, "x", 1, false, "C:/Windows/evil.txt", false, None, 0)
-            .is_err());
+        assert!(
+            rx.offer_resumable(2, "x", 1, false, "../evil.txt", false, None, 0)
+                .is_err()
+        );
+        assert!(
+            rx.offer_resumable(2, "x", 1, false, "C:/Windows/evil.txt", false, None, 0)
+                .is_err()
+        );
 
         // 目录条目：创建目录、finish 成功、不接受数据块
         let off = rx
@@ -628,14 +676,32 @@ mod tests {
         // 指纹不同：清理旧残留并从 0 开始
         {
             let mut rx = FileReceiver::new(&recv_dir);
-            rx.offer_resumable(3, "other.bin", 10, false, "other.bin", false, Some("fp-A"), 0)
-                .unwrap();
+            rx.offer_resumable(
+                3,
+                "other.bin",
+                10,
+                false,
+                "other.bin",
+                false,
+                Some("fp-A"),
+                0,
+            )
+            .unwrap();
             rx.write_chunk(3, b"abc").unwrap();
             rx.preserve_partial();
         }
         let mut rx = FileReceiver::new(&recv_dir);
         let off = rx
-            .offer_resumable(4, "other.bin", 10, false, "other.bin", false, Some("fp-B"), 3)
+            .offer_resumable(
+                4,
+                "other.bin",
+                10,
+                false,
+                "other.bin",
+                false,
+                Some("fp-B"),
+                3,
+            )
             .unwrap();
         assert_eq!(off, 0, "指纹不匹配不应续传");
         rx.write_chunk(4, b"def").unwrap();

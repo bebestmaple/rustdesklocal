@@ -2,14 +2,12 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke,
-};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke};
 use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
 use restdesk_host::{HostConfig, HostService, SystemBackend};
 use restdesk_protocol::{DEFAULT_CONTROL_PORT, EncryptionMode};
@@ -106,10 +104,15 @@ pub fn validate_target_not_self(addr: SocketAddr, local_ips: &[Ipv4Addr]) -> Res
         return Err("仅支持 IPv4 局域网地址".to_string());
     };
     if ip.is_loopback() {
-        return Err("不能连接本机：禁止使用回环地址（127.0.0.1 / localhost），请输入其它电脑的局域网 IP".to_string());
+        return Err(
+            "不能连接本机：禁止使用回环地址（127.0.0.1 / localhost），请输入其它电脑的局域网 IP"
+                .to_string(),
+        );
     }
     if ip.is_unspecified() {
-        return Err("不能连接本机：0.0.0.0 不是有效的目标地址，请输入其它电脑的局域网 IP".to_string());
+        return Err(
+            "不能连接本机：0.0.0.0 不是有效的目标地址，请输入其它电脑的局域网 IP".to_string(),
+        );
     }
     if local_ips.contains(&ip) {
         return Err(format!(
@@ -119,14 +122,14 @@ pub fn validate_target_not_self(addr: SocketAddr, local_ips: &[Ipv4Addr]) -> Res
     Ok(())
 }
 
-/// 生成放行 RestDesk 端口的 Windows 防火墙命令（管理员命令行执行）。
+/// 生成放行 RustDeskLocal 端口的 Windows 防火墙命令（管理员命令行执行）。
 pub fn firewall_commands(discovery_port: u16, control_port: u16) -> [String; 2] {
     [
         format!(
-            "netsh advfirewall firewall add rule name=\"RestDesk UDP {discovery_port}\" dir=in action=allow protocol=UDP localport={discovery_port}"
+            "netsh advfirewall firewall add rule name=\"RustDeskLocal UDP {discovery_port}\" dir=in action=allow protocol=UDP localport={discovery_port}"
         ),
         format!(
-            "netsh advfirewall firewall add rule name=\"RestDesk TCP {control_port}\" dir=in action=allow protocol=TCP localport={control_port}"
+            "netsh advfirewall firewall add rule name=\"RustDeskLocal TCP {control_port}\" dir=in action=allow protocol=TCP localport={control_port}"
         ),
     ]
 }
@@ -163,8 +166,8 @@ fn error_banner(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-/// RestDesk 主应用。
-pub struct RestDeskApp {
+/// RustDeskLocal 主应用。
+pub struct RustDeskLocalApp {
     cfg: AppConfig,
     cfg_path: PathBuf,
     hostname: String,
@@ -206,13 +209,13 @@ pub struct RestDeskApp {
     settings_message: Option<(String, bool)>,
     /// 系统托盘图标（创建失败时为 None，关闭窗口即退出）
     tray: Option<Tray>,
-    /// 是否已由用户选择“退出 RestDesk”（区分关闭到托盘）
+    /// 是否已由用户选择“退出 RustDeskLocal”（区分关闭到托盘）
     quitting: bool,
     /// 启动隐藏到托盘是否已执行
     startup_hidden: bool,
 }
 
-impl RestDeskApp {
+impl RustDeskLocalApp {
     /// 创建主应用：加载主题、启动被控端、局域网发现服务与系统托盘。
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, cfg_path: PathBuf) -> Self {
         theme::apply(&cc.egui_ctx);
@@ -293,7 +296,7 @@ impl RestDeskApp {
             Err(e) => {
                 log::error!("被控端启动失败（端口 {}）: {e}", self.cfg.control_port);
                 self.host_error = Some(format!(
-                    "被控端启动失败：无法监听 TCP 端口 {}（{e}）。端口可能已被其它程序占用，可在“设置”中更换端口并重启 RestDesk。",
+                    "被控端启动失败：无法监听 TCP 端口 {}（{e}）。端口可能已被其它程序占用，可在“设置”中更换端口并重启 RustDeskLocal。",
                     self.cfg.control_port
                 ));
                 self.host = None;
@@ -436,7 +439,7 @@ impl RestDeskApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        // 托盘菜单“退出 RestDesk”：直接走正常关闭流程，不再拦截至托盘
+        // 托盘菜单“退出 RustDeskLocal”：直接走正常关闭流程，不再拦截至托盘
         if system_integration::tray_quit_requested() {
             self.quitting = true;
             return;
@@ -488,7 +491,8 @@ impl RestDeskApp {
                     if encrypted { "开" } else { "关" }
                 );
                 // 写入最近连接并持久化
-                self.cfg.record_recent(&addr, &info.hostname, Self::now_ms());
+                self.cfg
+                    .record_recent(&addr, &info.hostname, Self::now_ms());
                 if let Err(e) = self.cfg.save(&self.cfg_path) {
                     log::warn!("保存最近连接失败: {e}");
                 }
@@ -548,7 +552,7 @@ impl RestDeskApp {
             dialog.error = Some("请输入被控端的访问密码".to_string());
             return;
         }
-        let client_name = format!("{} (RestDesk)", self.hostname);
+        let client_name = format!("{} (RustDeskLocal)", self.hostname);
         let encryption = dialog.encryption;
         let addr_text = addr.to_string();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
@@ -563,7 +567,10 @@ impl RestDeskApp {
         match spawned {
             Ok(_) => {
                 log::info!("正在连接 {addr} …");
-                self.connecting = Some(PendingConnect { rx, addr: addr_text });
+                self.connecting = Some(PendingConnect {
+                    rx,
+                    addr: addr_text,
+                });
                 dialog.busy = true;
                 dialog.error = None;
             }
@@ -602,9 +609,18 @@ impl RestDeskApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("RestDesk").size(21.0).strong().color(colors::PRIMARY));
+                    ui.label(
+                        RichText::new("RustDeskLocal")
+                            .size(21.0)
+                            .strong()
+                            .color(colors::PRIMARY),
+                    );
                 });
-                ui.label(RichText::new("局域网远程桌面").size(12.0).color(colors::MUTED));
+                ui.label(
+                    RichText::new("局域网远程桌面")
+                        .size(12.0)
+                        .color(colors::MUTED),
+                );
                 ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(10.0);
@@ -623,14 +639,20 @@ impl RestDeskApp {
                         format!("{icon} {label}")
                     };
                     let text = if selected {
-                        RichText::new(format!("  {base}")).strong().color(Color32::WHITE)
+                        RichText::new(format!("  {base}"))
+                            .strong()
+                            .color(Color32::WHITE)
                     } else {
                         RichText::new(format!("  {base}")).color(colors::TEXT)
                     };
                     let resp = ui.add_sized(
                         [ui.available_width(), 36.0],
                         egui::Button::new(text)
-                            .fill(if selected { colors::PRIMARY } else { colors::PANEL })
+                            .fill(if selected {
+                                colors::PRIMARY
+                            } else {
+                                colors::PANEL
+                            })
                             .corner_radius(CornerRadius::same(8)),
                     );
                     if resp.clicked() {
@@ -641,17 +663,24 @@ impl RestDeskApp {
                 // 底部状态区
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     let (text, color) = match (&self.host, &self.session) {
-                        (Some(_), Some(s)) => (format!("正在控制 {}", s.host_name()), colors::SUCCESS),
+                        (Some(_), Some(s)) => {
+                            (format!("正在控制 {}", s.host_name()), colors::SUCCESS)
+                        }
                         (Some(_), None) => ("本机可被控".to_string(), colors::SUCCESS),
                         (None, _) => ("被控端未启动".to_string(), colors::DANGER),
                     };
                     ui.label(RichText::new(format!("● {text}")).color(color).size(12.5));
                     ui.label(
-                        theme::muted(format!("设备码 {}", theme::format_device_code(&self.cfg.device_id)))
-                            .size(11.5),
+                        theme::muted(format!(
+                            "设备码 {}",
+                            theme::format_device_code(&self.cfg.device_id)
+                        ))
+                        .size(11.5),
                     );
                     ui.separator();
-                    ui.label(theme::muted(format!("版本 {}", env!("CARGO_PKG_VERSION"))).size(11.5));
+                    ui.label(
+                        theme::muted(format!("版本 {}", env!("CARGO_PKG_VERSION"))).size(11.5),
+                    );
                 });
             });
     }
@@ -754,7 +783,7 @@ impl RestDeskApp {
                             theme::muted(if is_custom_pwd {
                                 "主控端连接本机时需要输入此自定义密码（可在“设置”页修改或改回随机密码）"
                             } else {
-                                "主控端连接本机时需要输入此密码；重启 RestDesk 后会自动更换"
+                                "主控端连接本机时需要输入此密码；重启 RustDeskLocal 后会自动更换"
                             })
                             .small(),
                         );
@@ -829,7 +858,7 @@ impl RestDeskApp {
                         }
                         ui.add_space(4.0);
                         ui.label(
-                            theme::muted("同一局域网内的 RestDesk 会自动发现本机，通常无需手动输入地址").small(),
+                            theme::muted("同一局域网内的 RustDeskLocal 会自动发现本机，通常无需手动输入地址").small(),
                         );
                     });
                 });
@@ -941,11 +970,11 @@ impl RestDeskApp {
                 ui.label(RichText::new("如何被远程控制").strong().size(15.0));
                 ui.add_space(4.0);
                 for line in [
-                    "1. 在另一台同一局域网的电脑上运行 RestDesk，打开“局域网设备”页即可看到本机；",
+                    "1. 在另一台同一局域网的电脑上运行 RustDeskLocal，打开“局域网设备”页即可看到本机；",
                     "2. 点击“连接”，输入本机上方显示的访问密码（随机密码或自定义密码），即可看到并控制本机屏幕；",
                     "3. 若对方列表为空：请确认两台电脑在同一网段、对方已开启“局域网自动发现”，并在对方电脑的“设置”页按提示放行防火墙（UDP 21117 / TCP 21118）；也可以直接输入本机“连接地址”中的 IP:端口 连接；",
                     "4. 同一时间只允许一个主控端连接；本机正在被控时其它主控端会收到“被控端忙”的提示；",
-                    "5. 为避免自己控制自己，RestDesk 禁止连接本机（本机 IP 与 127.0.0.1 均会被拒绝），请从另一台电脑连接。",
+                    "5. 为避免自己控制自己，RustDeskLocal 禁止连接本机（本机 IP 与 127.0.0.1 均会被拒绝），请从另一台电脑连接。",
                 ] {
                     ui.label(theme::muted(line).size(13.0));
                 }
@@ -963,13 +992,22 @@ impl RestDeskApp {
             ui.add_space(12.0);
             // 自动发现开关：即时启停并写入配置
             let mut discovery_on = self.cfg.discovery_enabled;
-            if ui.checkbox(&mut discovery_on, "启用局域网自动发现").changed() {
+            if ui
+                .checkbox(&mut discovery_on, "启用局域网自动发现")
+                .changed()
+            {
                 self.set_discovery_enabled(discovery_on);
             }
-            ui.label(theme::muted(format!("（UDP {} 广播）", self.cfg.discovery_port)));
+            ui.label(theme::muted(format!(
+                "（UDP {} 广播）",
+                self.cfg.discovery_port
+            )));
             ui.add_space(8.0);
             let can_refresh = self.cfg.discovery_enabled && self.discovery.is_some();
-            if ui.add_enabled(can_refresh, egui::Button::new("刷新")).clicked() {
+            if ui
+                .add_enabled(can_refresh, egui::Button::new("刷新"))
+                .clicked()
+            {
                 if let Some(d) = &self.discovery {
                     let n = d.query();
                     self.push_toast(format!("已发送发现查询（{n} 个广播目标）"), false);
@@ -987,7 +1025,10 @@ impl RestDeskApp {
                 ui.label(theme::muted("找不到设备？输入对方 IP 添加单播发现目标："));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.manual_addr)
-                        .hint_text(format!("例如 192.168.1.20（默认 UDP {}）", self.cfg.discovery_port))
+                        .hint_text(format!(
+                            "例如 192.168.1.20（默认 UDP {}）",
+                            self.cfg.discovery_port
+                        ))
                         .desired_width(300.0),
                 );
                 if ui.button("添加").clicked() {
@@ -995,7 +1036,8 @@ impl RestDeskApp {
                     match parse_target(&text, self.cfg.discovery_port) {
                         Ok(addr) => {
                             // 禁止把本机地址添加为发现目标
-                            match validate_target_not_self(addr, &discovery::local_ipv4_addresses()) {
+                            match validate_target_not_self(addr, &discovery::local_ipv4_addresses())
+                            {
                                 Err(msg) => self.push_toast(msg, true),
                                 Ok(()) => {
                                     let added = if let Some(d) = &self.discovery {
@@ -1007,7 +1049,9 @@ impl RestDeskApp {
                                     if added {
                                         self.manual_addr.clear();
                                         self.push_toast(
-                                            format!("已添加发现目标 {addr}，等待对方公告（约 2 秒）"),
+                                            format!(
+                                                "已添加发现目标 {addr}，等待对方公告（约 2 秒）"
+                                            ),
                                             false,
                                         );
                                     } else {
@@ -1059,10 +1103,10 @@ impl RestDeskApp {
                             "点击上方“手动输入地址连接”，输入对方电脑“本机”页显示的 IP（默认端口 21118）与访问密码即可连接。",
                         ));
                     } else {
-                        ui.label(RichText::new("暂未发现局域网内其它运行 RestDesk 的设备").strong());
+                        ui.label(RichText::new("暂未发现局域网内其它运行 RustDeskLocal 的设备").strong());
                         ui.add_space(4.0);
                         ui.label(theme::muted(
-                            "请确认：两台电脑连接到同一个局域网（同一路由器或交换机）；对方已运行 RestDesk 且已开启“启用局域网自动发现”；Windows 防火墙已放行 UDP 21117 与 TCP 21118。",
+                            "请确认：两台电脑连接到同一个局域网（同一路由器或交换机）；对方已运行 RustDeskLocal 且已开启“启用局域网自动发现”；Windows 防火墙已放行 UDP 21117 与 TCP 21118。",
                         ));
                         ui.label(theme::muted(
                             "设备默认每 2 秒广播一次公告，也可点击上方“刷新”立即探测，或输入对方 IP 添加单播发现目标。",
@@ -1140,7 +1184,9 @@ impl RestDeskApp {
         ui.horizontal(|ui| {
             ui.heading("收藏");
             ui.add_space(8.0);
-            ui.label(theme::muted("在“局域网设备”列表中点击“☆ 收藏”即可把常用电脑固定到这里"));
+            ui.label(theme::muted(
+                "在“局域网设备”列表中点击“☆ 收藏”即可把常用电脑固定到这里",
+            ));
         });
         ui.add_space(10.0);
         let favorites = self.cfg.favorites.clone();
@@ -1214,7 +1260,9 @@ impl RestDeskApp {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new("暂无最近连接记录").strong());
                     ui.add_space(4.0);
-                    ui.label(theme::muted("成功连接过一台电脑后，会自动记录在这里，方便下次一键重连。"));
+                    ui.label(theme::muted(
+                        "成功连接过一台电脑后，会自动记录在这里，方便下次一键重连。",
+                    ));
                 });
             }
             for entry in &recent {
@@ -1223,15 +1271,22 @@ impl RestDeskApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&entry.hostname).size(16.0).strong().color(Color32::WHITE));
+                            ui.label(
+                                RichText::new(&entry.hostname)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
                             ui.label(theme::muted(format!("{}  ·  {}", entry.addr, ago)));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(theme::primary_button("重新连接")).clicked() {
-                                connect_request = Some((entry.hostname.clone(), entry.addr.clone()));
+                                connect_request =
+                                    Some((entry.hostname.clone(), entry.addr.clone()));
                             }
                             let fav = self.cfg.is_favorite(&entry.addr);
-                            if ui.button(if fav { "★ 已收藏" } else { "☆ 收藏" }).clicked() {
+                            if ui.button(if fav { "★ 已收藏" } else { "☆ 收藏" }).clicked()
+                            {
                                 favorite_toggle = Some(entry.addr.clone());
                             }
                         });
@@ -1319,7 +1374,7 @@ impl RestDeskApp {
                     });
                 ui.add_space(4.0);
                 ui.label(
-                    theme::muted("随机密码模式每次启动都会生成新的 6 位数字密码；自定义密码为 4-64 个字符，保存后立即生效并长期保持不变。传输加密默认“优先加密”：双方支持时启用 ChaCha20-Poly1305 帧级加密；一方强制、另一方关闭时连接会被拒绝。控制端口需重启 RestDesk 后生效。")
+                    theme::muted("随机密码模式每次启动都会生成新的 6 位数字密码；自定义密码为 4-64 个字符，保存后立即生效并长期保持不变。传输加密默认“优先加密”：双方支持时启用 ChaCha20-Poly1305 帧级加密；一方强制、另一方关闭时连接会被拒绝。控制端口需重启 RustDeskLocal 后生效。")
                         .small(),
                 );
                 ui.add_space(8.0);
@@ -1365,9 +1420,9 @@ impl RestDeskApp {
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘（后台继续提供被控服务）");
                 ui.checkbox(&mut self.settings_start_minimized, "启动后直接隐藏到系统托盘");
-                ui.checkbox(&mut self.settings_autostart, "开机自动启动 RestDesk（当前用户注册表 Run 项）");
+                ui.checkbox(&mut self.settings_autostart, "开机自动启动 RustDeskLocal（当前用户注册表 Run 项）");
                 ui.label(
-                    theme::muted("托盘中右键图标可选择“显示主界面 / 退出 RestDesk”；若托盘创建失败，关闭窗口将直接退出。修改后请点击上方“保存并应用”。")
+                    theme::muted("托盘中右键图标可选择“显示主界面 / 退出 RustDeskLocal”；若托盘创建失败，关闭窗口将直接退出。修改后请点击上方“保存并应用”。")
                         .small(),
                 );
             });
@@ -1385,7 +1440,7 @@ impl RestDeskApp {
                             }
                             Err(e) => {
                                 self.settings_message = Some((format!("一键放行失败：{e}"), true));
-                                self.push_toast("防火墙放行失败（请以管理员身份运行 RestDesk）", true);
+                                self.push_toast("防火墙放行失败（请以管理员身份运行 RustDeskLocal）", true);
                             }
                         }
                     }
@@ -1500,12 +1555,16 @@ impl RestDeskApp {
         let msg = format!(
             "{}{}{}",
             if port_changed {
-                "已保存：帧率、画质、密码与加密设置已立即生效；控制端口修改需重启 RestDesk 后生效"
+                "已保存：帧率、画质、密码与加密设置已立即生效；控制端口修改需重启 RustDeskLocal 后生效"
             } else {
                 "设置已保存并生效"
             },
             autostart_note,
-            if self.cfg.minimize_to_tray { "；关闭窗口将最小化到托盘" } else { "" }
+            if self.cfg.minimize_to_tray {
+                "；关闭窗口将最小化到托盘"
+            } else {
+                ""
+            }
         );
         self.settings_message = Some((msg, false));
         self.push_toast("设置已保存", false);
@@ -1631,7 +1690,7 @@ impl RestDeskApp {
     }
 }
 
-impl Drop for RestDeskApp {
+impl Drop for RustDeskLocalApp {
     fn drop(&mut self) {
         // 先断开远程会话，再停止被控端与发现服务，释放端口
         self.session = None;
@@ -1644,7 +1703,7 @@ impl Drop for RestDeskApp {
     }
 }
 
-impl eframe::App for RestDeskApp {
+impl eframe::App for RustDeskLocalApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_close_request(&ctx);
@@ -1708,12 +1767,36 @@ mod tests {
 
     #[test]
     fn 非法地址给出中文提示() {
-        assert!(parse_target("", 21118).unwrap_err().contains("请输入被控端地址"));
-        assert!(parse_target("not-an-ip", 21118).unwrap_err().contains("无效的 IPv4 地址"));
-        assert!(parse_target("192.168.1.20:0", 21118).unwrap_err().contains("不能为 0"));
-        assert!(parse_target("192.168.1.20:abc", 21118).unwrap_err().contains("端口号无效"));
-        assert!(parse_target("192.168.1.20:70000", 21118).unwrap_err().contains("端口号无效"));
-        assert!(parse_target("192.168.1.20:", 21118).unwrap_err().contains("端口号无效"));
+        assert!(
+            parse_target("", 21118)
+                .unwrap_err()
+                .contains("请输入被控端地址")
+        );
+        assert!(
+            parse_target("not-an-ip", 21118)
+                .unwrap_err()
+                .contains("无效的 IPv4 地址")
+        );
+        assert!(
+            parse_target("192.168.1.20:0", 21118)
+                .unwrap_err()
+                .contains("不能为 0")
+        );
+        assert!(
+            parse_target("192.168.1.20:abc", 21118)
+                .unwrap_err()
+                .contains("端口号无效")
+        );
+        assert!(
+            parse_target("192.168.1.20:70000", 21118)
+                .unwrap_err()
+                .contains("端口号无效")
+        );
+        assert!(
+            parse_target("192.168.1.20:", 21118)
+                .unwrap_err()
+                .contains("端口号无效")
+        );
     }
 
     #[test]
@@ -1721,7 +1804,7 @@ mod tests {
         let cmds = firewall_commands(21117, 21118);
         assert!(cmds[0].contains("protocol=UDP"));
         assert!(cmds[0].contains("localport=21117"));
-        assert!(cmds[0].contains("name=\"RestDesk UDP 21117\""));
+        assert!(cmds[0].contains("name=\"RustDeskLocal UDP 21117\""));
         assert!(cmds[1].contains("protocol=TCP"));
         assert!(cmds[1].contains("localport=21118"));
         assert!(cmds[1].contains("dir=in action=allow"));

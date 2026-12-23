@@ -71,14 +71,16 @@ mod imp {
     use std::process::Command;
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const RUN_VALUE: &str = "RestDesk";
+    const RUN_VALUE: &str = "RustDeskLocal";
+    /// 旧版应用名对应的自启项，升级后由 set_autostart 清理，避免残留过期启动路径。
+    const LEGACY_RUN_VALUE: &str = "RestDesk";
     /// 主窗口标题（与 main.rs 中 ViewportBuilder::with_title 保持一致，用于托盘直接唤醒窗口）
-    const MAIN_WINDOW_TITLE: &str = "RestDesk · 局域网远程桌面";
+    const MAIN_WINDOW_TITLE: &str = "RustDeskLocal · 局域网远程桌面";
     /// 托盘菜单点击“退出”时置位：即使隐藏窗口未触发重绘，也能通过 WM_CLOSE 让主线程优雅退出
     static TRAY_QUIT_REQUESTED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    /// 是否由托盘菜单发起了“退出 RestDesk”。
+    /// 是否由托盘菜单发起了“退出 RustDeskLocal”。
     pub fn tray_quit_requested() -> bool {
         TRAY_QUIT_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -86,7 +88,10 @@ mod imp {
     /// 按窗口标题查找主窗口句柄（找不到返回 null）。
     fn find_main_window() -> windows_sys::Win32::Foundation::HWND {
         use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
-        let title: Vec<u16> = MAIN_WINDOW_TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = MAIN_WINDOW_TITLE
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         // SAFETY: title 是有效的以 0 结尾的 UTF-16 字符串，FindWindowW 不保留指针。
         unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
     }
@@ -131,13 +136,27 @@ mod imp {
         Ok(format!("\"{}\"", exe.display()))
     }
 
-    /// 是否已设置开机自启（读取 HKCU Run 项）。
+    /// 删除 Run 项中的指定值；值不存在视为成功。
+    fn delete_run_value(key: &winreg::RegKey, name: &str) -> Result<(), String> {
+        match key.delete_value(name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(2) => {
+                Ok(())
+            }
+            Err(e) => Err(format!("删除开机自启注册表失败: {e}")),
+        }
+    }
+
+    /// 是否已设置开机自启（读取 HKCU Run 项；同时识别旧版 RestDesk 值以便平滑升级）。
     pub fn autostart_enabled() -> bool {
         use winreg::RegKey;
         use winreg::enums::HKEY_CURRENT_USER;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         match hkcu.open_subkey(RUN_KEY) {
-            Ok(key) => key.get_value::<String, _>(RUN_VALUE).is_ok(),
+            Ok(key) => {
+                key.get_value::<String, _>(RUN_VALUE).is_ok()
+                    || key.get_value::<String, _>(LEGACY_RUN_VALUE).is_ok()
+            }
             Err(_) => false,
         }
     }
@@ -154,20 +173,10 @@ mod imp {
             let cmd = exe_command_line()?;
             key.set_value(RUN_VALUE, &cmd)
                 .map_err(|e| format!("写入开机自启注册表失败: {e}"))?;
-            Ok(())
+            delete_run_value(&key, LEGACY_RUN_VALUE)
         } else {
-            match key.delete_value(RUN_VALUE) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => {
-                    // 有些环境返回 ERROR_FILE_NOT_FOUND 但 kind 不是 NotFound，按错误码兜底
-                    if e.raw_os_error() == Some(2) {
-                        Ok(())
-                    } else {
-                        Err(format!("删除开机自启注册表失败: {e}"))
-                    }
-                }
-            }
+            delete_run_value(&key, RUN_VALUE)?;
+            delete_run_value(&key, LEGACY_RUN_VALUE)
         }
     }
 
@@ -193,8 +202,8 @@ mod imp {
 
     /// 一键添加 Windows 防火墙入站放行规则（UDP 发现端口 + TCP 控制端口）。
     pub fn apply_firewall_rules(discovery_port: u16, control_port: u16) -> Result<(), String> {
-        let udp_name = format!("RestDesk UDP {discovery_port}");
-        let tcp_name = format!("RestDesk TCP {control_port}");
+        let udp_name = format!("RustDeskLocal UDP {discovery_port}");
+        let tcp_name = format!("RustDeskLocal TCP {control_port}");
         let udp_name_arg = format!("name={udp_name}");
         let tcp_name_arg = format!("name={tcp_name}");
         let udp_port_arg = format!("localport={discovery_port}");
@@ -202,15 +211,29 @@ mod imp {
         run_hidden(
             "netsh",
             &[
-                "advfirewall", "firewall", "add", "rule", &udp_name_arg, "dir=in",
-                "action=allow", "protocol=UDP", &udp_port_arg,
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &udp_name_arg,
+                "dir=in",
+                "action=allow",
+                "protocol=UDP",
+                &udp_port_arg,
             ],
         )?;
         run_hidden(
             "netsh",
             &[
-                "advfirewall", "firewall", "add", "rule", &tcp_name_arg, "dir=in",
-                "action=allow", "protocol=TCP", &tcp_port_arg,
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &tcp_name_arg,
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                &tcp_port_arg,
             ],
         )?;
         Ok(())
@@ -223,7 +246,7 @@ mod imp {
     }
 
     impl Tray {
-        /// 创建托盘图标与菜单（显示主界面 / 退出 RestDesk）。
+        /// 创建托盘图标与菜单（显示主界面 / 退出 RustDeskLocal）。
         ///
         /// 通过事件回调把托盘操作写入通道并调用 `egui_ctx.request_repaint()`，
         /// 这样窗口隐藏到托盘时也能被点击菜单唤醒。
@@ -231,13 +254,14 @@ mod imp {
             use tray_icon::menu::{Menu, MenuEvent, MenuItem};
             use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
             let show = MenuItem::new("显示主界面", true, None);
-            let quit = MenuItem::new("退出 RestDesk", true, None);
-            let menu = Menu::with_items(&[&show, &quit]).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+            let quit = MenuItem::new("退出 RustDeskLocal", true, None);
+            let menu =
+                Menu::with_items(&[&show, &quit]).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
             let (rgba, w, h) = super::tray_icon_rgba();
             let icon = Icon::from_rgba(rgba, w, h).map_err(|e| format!("创建托盘图标失败: {e}"))?;
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("RestDesk · 局域网远程桌面")
+                .with_tooltip("RustDeskLocal · 局域网远程桌面")
                 .with_icon(icon)
                 .build()
                 .map_err(|e| format!("创建托盘图标失败: {e}"))?;
@@ -317,9 +341,7 @@ mod imp {
     }
 }
 
-pub use imp::{
-    Tray, apply_firewall_rules, autostart_enabled, set_autostart, tray_quit_requested,
-};
+pub use imp::{Tray, apply_firewall_rules, autostart_enabled, set_autostart, tray_quit_requested};
 
 #[cfg(test)]
 mod tests {

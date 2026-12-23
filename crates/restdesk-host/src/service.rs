@@ -104,15 +104,19 @@ pub struct HostConfig {
     pub quality: u8,
     /// 初始访问密码（为空时自动生成随机密码）
     pub password: String,
-    /// 接收主控端发送文件的保存目录（默认 `下载/RestDesk`）
+    /// 接收主控端发送文件的保存目录（默认 `下载/RustDeskLocal`）
     pub receive_dir: PathBuf,
     /// 传输加密设置（默认优先加密）
     pub encryption: EncryptionMode,
 }
 
 impl HostConfig {
-    /// 构造配置：使用默认帧率/画质、生成随机密码，接收目录为系统默认下载目录下的 `RestDesk`。
-    pub fn new(device_id: impl Into<String>, hostname: impl Into<String>, control_port: u16) -> Self {
+    /// 构造配置：使用默认帧率/画质、生成随机密码，接收目录为系统默认下载目录下的 `RustDeskLocal`。
+    pub fn new(
+        device_id: impl Into<String>,
+        hostname: impl Into<String>,
+        control_port: u16,
+    ) -> Self {
         Self {
             control_port,
             device_id: device_id.into(),
@@ -341,12 +345,18 @@ impl HostState {
 
     /// 最近一次成功接收的文件路径。
     pub fn last_received_file(&self) -> Option<String> {
-        self.last_received.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.last_received
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 当前访问密码。
     pub fn password(&self) -> String {
-        self.password.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.password
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 设置固定访问密码（去首尾空白后长度需在 4..=64 之间），成功返回 `true`。
@@ -407,12 +417,18 @@ impl HostState {
 
     /// 当前活跃会话信息（无会话时为 `None`）。
     pub fn active(&self) -> Option<ActiveClient> {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 是否已有主控端在线控制。
     pub fn is_busy(&self) -> bool {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// 认证失败限速器。
@@ -437,7 +453,11 @@ impl HostState {
     /// 尝试占位一个控制会话：已有会话时不成功返回 `None`。
     ///
     /// 返回的 [`SessionGuard`] 在 drop 时自动释放占位。
-    pub fn try_begin_session(self: &Arc<Self>, name: String, addr: SocketAddr) -> Option<SessionGuard> {
+    pub fn try_begin_session(
+        self: &Arc<Self>,
+        name: String,
+        addr: SocketAddr,
+    ) -> Option<SessionGuard> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.is_some() {
             return None;
@@ -623,7 +643,11 @@ mod tests {
         assert!(!guard.is_locked(attacker, t0));
         for i in 0..4 {
             guard.record_failure(attacker, t0);
-            assert!(!guard.is_locked(attacker, t0), "第 {} 次失败后不应锁定", i + 1);
+            assert!(
+                !guard.is_locked(attacker, t0),
+                "第 {} 次失败后不应锁定",
+                i + 1
+            );
         }
         guard.record_failure(attacker, t0);
         assert!(guard.is_locked(attacker, t0), "第 5 次失败后应锁定");
@@ -681,7 +705,11 @@ mod tests {
         // 很久之后再记录一个新 IP，触发清理
         let later = t0 + AUTH_FAILURE_WINDOW + Duration::from_secs(10);
         guard.record_failure(ip(99), later);
-        assert!(guard.tracked_ips() <= 2, "过期条目应被清理，剩余 {}", guard.tracked_ips());
+        assert!(
+            guard.tracked_ips() <= 2,
+            "过期条目应被清理，剩余 {}",
+            guard.tracked_ips()
+        );
     }
 
     #[test]
@@ -729,7 +757,15 @@ mod tests {
 
     #[test]
     fn 会话占位互斥且守卫释放后可再次占位() {
-        let state = Arc::new(HostState::new("111111111", "PC", 21118, "123456", 15, 70, PathBuf::from(".")));
+        let state = Arc::new(HostState::new(
+            "111111111",
+            "PC",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
+        ));
         let addr: SocketAddr = "192.168.1.50:50000".parse().unwrap();
         let Some(guard) = state.try_begin_session("主控端".into(), addr) else {
             panic!("首次占位应成功");
@@ -768,7 +804,10 @@ mod tests {
         assert_eq!(cfg.fps, DEFAULT_FPS);
         assert_eq!(cfg.quality, DEFAULT_QUALITY);
         assert_eq!(cfg.password.len(), 6);
-        assert_eq!(cfg.receive_dir.file_name().and_then(|s| s.to_str()), Some("RestDesk"));
+        assert_eq!(
+            cfg.receive_dir.file_name().and_then(|s| s.to_str()),
+            Some("RustDeskLocal")
+        );
     }
 
     #[test]
@@ -792,6 +831,9 @@ mod tests {
         assert_eq!(state.receive_dir(), Path::new(r"D:\recv"));
         assert!(state.last_received_file().is_none());
         state.record_received_file(r"D:\recv\a.txt");
-        assert_eq!(state.last_received_file().as_deref(), Some(r"D:\recv\a.txt"));
+        assert_eq!(
+            state.last_received_file().as_deref(),
+            Some(r"D:\recv\a.txt")
+        );
     }
 }

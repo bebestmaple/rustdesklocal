@@ -225,7 +225,8 @@ impl FrameDecoder {
         if self.buf.len() < 4 {
             return Ok(None);
         }
-        let total = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let total =
+            u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
         if total == 0 {
             return Err(ProtocolError::EmptyFrame);
         }
@@ -235,7 +236,8 @@ impl FrameDecoder {
         if self.buf.len() < 4 + total {
             return Ok(None);
         }
-        let kind = FrameKind::from_u8(self.buf[4]).ok_or(ProtocolError::UnknownFrameKind(self.buf[4]))?;
+        let kind =
+            FrameKind::from_u8(self.buf[4]).ok_or(ProtocolError::UnknownFrameKind(self.buf[4]))?;
         let payload = self.buf[5..4 + total].to_vec();
         self.buf.drain(..4 + total);
         Ok(Some((kind, payload)))
@@ -331,9 +333,18 @@ mod tests {
         stream.extend_from_slice(&encode_frame(FrameKind::Bye, b""));
         let mut decoder = FrameDecoder::new();
         decoder.feed(&stream);
-        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Ping, b"1".to_vec())));
-        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Pong, b"22".to_vec())));
-        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Bye, Vec::new())));
+        assert_eq!(
+            decoder.next_frame().unwrap(),
+            Some((FrameKind::Ping, b"1".to_vec()))
+        );
+        assert_eq!(
+            decoder.next_frame().unwrap(),
+            Some((FrameKind::Pong, b"22".to_vec()))
+        );
+        assert_eq!(
+            decoder.next_frame().unwrap(),
+            Some((FrameKind::Bye, Vec::new()))
+        );
         assert_eq!(decoder.next_frame().unwrap(), None);
         assert_eq!(decoder.buffered_len(), 0);
     }
@@ -347,14 +358,20 @@ mod tests {
         decoder.feed(&bytes[4..7]);
         assert_eq!(decoder.next_frame().unwrap(), None);
         decoder.feed(&bytes[7..]);
-        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Ping, b"hello".to_vec())));
+        assert_eq!(
+            decoder.next_frame().unwrap(),
+            Some((FrameKind::Ping, b"hello".to_vec()))
+        );
     }
 
     #[test]
     fn 未知帧类型被拒绝() {
         let mut bytes = encode_frame(FrameKind::Ping, b"");
         bytes[4] = 99;
-        assert_eq!(decode_frame(&bytes), Err(ProtocolError::UnknownFrameKind(99)));
+        assert_eq!(
+            decode_frame(&bytes),
+            Err(ProtocolError::UnknownFrameKind(99))
+        );
     }
 
     #[test]
@@ -378,7 +395,10 @@ mod tests {
         let bytes = encode_frame(FrameKind::Ping, &payload); // total = 16
         let mut decoder = FrameDecoder::with_max_len(16);
         decoder.feed(&bytes);
-        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Ping, payload)));
+        assert_eq!(
+            decoder.next_frame().unwrap(),
+            Some((FrameKind::Ping, payload))
+        );
     }
 
     #[test]

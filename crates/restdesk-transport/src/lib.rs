@@ -1,4 +1,4 @@
-//! RestDesk 公共传输层 crate。
+//! RustDeskLocal 公共传输层 crate。
 //!
 //! - [`conn`]：基于 TCP 长度前缀分帧的连接封装（读写帧、超时设置、拆分读写端）
 //! - [`discovery`]：基于 UDP 广播的局域网设备发现

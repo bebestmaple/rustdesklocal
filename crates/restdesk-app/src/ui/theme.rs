@@ -41,8 +41,16 @@ const CJK_FONT_CANDIDATES: &[(&str, &str, u32)] = &[
     ("微软雅黑", r"C:\Windows\Fonts\msyh.ttc", 0),
     ("黑体", r"C:\Windows\Fonts\simhei.ttf", 0),
     ("宋体", r"C:\Windows\Fonts\simsun.ttc", 0),
-    ("Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-    ("文泉驿微米黑", "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    (
+        "Noto Sans CJK",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        0,
+    ),
+    (
+        "文泉驿微米黑",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        0,
+    ),
     ("PingFang", "/System/Library/Fonts/PingFang.ttc", 0),
 ];
 

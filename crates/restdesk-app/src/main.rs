@@ -1,4 +1,4 @@
-//! RestDesk 入口：默认启动桌面图形界面；支持 `--selftest` 程序自检、`--version`、`--help`。
+//! RustDeskLocal 入口：默认启动桌面图形界面；支持 `--selftest` 程序自检、`--version`、`--help`。
 //!
 //! 关于控制台窗口：
 //! - 调试版（`cargo build` / `cargo run`）保留控制台子系统，方便直接看到日志与 `--selftest` 输出；
@@ -77,14 +77,14 @@ pub fn parse_args(args: &[String]) -> Cli {
 
 fn print_help() {
     println!(
-        "RestDesk {} · 仅供局域网使用的远程桌面\n\
+        "RustDeskLocal {} · 仅供局域网使用的远程桌面\n\
          \n\
          用法:\n\
-         \x20 restdesk                 启动图形界面（默认）\n\
-         \x20 restdesk --selftest      运行程序自检：真实截屏 + 本机回环连接，保存证据帧\n\
-         \x20 restdesk --selftest --out <目录>   指定自检证据帧输出目录（默认 selftest-output）\n\
-         \x20 restdesk --version         打印版本号\n\
-         \x20 restdesk --help            打印本帮助\n\
+         \x20 RustDeskLocal                 启动图形界面（默认）\n\
+         \x20 RustDeskLocal --selftest      运行程序自检：真实截屏 + 本机回环连接，保存证据帧\n\
+         \x20 RustDeskLocal --selftest --out <目录>   指定自检证据帧输出目录（默认 selftest-output）\n\
+         \x20 RustDeskLocal --version         打印版本号\n\
+         \x20 RustDeskLocal --help            打印本帮助\n\
          \n\
          网络端口:\n\
          \x20 UDP 21117  局域网设备发现（广播/查询）\n\
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Cli::Version => {
-            println!("restdesk {}", env!("CARGO_PKG_VERSION"));
+            println!("RustDeskLocal {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Cli::Error(msg) => {
@@ -181,15 +181,23 @@ fn main() -> ExitCode {
 /// 命令行自检：结果打印到标准输出，并同时写入 `<输出目录>/selftest-report.txt`（便于无控制台时查看）。
 fn run_selftest_cli(out_dir: &Path) -> ExitCode {
     let mut lines: Vec<String> = vec![
-        format!("RestDesk {} 自检报告", env!("CARGO_PKG_VERSION")),
-        "RestDesk 自检开始（真实屏幕采集 + 本机回环连接；不注入键鼠、不发送剪贴板）".to_string(),
+        format!("RustDeskLocal {} 自检报告", env!("CARGO_PKG_VERSION")),
+        "RustDeskLocal 自检开始（真实屏幕采集 + 本机回环连接；不注入键鼠、不发送剪贴板）"
+            .to_string(),
     ];
     let code = match selftest::run_selftest(out_dir) {
         Ok(report) => {
-            lines.push(format!("  被控端主屏尺寸: {}x{}", report.screen_width, report.screen_height));
+            lines.push(format!(
+                "  被控端主屏尺寸: {}x{}",
+                report.screen_width, report.screen_height
+            ));
             lines.push(format!(
                 "  传输加密: {}（显示器数量 {}）",
-                if report.encrypted { "已开启（帧级 AEAD）" } else { "已关闭（明文）" },
+                if report.encrypted {
+                    "已开启（帧级 AEAD）"
+                } else {
+                    "已关闭（明文）"
+                },
                 report.display_count
             ));
             lines.push(format!(
@@ -228,7 +236,10 @@ fn run_selftest_cli(out_dir: &Path) -> ExitCode {
 
     // 写入报告文件：发布版以 GUI 子系统运行且没有可附加的控制台时，仍可从文件查看结果
     if let Err(e) = std::fs::create_dir_all(out_dir) {
-        eprintln!("写入自检报告失败（无法创建目录 {}）: {e}", out_dir.display());
+        eprintln!(
+            "写入自检报告失败（无法创建目录 {}）: {e}",
+            out_dir.display()
+        );
     } else {
         let report_path = out_dir.join("selftest-report.txt");
         let mut text = lines.join("\r\n");
@@ -256,7 +267,7 @@ fn run_gui() -> ExitCode {
     );
     let cfg = config::AppConfig::load_or_init(&cfg_path, &seed);
     log::info!(
-        "RestDesk {} 启动：设备码 {}，配置 {}",
+        "RustDeskLocal {} 启动：设备码 {}，配置 {}",
         env!("CARGO_PKG_VERSION"),
         cfg.device_id,
         cfg_path.display()
@@ -265,25 +276,25 @@ fn run_gui() -> ExitCode {
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 760.0])
         .with_min_inner_size([960.0, 640.0])
-        .with_title("RestDesk · 局域网远程桌面");
+        .with_title("RustDeskLocal · 局域网远程桌面");
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "RestDesk",
+        "RustDeskLocal",
         options,
-        Box::new(move |cc| Ok(Box::new(app::RestDeskApp::new(cc, cfg, cfg_path)))),
+        Box::new(move |cc| Ok(Box::new(app::RustDeskLocalApp::new(cc, cfg, cfg_path)))),
     );
     match result {
         Ok(()) => {
-            log::info!("RestDesk 正常退出");
+            log::info!("RustDeskLocal 正常退出");
             ExitCode::SUCCESS
         }
         Err(e) => {
             log::error!("图形界面启动失败: {e}");
-            eprintln!("RestDesk 图形界面启动失败: {e}");
+            eprintln!("RustDeskLocal 图形界面启动失败: {e}");
             ExitCode::FAILURE
         }
     }
@@ -340,7 +351,13 @@ mod tests {
             parse_args(&args(&["--bogus"])),
             Cli::Error("未知参数: --bogus".to_string())
         );
-        assert!(matches!(parse_args(&args(&["--selftest", "--out"])), Cli::Error(_)));
-        assert!(matches!(parse_args(&args(&["--selftest", "--out="])), Cli::Error(_)));
+        assert!(matches!(
+            parse_args(&args(&["--selftest", "--out"])),
+            Cli::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--selftest", "--out="])),
+            Cli::Error(_)
+        ));
     }
 }

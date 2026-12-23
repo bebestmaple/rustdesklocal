@@ -1,4 +1,4 @@
-//! RestDesk 平台能力抽象 crate。
+//! RustDeskLocal 平台能力抽象 crate。
 //!
 //! 通过 trait 把操作系统相关能力与业务逻辑解耦：
 //! - [`screen`]：屏幕采集（Windows 使用 GDI `BitBlt` 到 DIB 内存）

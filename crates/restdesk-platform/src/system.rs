@@ -27,16 +27,16 @@ pub fn os_name() -> &'static str {
     }
 }
 
-/// 被控端接收文件的默认保存目录（`<用户目录>/Downloads/RestDesk`）。
+/// 被控端接收文件的默认保存目录（`<用户目录>/Downloads/RustDeskLocal`）。
 ///
-/// 找不到用户目录时回退到系统临时目录下的 `RestDesk`。
+/// 找不到用户目录时回退到系统临时目录下的 `RustDeskLocal`。
 pub fn default_receive_dir() -> std::path::PathBuf {
     let home = std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
     match home {
-        Some(home) if !home.as_os_str().is_empty() => home.join("Downloads").join("RestDesk"),
-        _ => std::env::temp_dir().join("RestDesk"),
+        Some(home) if !home.as_os_str().is_empty() => home.join("Downloads").join("RustDeskLocal"),
+        _ => std::env::temp_dir().join("RustDeskLocal"),
     }
 }
 
@@ -73,9 +73,12 @@ mod tests {
     }
 
     #[test]
-    fn 默认接收目录以_restdesk_结尾() {
+    fn 默认接收目录以_rustdesklocal_结尾() {
         let dir = default_receive_dir();
-        assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("RestDesk"));
+        assert_eq!(
+            dir.file_name().and_then(|s| s.to_str()),
+            Some("RustDeskLocal")
+        );
         assert!(dir.is_absolute(), "接收目录应为绝对路径: {dir:?}");
     }
 }

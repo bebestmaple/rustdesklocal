@@ -1,4 +1,4 @@
-//! egui 按键到 RestDesk 平台无关键码的映射（纯函数，便于单元测试）。
+//! egui 按键到 RustDeskLocal 平台无关键码的映射（纯函数，便于单元测试）。
 
 use eframe::egui::{Key, PointerButton};
 use restdesk_protocol::{KeyCode, MouseButton};
@@ -137,10 +137,28 @@ mod tests {
     #[test]
     fn 文本直传按键判定覆盖字母数字符号但不含导航与功能键() {
         use crate::ui::session_view::is_text_input_key;
-        for k in [Key::A, Key::Z, Key::Num0, Key::Space, Key::Comma, Key::Period, Key::Slash, Key::Minus] {
+        for k in [
+            Key::A,
+            Key::Z,
+            Key::Num0,
+            Key::Space,
+            Key::Comma,
+            Key::Period,
+            Key::Slash,
+            Key::Minus,
+        ] {
             assert!(is_text_input_key(k), "{k:?} 应走文本直传");
         }
-        for k in [Key::Enter, Key::Tab, Key::Escape, Key::Backspace, Key::Delete, Key::ArrowLeft, Key::F1, Key::F11] {
+        for k in [
+            Key::Enter,
+            Key::Tab,
+            Key::Escape,
+            Key::Backspace,
+            Key::Delete,
+            Key::ArrowLeft,
+            Key::F1,
+            Key::F11,
+        ] {
             assert!(!is_text_input_key(k), "{k:?} 应走按键事件");
         }
     }
@@ -172,9 +190,32 @@ mod tests {
     #[test]
     fn 字母映射覆盖全部且互不重复() {
         let letters = [
-            Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, Key::I, Key::J,
-            Key::K, Key::L, Key::M, Key::N, Key::O, Key::P, Key::Q, Key::R, Key::S, Key::T,
-            Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z,
+            Key::A,
+            Key::B,
+            Key::C,
+            Key::D,
+            Key::E,
+            Key::F,
+            Key::G,
+            Key::H,
+            Key::I,
+            Key::J,
+            Key::K,
+            Key::L,
+            Key::M,
+            Key::N,
+            Key::O,
+            Key::P,
+            Key::Q,
+            Key::R,
+            Key::S,
+            Key::T,
+            Key::U,
+            Key::V,
+            Key::W,
+            Key::X,
+            Key::Y,
+            Key::Z,
         ];
         let mut seen = std::collections::HashSet::new();
         for k in letters {
@@ -186,9 +227,18 @@ mod tests {
 
     #[test]
     fn 鼠标按键映射正确() {
-        assert_eq!(map_pointer_button(PointerButton::Primary), Some(MouseButton::Left));
-        assert_eq!(map_pointer_button(PointerButton::Secondary), Some(MouseButton::Right));
-        assert_eq!(map_pointer_button(PointerButton::Middle), Some(MouseButton::Middle));
+        assert_eq!(
+            map_pointer_button(PointerButton::Primary),
+            Some(MouseButton::Left)
+        );
+        assert_eq!(
+            map_pointer_button(PointerButton::Secondary),
+            Some(MouseButton::Right)
+        );
+        assert_eq!(
+            map_pointer_button(PointerButton::Middle),
+            Some(MouseButton::Middle)
+        );
         assert_eq!(map_pointer_button(PointerButton::Extra1), None);
         assert_eq!(map_pointer_button(PointerButton::Extra2), None);
     }

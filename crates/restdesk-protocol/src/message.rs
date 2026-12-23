@@ -78,7 +78,7 @@ impl AuthFail {
             Self::Busy => "该设备正在被其他主控端控制",
             Self::Paused => "该设备已暂停接受远程控制",
             Self::NotLan => "仅允许局域网内设备连接",
-            Self::ProtocolMismatch => "协议版本不一致，请使用相同版本的 RestDesk",
+            Self::ProtocolMismatch => "协议版本不一致，请使用相同版本的 RustDeskLocal",
             Self::EncryptionMismatch => "传输加密要求不一致：一方要求强制加密，另一方已关闭加密",
             Self::Internal => "被控端内部错误（例如无法采集屏幕）",
         }
@@ -432,7 +432,11 @@ pub fn default_quality_scale() -> u8 {
 impl QualityMsg {
     /// 构造画质参数。
     pub fn new(fps: u8, quality: u8, scale: u8) -> Self {
-        Self { fps, quality, scale }
+        Self {
+            fps,
+            quality,
+            scale,
+        }
     }
 
     /// 规范化到协议允许范围（帧率 1..=60，质量 10..=95，缩放 25..=100）。
@@ -440,7 +444,11 @@ impl QualityMsg {
         Self {
             fps: self.fps.clamp(1, 60),
             quality: self.quality.clamp(10, 95),
-            scale: if self.scale == 0 { 100 } else { self.scale.clamp(25, 100) },
+            scale: if self.scale == 0 {
+                100
+            } else {
+                self.scale.clamp(25, 100)
+            },
         }
     }
 }
@@ -687,10 +695,8 @@ mod tests {
         let back: Challenge = decode_json(&bytes).unwrap();
         assert_eq!(back, msg);
         // encryption 缺省时按“优先加密”解析，兼容旧报文
-        let legacy: Challenge = decode_json(
-            br#"{"protocol":1,"device_id":"1","hostname":"h","nonce":"n"}"#,
-        )
-        .unwrap();
+        let legacy: Challenge =
+            decode_json(br#"{"protocol":1,"device_id":"1","hostname":"h","nonce":"n"}"#).unwrap();
         assert_eq!(legacy.encryption, EncryptionMode::Preferred);
     }
 
@@ -802,15 +808,27 @@ mod tests {
 
     #[test]
     fn 视频负载非法输入被拒绝() {
-        assert_eq!(decode_video_payload(&[0u8; 5]), Err(ProtocolError::InvalidVideoPayload));
+        assert_eq!(
+            decode_video_payload(&[0u8; 5]),
+            Err(ProtocolError::InvalidVideoPayload)
+        );
         // 头部完整但 JPEG 为空
         let mut p = encode_video_payload(1, 1, 10, 10, &[]);
-        assert_eq!(decode_video_payload(&p), Err(ProtocolError::InvalidVideoPayload));
+        assert_eq!(
+            decode_video_payload(&p),
+            Err(ProtocolError::InvalidVideoPayload)
+        );
         // 宽高为 0
         p = encode_video_payload(1, 1, 0, 10, &[1]);
-        assert_eq!(decode_video_payload(&p), Err(ProtocolError::InvalidVideoPayload));
+        assert_eq!(
+            decode_video_payload(&p),
+            Err(ProtocolError::InvalidVideoPayload)
+        );
         p = encode_video_payload(1, 1, 10, 0, &[1]);
-        assert_eq!(decode_video_payload(&p), Err(ProtocolError::InvalidVideoPayload));
+        assert_eq!(
+            decode_video_payload(&p),
+            Err(ProtocolError::InvalidVideoPayload)
+        );
     }
 
     #[test]
@@ -835,7 +853,11 @@ mod tests {
                 x: 5,
                 y: 6,
             },
-            InputEvent::MouseWheel { delta: 120, x: 7, y: 8 },
+            InputEvent::MouseWheel {
+                delta: 120,
+                x: 7,
+                y: 8,
+            },
             InputEvent::Key {
                 code: KeyCode::A,
                 pressed: true,
@@ -849,7 +871,7 @@ mod tests {
                 pressed: true,
             },
             InputEvent::Text {
-                text: "你好，RestDesk 😀".into(),
+                text: "你好，RustDeskLocal 😀".into(),
             },
             InputEvent::Modifiers {
                 ctrl: false,
@@ -864,7 +886,8 @@ mod tests {
             assert_eq!(back, ev);
         }
         // 校验 kind 标签命名
-        let json = String::from_utf8(encode_json(&InputEvent::MouseMove { x: 1, y: 2 }).unwrap()).unwrap();
+        let json =
+            String::from_utf8(encode_json(&InputEvent::MouseMove { x: 1, y: 2 }).unwrap()).unwrap();
         assert!(json.contains("\"kind\":\"mouse_move\""));
         let json = String::from_utf8(
             encode_json(&InputEvent::MouseButton {
@@ -882,11 +905,15 @@ mod tests {
 
     #[test]
     fn 其他控制消息_json_往返() {
-        let clip = ClipboardMsg { text: "你好，局域网".into() };
+        let clip = ClipboardMsg {
+            text: "你好，局域网".into(),
+        };
         let back: ClipboardMsg = decode_json(&encode_json(&clip).unwrap()).unwrap();
         assert_eq!(back, clip);
 
-        let ping = PingMsg { ts_ms: 1_700_000_000_123 };
+        let ping = PingMsg {
+            ts_ms: 1_700_000_000_123,
+        };
         let back: PingMsg = decode_json(&encode_json(&ping).unwrap()).unwrap();
         assert_eq!(back, ping);
 
@@ -897,7 +924,9 @@ mod tests {
         let back: PongMsg = decode_json(&encode_json(&pong).unwrap()).unwrap();
         assert_eq!(back, pong);
 
-        let bye = ByeMsg { reason: "用户主动断开".into() };
+        let bye = ByeMsg {
+            reason: "用户主动断开".into(),
+        };
         let back: ByeMsg = decode_json(&encode_json(&bye).unwrap()).unwrap();
         assert_eq!(back, bye);
         // reason 缺省为空串
@@ -914,7 +943,10 @@ mod tests {
         // 越界参数被规范化
         let bad = QualityMsg::new(0, 200, 5).sanitized();
         assert_eq!((bad.fps, bad.quality, bad.scale), (1, 95, 25));
-        assert_eq!(QualityMsg::new(200, 0, 0).sanitized(), QualityMsg::new(60, 10, 100));
+        assert_eq!(
+            QualityMsg::new(200, 0, 0).sanitized(),
+            QualityMsg::new(60, 10, 100)
+        );
     }
 
     #[test]
@@ -957,7 +989,10 @@ mod tests {
         assert!(back.relative_path.is_empty());
         assert!(back.fingerprint.is_empty());
         assert_eq!(back.effective_relative_path(), "a.txt");
-        assert_eq!(FileOffer::new(1, "x.bin", 9, false).effective_relative_path(), "x.bin");
+        assert_eq!(
+            FileOffer::new(1, "x.bin", 9, false).effective_relative_path(),
+            "x.bin"
+        );
 
         let accept = FileAccept {
             id: 7,
@@ -978,15 +1013,21 @@ mod tests {
             reason: Some("已有文件正在传输".into()),
             offset: 0,
         };
-        assert_eq!(decode_json::<FileAccept>(&encode_json(&reject).unwrap()).unwrap(), reject);
+        assert_eq!(
+            decode_json::<FileAccept>(&encode_json(&reject).unwrap()).unwrap(),
+            reject
+        );
 
         let done = FileDone { id: 7 };
-        assert_eq!(decode_json::<FileDone>(&encode_json(&done).unwrap()).unwrap(), done);
+        assert_eq!(
+            decode_json::<FileDone>(&encode_json(&done).unwrap()).unwrap(),
+            done
+        );
 
         let ok = FileResult {
             id: 7,
             ok: true,
-            path: Some(r"C:\Users\me\Downloads\RestDesk\年度报告.docx".into()),
+            path: Some(r"C:\Users\me\Downloads\RustDeskLocal\年度报告.docx".into()),
             reason: None,
         };
         let json = String::from_utf8(encode_json(&ok).unwrap()).unwrap();
@@ -1009,21 +1050,33 @@ mod tests {
         let payload = encode_file_chunk(0x0102_0304, b"hello");
         assert_eq!(payload.len(), FILE_CHUNK_HEADER_LEN + 5);
         assert_eq!(&payload[..4], &[1, 2, 3, 4]);
-        assert_eq!(decode_file_chunk(&payload).unwrap(), (0x0102_0304, &b"hello"[..]));
+        assert_eq!(
+            decode_file_chunk(&payload).unwrap(),
+            (0x0102_0304, &b"hello"[..])
+        );
 
         // 空数据块合法
         assert_eq!(decode_file_chunk(&[0, 0, 0, 9]).unwrap(), (9, &[][..]));
 
         // 头部不完整
         assert_eq!(decode_file_chunk(&[]), Err(ProtocolError::InvalidFileChunk));
-        assert_eq!(decode_file_chunk(&[0, 0, 0]), Err(ProtocolError::InvalidFileChunk));
+        assert_eq!(
+            decode_file_chunk(&[0, 0, 0]),
+            Err(ProtocolError::InvalidFileChunk)
+        );
 
         // 超过单块上限
         let big = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA + 1]);
-        assert_eq!(decode_file_chunk(&big), Err(ProtocolError::InvalidFileChunk));
+        assert_eq!(
+            decode_file_chunk(&big),
+            Err(ProtocolError::InvalidFileChunk)
+        );
         // 恰好等于上限可通过
         let max = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA]);
-        assert_eq!(decode_file_chunk(&max).unwrap().1.len(), MAX_FILE_CHUNK_DATA);
+        assert_eq!(
+            decode_file_chunk(&max).unwrap().1.len(),
+            MAX_FILE_CHUNK_DATA
+        );
     }
 
     #[test]
@@ -1053,7 +1106,10 @@ mod tests {
         assert_eq!((data.width, data.height, data.png), (1920, 1080, &png[..]));
         let owned = data.to_owned_image();
         assert_eq!(owned.png, png);
-        assert_eq!(decode_image_payload(&[]), Err(ProtocolError::InvalidImagePayload));
+        assert_eq!(
+            decode_image_payload(&[]),
+            Err(ProtocolError::InvalidImagePayload)
+        );
         assert_eq!(
             decode_image_payload(&encode_image_payload(0, 0, &[])),
             Err(ProtocolError::InvalidImagePayload)
@@ -1107,10 +1163,8 @@ mod tests {
             decode_json::<FilePullRequest>(&encode_json(&pull).unwrap()).unwrap(),
             pull
         );
-        let by_path: FilePullRequest = decode_json(
-            br#"{"id":2,"path":"C:/a.txt","offset":0}"#,
-        )
-        .unwrap();
+        let by_path: FilePullRequest =
+            decode_json(br#"{"id":2,"path":"C:/a.txt","offset":0}"#).unwrap();
         assert_eq!(by_path.path.as_deref(), Some("C:/a.txt"));
         assert_eq!(by_path.batch, 0);
         assert!(!by_path.to_clipboard);

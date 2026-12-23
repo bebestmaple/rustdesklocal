@@ -38,7 +38,13 @@ impl FrameCipher {
         let aad = [kind.as_u8()];
         let out = self
             .cipher
-            .encrypt(&nonce, Payload { msg: payload, aad: &aad })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: payload,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "帧加密失败"))?;
         self.counter = self
             .counter
@@ -53,7 +59,13 @@ impl FrameCipher {
         let aad = [kind.as_u8()];
         let out = self
             .cipher
-            .decrypt(&nonce, Payload { msg: payload, aad: &aad })
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: payload,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -80,7 +92,11 @@ mod tests {
         let plain = b"{\"secret\":\"hello\"}";
         let cipher = tx.seal(FrameKind::Input, plain).unwrap();
         assert_ne!(cipher, plain);
-        assert_eq!(cipher.len(), plain.len() + 16, "应附加 16 字节 Poly1305 标签");
+        assert_eq!(
+            cipher.len(),
+            plain.len() + 16,
+            "应附加 16 字节 Poly1305 标签"
+        );
         assert_eq!(tx.counter(), 1);
         let back = rx.open(FrameKind::Input, &cipher).unwrap();
         assert_eq!(back, plain);

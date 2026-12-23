@@ -137,7 +137,10 @@ mod tests {
     #[test]
     fn 内存剪贴板文件列表与文本互斥() {
         let mut cb = MemoryClipboard::new();
-        let files = vec![PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b c.pdf")];
+        let files = vec![
+            PathBuf::from(r"C:\tmp\a.txt"),
+            PathBuf::from(r"C:\tmp\b c.pdf"),
+        ];
 
         // 空列表写入应失败且不改变序列号
         assert!(!cb.set_files(&[]));

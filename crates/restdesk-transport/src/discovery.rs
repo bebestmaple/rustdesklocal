@@ -1,6 +1,6 @@
 //! 基于 UDP 广播的局域网设备发现。
 //!
-//! 每个 RestDesk 实例：
+//! 每个 RustDeskLocal 实例：
 //! 1. 绑定发现端口（默认 `21117/udp`），定时（默认 2 秒）向广播地址发送 `announce` 公告；
 //! 2. 监听同一端口收到的 `announce`，把其他设备记入 [`DeviceBook`]（按设备码去重）；
 //! 3. 收到 `query` 时立即向来源地址单播回复自己的公告，用于主控端快速刷新列表。
@@ -190,7 +190,11 @@ pub struct DiscoveryConfig {
 
 impl DiscoveryConfig {
     /// 使用默认端口与周期构造配置。
-    pub fn new(device_id: impl Into<String>, hostname: impl Into<String>, control_port: u16) -> Self {
+    pub fn new(
+        device_id: impl Into<String>,
+        hostname: impl Into<String>,
+        control_port: u16,
+    ) -> Self {
         Self {
             discovery_port: DEFAULT_DISCOVERY_PORT,
             device_id: device_id.into(),
@@ -284,7 +288,10 @@ impl DiscoveryHandle {
 
     /// 当前全部公告目标地址（副本）。
     pub fn targets(&self) -> Vec<SocketAddr> {
-        self.targets.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 更新“是否忙碌”状态，下次公告生效。
@@ -401,18 +408,11 @@ fn run_loop(
         // 1. 接收并处理到达的报文（读超时 50ms，保证停止信号及时响应）
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
-                handle_incoming(
-                    &buf[..n],
-                    src,
-                    &cfg,
-                    &book,
-                    &busy,
-                    &paused,
-                    &socket,
-                );
+                handle_incoming(&buf[..n], src, &cfg, &book, &busy, &paused, &socket);
             }
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            }
             Err(e) => {
                 log::debug!("发现服务接收报文出错: {e}");
             }
@@ -421,7 +421,8 @@ fn run_loop(
         // 2. 到时间则广播自身公告
         let due = last_announce.is_none_or(|t| t.elapsed() >= cfg.interval);
         if due {
-            let packet = cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
+            let packet =
+                cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
             if let Ok(data) = serde_json::to_vec(&packet) {
                 // 目标列表可在运行期通过 DiscoveryHandle::add_target 追加
                 let targets = targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -476,12 +477,18 @@ fn handle_incoming(
                 last_seen: Instant::now(),
             });
             if is_new {
-                log::info!("发现局域网设备: {} ({}) @ {}", a.hostname, a.device_id, src_ip);
+                log::info!(
+                    "发现局域网设备: {} ({}) @ {}",
+                    a.hostname,
+                    a.device_id,
+                    src_ip
+                );
             }
         }
         DiscoveryPacket::Query => {
             // 收到查询后立即单播回复自己的公告，主控端刷新更快
-            let reply = cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
+            let reply =
+                cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
             if let Ok(d) = serde_json::to_vec(&reply) {
                 let _ = socket.send_to(&d, src);
             }
@@ -604,7 +611,11 @@ mod tests {
         let q = DiscoveryPacket::Query;
         let data = serde_json::to_vec(&q).unwrap();
         assert_eq!(parse_packet(&data).unwrap(), DiscoveryPacket::Query);
-        assert!(String::from_utf8(data).unwrap().contains("\"kind\":\"query\""));
+        assert!(
+            String::from_utf8(data)
+                .unwrap()
+                .contains("\"kind\":\"query\"")
+        );
     }
 
     #[test]
@@ -685,7 +696,10 @@ mod tests {
     fn 设备地址与过期判断() {
         let now = Instant::now();
         let e = entry("111111111", "h", [192, 168, 1, 5], now);
-        assert_eq!(e.socket_addr(), "192.168.1.5:21118".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            e.socket_addr(),
+            "192.168.1.5:21118".parse::<SocketAddr>().unwrap()
+        );
         assert!(!e.is_expired(now, DEVICE_TIMEOUT));
         assert!(!e.is_expired(now + Duration::from_secs(6), DEVICE_TIMEOUT));
         assert!(e.is_expired(now + Duration::from_millis(6001), DEVICE_TIMEOUT));
@@ -702,12 +716,28 @@ mod tests {
         ];
         for (ip, mask, expected) in cases {
             let got = subnet_broadcast(ip.parse().unwrap(), mask.parse().unwrap());
-            assert_eq!(got.map(|b| b.to_string()), expected.map(String::from), "{ip}/{mask}");
+            assert_eq!(
+                got.map(|b| b.to_string()),
+                expected.map(String::from),
+                "{ip}/{mask}"
+            );
         }
         // 非法掩码
-        assert_eq!(subnet_broadcast("10.0.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap()), None);
-        assert_eq!(subnet_broadcast("10.0.0.1".parse().unwrap(), "255.0.255.0".parse().unwrap()), None);
-        assert_eq!(subnet_broadcast("10.0.0.1".parse().unwrap(), "255.0.255.255".parse().unwrap()), None);
+        assert_eq!(
+            subnet_broadcast("10.0.0.1".parse().unwrap(), "0.0.0.0".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            subnet_broadcast("10.0.0.1".parse().unwrap(), "255.0.255.0".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            subnet_broadcast(
+                "10.0.0.1".parse().unwrap(),
+                "255.0.255.255".parse().unwrap()
+            ),
+            None
+        );
     }
 
     #[test]
@@ -716,7 +746,10 @@ mod tests {
         cfg.enable_broadcast = false;
         cfg.extra_targets = vec!["127.0.0.1:40000".parse().unwrap()];
         assert_eq!(cfg.discovery_port, DEFAULT_DISCOVERY_PORT);
-        assert_eq!(cfg.targets(), vec!["127.0.0.1:40000".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            cfg.targets(),
+            vec!["127.0.0.1:40000".parse::<SocketAddr>().unwrap()]
+        );
         // 重复目标去重
         cfg.extra_targets.push("127.0.0.1:40000".parse().unwrap());
         assert_eq!(cfg.targets().len(), 1);
@@ -843,7 +876,10 @@ mod tests {
         cfg2.extra_targets = vec![self_addr, port_placeholder];
         let h2 = start_discovery(cfg2).unwrap();
         thread::sleep(Duration::from_millis(200));
-        assert!(h2.book().get("555555555").is_none(), "不应把自己的公告记入设备簿");
+        assert!(
+            h2.book().get("555555555").is_none(),
+            "不应把自己的公告记入设备簿"
+        );
         drop(h);
         drop(h2);
     }

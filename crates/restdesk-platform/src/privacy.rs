@@ -118,7 +118,9 @@ mod win {
     use std::time::Duration;
 
     use restdesk_protocol::PrivacyMode;
-    use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW,
         DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
@@ -134,7 +136,7 @@ mod win {
         MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
         SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
         SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+        UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE,
         WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT, WM_QUIT, WM_SYSKEYDOWN,
         WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -145,8 +147,8 @@ mod win {
     use crate::windows::INJECT_EXTRA_INFO;
 
     const WINDOW_CLASS: &str = "RestDeskPrivacyOverlay";
-    const WINDOW_TITLE: &str = "RestDesk 隐私屏";
-    const TITLE_TEXT: &str = "RestDesk 隐私屏已开启";
+    const WINDOW_TITLE: &str = "RustDeskLocal 隐私屏";
+    const TITLE_TEXT: &str = "RustDeskLocal 隐私屏已开启";
     const SUBTITLE_TEXT: &str = "远程会话进行中，本机屏幕已遮蔽；远端关闭隐私屏或断开后自动恢复";
     const LOCK_SUBTITLE_TEXT: &str = "本机键鼠已锁定，按 Ctrl+P 可退出隐私屏；远端控制不受影响";
 
@@ -362,8 +364,11 @@ mod win {
             RegisterClassW(&wc);
 
             let title = wide(WINDOW_TITLE);
-            let ex_style =
-                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let ex_style = WS_EX_TOPMOST
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE;
             let mut created: Vec<isize> = Vec::new();
             REMAINING_OVERLAYS.store(0, Ordering::SeqCst);
             for (x, y, w, h) in &viewport {
@@ -398,14 +403,17 @@ mod win {
                         DestroyWindow(*old as HWND);
                     }
                     let _ = tx.send(Err(
-                        "当前系统不支持隐私屏（需要 Windows 10 2004 及以上）".into(),
+                        "当前系统不支持隐私屏（需要 Windows 10 2004 及以上）".into()
                     ));
                     return;
                 }
                 created.push(hwnd as isize);
                 REMAINING_OVERLAYS.fetch_add(1, Ordering::SeqCst);
             }
-            ShowWindow(created.first().copied().unwrap_or(0) as HWND, SW_SHOWNOACTIVATE);
+            ShowWindow(
+                created.first().copied().unwrap_or(0) as HWND,
+                SW_SHOWNOACTIVATE,
+            );
             for hwnd in created.iter().skip(1) {
                 ShowWindow(*hwnd as HWND, SW_SHOWNOACTIVATE);
             }
@@ -489,7 +497,11 @@ mod win {
     }
 
     /// 低级鼠标钩子：吞掉本机鼠标事件；放行带远程注入标记的事件。
-    unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn mouse_hook_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         if code < 0 {
             return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
         }

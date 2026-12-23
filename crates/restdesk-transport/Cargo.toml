@@ -3,7 +3,7 @@ name = "restdesk-transport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RestDesk 公共传输层：TCP 长度前缀分帧读写、UDP 局域网广播发现"
+description = "RustDeskLocal 公共传输层：TCP 长度前缀分帧读写、UDP 局域网广播发现"
 
 [dependencies]
 restdesk-protocol.workspace = true

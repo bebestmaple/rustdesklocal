@@ -88,7 +88,8 @@ pub fn pick_files() -> Vec<PathBuf> {
 pub fn pick_folder() -> Vec<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+        SHGetPathFromIDListW,
     };
 
     // 显示名缓冲：max_path * 4 个宽字符足够长路径显示

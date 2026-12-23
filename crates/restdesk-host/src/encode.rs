@@ -20,7 +20,10 @@ impl fmt::Display for EncodeError {
         match self {
             Self::Jpeg(msg) => write!(f, "JPEG 编码失败: {msg}"),
             Self::DimensionMismatch { expected, actual } => {
-                write!(f, "RGB 缓冲长度不匹配: 期望 {expected} 字节，实际 {actual} 字节")
+                write!(
+                    f,
+                    "RGB 缓冲长度不匹配: 期望 {expected} 字节，实际 {actual} 字节"
+                )
             }
             Self::ZeroDimension => write!(f, "图像宽高不能为 0"),
         }

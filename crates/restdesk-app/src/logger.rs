@@ -40,7 +40,9 @@ impl FileLogger {
     /// 把一行已格式化的日志写入文件（超过阈值先轮转）并回显到标准错误。
     fn write_line(&self, line: &str) {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let need_rotate = fs::metadata(&self.path).map(|m| m.len() > MAX_LOG_SIZE).unwrap_or(false);
+        let need_rotate = fs::metadata(&self.path)
+            .map(|m| m.len() > MAX_LOG_SIZE)
+            .unwrap_or(false);
         if need_rotate {
             *guard = None;
             rotate(&self.path);
@@ -184,7 +186,10 @@ mod tests {
 
         rotate(&path);
         assert!(!path.exists(), "当前日志应被移走");
-        assert_eq!(fs::read_to_string(backup_path(&path, 1)).unwrap(), "current");
+        assert_eq!(
+            fs::read_to_string(backup_path(&path, 1)).unwrap(),
+            "current"
+        );
         assert_eq!(fs::read_to_string(backup_path(&path, 2)).unwrap(), "one");
         // 超过 MAX_BACKUPS 的最旧文件被删除
         assert!(!backup_path(&path, 3).exists());
@@ -221,7 +226,8 @@ mod tests {
 
     #[test]
     fn 超过大小阈值的日志文件写入前会自动轮转() {
-        let dir = std::env::temp_dir().join(format!("restdesk-logger-rotate-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("restdesk-logger-rotate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("restdesk.log");

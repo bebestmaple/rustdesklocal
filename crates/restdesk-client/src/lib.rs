@@ -1,4 +1,4 @@
-//! RestDesk 主控端 crate。
+//! RustDeskLocal 主控端 crate。
 //!
 //! [`session`] 模块实现与被控端的连接、挑战响应认证、后台收帧线程与输入/剪贴板/隐私屏/文件发送。
 

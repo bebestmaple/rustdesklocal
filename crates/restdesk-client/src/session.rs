@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
+use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
@@ -26,8 +28,6 @@ use restdesk_protocol::message::{
     decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
     encode_image_payload, encode_json,
 };
-use restdesk_protocol::EncryptionMode;
-use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_transport::Conn;
 
 /// 心跳探测间隔（读取超时即触发一次 Ping）。
@@ -62,7 +62,7 @@ pub enum ConnectError {
     Timeout,
     /// 被控端拒绝认证（密码错误、忙碌、暂停、加密要求不一致等）
     Auth(AuthFail),
-    /// 协议错误（对端不是 RestDesk 或版本不兼容）
+    /// 协议错误（对端不是 RustDeskLocal 或版本不兼容）
     Protocol(String),
 }
 
@@ -113,7 +113,11 @@ pub struct ConnectOptions {
 
 impl ConnectOptions {
     /// 使用默认超时构造连接参数。
-    pub fn new(addr: SocketAddr, password: impl Into<String>, client_name: impl Into<String>) -> Self {
+    pub fn new(
+        addr: SocketAddr,
+        password: impl Into<String>,
+        client_name: impl Into<String>,
+    ) -> Self {
         Self {
             addr,
             password: password.into(),
@@ -177,7 +181,12 @@ impl FileTransferUpdate {
     }
 
     /// 上传成功。
-    pub fn success(id: u32, name: impl Into<String>, total: u64, remote_path: Option<String>) -> Self {
+    pub fn success(
+        id: u32,
+        name: impl Into<String>,
+        total: u64,
+        remote_path: Option<String>,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -193,7 +202,13 @@ impl FileTransferUpdate {
     }
 
     /// 上传失败。
-    pub fn failed(id: u32, name: impl Into<String>, transferred: u64, total: u64, error: impl Into<String>) -> Self {
+    pub fn failed(
+        id: u32,
+        name: impl Into<String>,
+        transferred: u64,
+        total: u64,
+        error: impl Into<String>,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -209,7 +224,12 @@ impl FileTransferUpdate {
     }
 
     /// 下载中的进度更新。
-    pub fn download_progress(id: u32, name: impl Into<String>, transferred: u64, total: u64) -> Self {
+    pub fn download_progress(
+        id: u32,
+        name: impl Into<String>,
+        transferred: u64,
+        total: u64,
+    ) -> Self {
         Self {
             direction: TransferDirection::Download,
             ..Self::progress(id, name, transferred, total)
@@ -217,7 +237,12 @@ impl FileTransferUpdate {
     }
 
     /// 下载成功。
-    pub fn download_success(id: u32, name: impl Into<String>, total: u64, local_path: PathBuf) -> Self {
+    pub fn download_success(
+        id: u32,
+        name: impl Into<String>,
+        total: u64,
+        local_path: PathBuf,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -233,7 +258,13 @@ impl FileTransferUpdate {
     }
 
     /// 下载失败。
-    pub fn download_failed(id: u32, name: impl Into<String>, transferred: u64, total: u64, error: impl Into<String>) -> Self {
+    pub fn download_failed(
+        id: u32,
+        name: impl Into<String>,
+        transferred: u64,
+        total: u64,
+        error: impl Into<String>,
+    ) -> Self {
         Self {
             direction: TransferDirection::Download,
             ..Self::failed(id, name, transferred, total, error)
@@ -356,11 +387,13 @@ impl ClientSession {
             FrameKind::AuthResult => {
                 let result: AuthResult =
                     decode_json(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?;
-                return Err(ConnectError::Auth(result.reason.unwrap_or(AuthFail::BadPassword)));
+                return Err(ConnectError::Auth(
+                    result.reason.unwrap_or(AuthFail::BadPassword),
+                ));
             }
             other => {
                 return Err(ConnectError::Protocol(format!(
-                    "握手首帧类型异常: {other:?}，对端可能不是 RestDesk"
+                    "握手首帧类型异常: {other:?}，对端可能不是 RustDeskLocal"
                 )));
             }
         };
@@ -382,7 +415,8 @@ impl ClientSession {
             client_nonce: client_nonce.clone(),
             encryption: options.encryption,
         };
-        let request_payload = encode_json(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
+        let request_payload =
+            encode_json(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
         conn.write_frame(FrameKind::Auth, &request_payload)?;
 
         // ---- 3. 读取认证结果 ----
@@ -395,7 +429,9 @@ impl ClientSession {
         let result: AuthResult =
             decode_json(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?;
         if !result.ok {
-            return Err(ConnectError::Auth(result.reason.unwrap_or(AuthFail::BadPassword)));
+            return Err(ConnectError::Auth(
+                result.reason.unwrap_or(AuthFail::BadPassword),
+            ));
         }
         let info = result
             .info
@@ -410,7 +446,8 @@ impl ClientSession {
         // ---- 4. 按协商结果设置双向密钥并启动后台读线程 ----
         let mut writer_conn = conn.try_clone()?;
         if encrypted {
-            let (c2h, h2c) = derive_session_keys(&options.password, &challenge.nonce, &client_nonce);
+            let (c2h, h2c) =
+                derive_session_keys(&options.password, &challenge.nonce, &client_nonce);
             writer_conn.set_send_cipher(&c2h);
             conn.set_recv_cipher(&h2c);
         }
@@ -421,7 +458,8 @@ impl ClientSession {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let events_tx = tx.clone();
-        let file_waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let file_waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let thread_writer = Arc::clone(&writer);
@@ -484,7 +522,9 @@ impl ClientSession {
 
     /// 发送剪贴板文本到被控端（写入被控端系统剪贴板）。
     pub fn send_clipboard(&self, text: &str) -> Result<(), String> {
-        let msg = ClipboardMsg { text: text.to_string() };
+        let msg = ClipboardMsg {
+            text: text.to_string(),
+        };
         let payload = encode_json(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Clipboard, &payload).map_err(|e| e.to_string())
     }
@@ -513,7 +553,12 @@ impl ClientSession {
 
     /// 请求开启或关闭被控端隐私屏（可同时锁定被控端本机键鼠）。
     /// 被控端会通过 [`ClientEvent::Privacy`] 与 [`ClientEvent::PrivacyState`] 回发实际生效状态。
-    pub fn send_privacy(&self, enabled: bool, lock_input: bool, mode: PrivacyMode) -> Result<(), String> {
+    pub fn send_privacy(
+        &self,
+        enabled: bool,
+        lock_input: bool,
+        mode: PrivacyMode,
+    ) -> Result<(), String> {
         let payload = encode_json(&PrivacyMsg::request(enabled, lock_input, mode))
             .map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Privacy, &payload).map_err(|e| e.to_string())
@@ -578,7 +623,14 @@ impl ClientSession {
             .name("restdesk-client-file".to_string())
             .spawn(move || {
                 file_send_loop(
-                    writer, events_tx, waiters, receivers, stop, cancelled, jobs, to_clipboard,
+                    writer,
+                    events_tx,
+                    waiters,
+                    receivers,
+                    stop,
+                    cancelled,
+                    jobs,
+                    to_clipboard,
                 )
             });
         if let Err(e) = spawned {
@@ -635,7 +687,9 @@ impl ClientSession {
         let spawned = thread::Builder::new()
             .name(format!("restdesk-client-download-{id}"))
             .spawn(move || {
-                download_loop(writer, tx, waiters, stop, cancelled, id, req, ev_rx, save_dir);
+                download_loop(
+                    writer, tx, waiters, stop, cancelled, id, req, ev_rx, save_dir,
+                );
             });
         if let Err(e) = spawned {
             lock_download_waiters(&self.download_waiters).remove(&id);
@@ -697,14 +751,22 @@ fn lock_download_waiters(
 }
 
 /// 读线程收到 FileAccept / FileResult 后，把回复转交给正在发送该文件的后台线程。
-fn dispatch_file_reply(waiters: &Mutex<HashMap<u32, Sender<FileReply>>>, id: u32, reply: FileReply) {
+fn dispatch_file_reply(
+    waiters: &Mutex<HashMap<u32, Sender<FileReply>>>,
+    id: u32,
+    reply: FileReply,
+) {
     if let Some(tx) = lock_waiters(waiters).get(&id) {
         let _ = tx.send(reply);
     }
 }
 
 /// 读线程收到下载相关帧后，把事件转交给对应下载线程；返回是否找到等待者。
-fn dispatch_download(waiters: &Mutex<HashMap<u32, Sender<DownloadEvent>>>, id: u32, ev: DownloadEvent) -> bool {
+fn dispatch_download(
+    waiters: &Mutex<HashMap<u32, Sender<DownloadEvent>>>,
+    id: u32,
+    ev: DownloadEvent,
+) -> bool {
     if let Some(tx) = lock_download_waiters(waiters).get(&id) {
         let _ = tx.send(ev);
         true
@@ -747,7 +809,9 @@ fn expand_send_path(
     next_id: &AtomicU32,
 ) -> Result<(), String> {
     if jobs.len() >= MAX_SEND_JOBS {
-        return Err(format!("待发送的文件/目录超过 {MAX_SEND_JOBS} 项，请分批发送"));
+        return Err(format!(
+            "待发送的文件/目录超过 {MAX_SEND_JOBS} 项，请分批发送"
+        ));
     }
     if depth > MAX_RELATIVE_DEPTH {
         return Err(format!("目录层级过深: {}", path.display()));
@@ -895,7 +959,8 @@ fn send_one_file(
         fingerprint: job.fingerprint.clone(),
     };
     let payload = encode_json(&offer).map_err(|e| (0, format!("编码文件信息失败: {e}")))?;
-    write_locked(writer, FrameKind::FileOffer, &payload).map_err(|e| (0, format!("发送文件信息失败: {e}")))?;
+    write_locked(writer, FrameKind::FileOffer, &payload)
+        .map_err(|e| (0, format!("发送文件信息失败: {e}")))?;
     let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::progress(
         job.id,
         job.name.clone(),
@@ -905,28 +970,57 @@ fn send_one_file(
 
     // 2. 等待被控端接受（含断点续传偏移）
     let offset = match wait_file_reply(rx, FILE_ACCEPT_TIMEOUT) {
-        Ok(FileReply::Accept { accepted: true, offset, .. }) => offset,
-        Ok(FileReply::Accept { accepted: false, reason, .. }) => {
-            return Err((0, reason.unwrap_or_else(|| "被控端拒绝接收文件".to_string())));
+        Ok(FileReply::Accept {
+            accepted: true,
+            offset,
+            ..
+        }) => offset,
+        Ok(FileReply::Accept {
+            accepted: false,
+            reason,
+            ..
+        }) => {
+            return Err((
+                0,
+                reason.unwrap_or_else(|| "被控端拒绝接收文件".to_string()),
+            ));
         }
         Ok(FileReply::Result { .. }) => return Err((0, "被控端返回了意外的响应".to_string())),
         Err(e) => {
-            return Err((0, if is_cancelled(cancelled, job.id) { "已取消".into() } else { e }));
+            return Err((
+                0,
+                if is_cancelled(cancelled, job.id) {
+                    "已取消".into()
+                } else {
+                    e
+                },
+            ));
         }
     };
 
     // 目录条目没有数据块，直接发送完成通知
     if job.is_dir {
-        let done = encode_json(&FileDone { id: job.id }).map_err(|e| (0, format!("编码完成消息失败: {e}")))?;
-        write_locked(writer, FrameKind::FileDone, &done).map_err(|e| (0, format!("发送完成消息失败: {e}")))?;
+        let done = encode_json(&FileDone { id: job.id })
+            .map_err(|e| (0, format!("编码完成消息失败: {e}")))?;
+        write_locked(writer, FrameKind::FileDone, &done)
+            .map_err(|e| (0, format!("发送完成消息失败: {e}")))?;
         return match wait_file_reply(rx, FILE_RESULT_TIMEOUT) {
             Ok(FileReply::Result { ok: true, path, .. }) => Ok(path),
-            Ok(FileReply::Result { ok: false, reason, .. }) => Err((
+            Ok(FileReply::Result {
+                ok: false, reason, ..
+            }) => Err((
                 0,
                 reason.unwrap_or_else(|| "被控端创建目录失败".to_string()),
             )),
             Ok(FileReply::Accept { .. }) => Err((0, "被控端返回了意外的响应".to_string())),
-            Err(e) => Err((0, if is_cancelled(cancelled, job.id) { "已取消".into() } else { e })),
+            Err(e) => Err((
+                0,
+                if is_cancelled(cancelled, job.id) {
+                    "已取消".into()
+                } else {
+                    e
+                },
+            )),
         };
     }
 
@@ -986,18 +1080,26 @@ fn send_one_file(
     if is_cancelled(cancelled, job.id) {
         return Err((transferred, "已取消".to_string()));
     }
-    let done = encode_json(&FileDone { id: job.id }).map_err(|e| (transferred, format!("编码完成消息失败: {e}")))?;
-    write_locked(writer, FrameKind::FileDone, &done).map_err(|e| (transferred, format!("发送完成消息失败: {e}")))?;
+    let done = encode_json(&FileDone { id: job.id })
+        .map_err(|e| (transferred, format!("编码完成消息失败: {e}")))?;
+    write_locked(writer, FrameKind::FileDone, &done)
+        .map_err(|e| (transferred, format!("发送完成消息失败: {e}")))?;
     match wait_file_reply(rx, FILE_RESULT_TIMEOUT) {
         Ok(FileReply::Result { ok: true, path, .. }) => Ok(path),
-        Ok(FileReply::Result { ok: false, reason, .. }) => Err((
+        Ok(FileReply::Result {
+            ok: false, reason, ..
+        }) => Err((
             transferred,
             reason.unwrap_or_else(|| "被控端保存文件失败".to_string()),
         )),
         Ok(FileReply::Accept { .. }) => Err((transferred, "被控端返回了意外的响应".to_string())),
         Err(e) => Err((
             transferred,
-            if is_cancelled(cancelled, job.id) { "已取消".into() } else { e },
+            if is_cancelled(cancelled, job.id) {
+                "已取消".into()
+            } else {
+                e
+            },
         )),
     }
 }
@@ -1025,7 +1127,8 @@ fn download_loop(
     let mut total = 0u64;
     let result: Result<(PathBuf, u64), (u64, String)> = (|| {
         // 1. 若保存目录已有同名的 .part，按已有长度请求续传
-        let clean_guess = sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
+        let clean_guess =
+            sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
         let final_guess = unique_path(&save_dir, &clean_guess);
         let mut guess_part = final_guess.as_os_str().to_os_string();
         guess_part.push(".part");
@@ -1037,15 +1140,30 @@ fn download_loop(
 
         // 2. 等待 DownloadStart
         let (name, size, offset) = match rx.recv_timeout(FILE_ACCEPT_TIMEOUT) {
-            Ok(DownloadEvent::Start { ok: true, name, size, offset, .. }) => (name, size, offset),
-            Ok(DownloadEvent::Start { ok: false, reason, .. }) => {
+            Ok(DownloadEvent::Start {
+                ok: true,
+                name,
+                size,
+                offset,
+                ..
+            }) => (name, size, offset),
+            Ok(DownloadEvent::Start {
+                ok: false, reason, ..
+            }) => {
                 return Err((0, reason.unwrap_or_else(|| "被控端拒绝下载".to_string())));
             }
             Ok(DownloadEvent::Failed(e)) => return Err((0, e)),
             Ok(_) => return Err((0, "被控端返回了意外的响应".to_string())),
             Err(RecvTimeoutError::Timeout) => return Err((0, "等待被控端响应超时".to_string())),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err((0, if is_cancelled(&cancelled, id) { "已取消".into() } else { "会话已断开".into() }));
+                return Err((
+                    0,
+                    if is_cancelled(&cancelled, id) {
+                        "已取消".into()
+                    } else {
+                        "会话已断开".into()
+                    },
+                ));
             }
         };
         if !name.is_empty() {
@@ -1077,7 +1195,8 @@ fn download_loop(
                 .write(true)
                 .open(&part_path)
                 .map_err(|e| (0, format!("打开临时文件失败: {e}")))?;
-            f.set_len(offset).map_err(|e| (0, format!("截断续传文件失败: {e}")))?;
+            f.set_len(offset)
+                .map_err(|e| (0, format!("截断续传文件失败: {e}")))?;
             f.seek(SeekFrom::Start(offset))
                 .map_err(|e| (0, format!("定位续传偏移失败: {e}")))?;
             f
@@ -1085,12 +1204,9 @@ fn download_loop(
             File::create(&part_path).map_err(|e| (0, format!("创建临时文件失败: {e}")))?
         };
         transferred = offset;
-        let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_progress(
-            id,
-            display_name.clone(),
-            transferred,
-            total,
-        )));
+        let _ = tx.send(ClientEvent::FileTransfer(
+            FileTransferUpdate::download_progress(id, display_name.clone(), transferred, total),
+        ));
 
         // 4. 循环接收数据块并写入
         let mut last_report = transferred;
@@ -1106,16 +1222,19 @@ fn download_loop(
                     if transferred.saturating_add(data.len() as u64) > total {
                         return Err((transferred, "下载数据超出声明大小".to_string()));
                     }
-                    file.write_all(&data).map_err(|e| (transferred, format!("写入文件失败: {e}")))?;
+                    file.write_all(&data)
+                        .map_err(|e| (transferred, format!("写入文件失败: {e}")))?;
                     transferred += data.len() as u64;
                     if transferred - last_report >= FILE_PROGRESS_STEP {
                         last_report = transferred;
-                        let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_progress(
-                            id,
-                            display_name.clone(),
-                            transferred,
-                            total,
-                        )));
+                        let _ = tx.send(ClientEvent::FileTransfer(
+                            FileTransferUpdate::download_progress(
+                                id,
+                                display_name.clone(),
+                                transferred,
+                                total,
+                            ),
+                        ));
                     }
                 }
                 Ok(DownloadEvent::Done) => break,
@@ -1127,7 +1246,11 @@ fn download_loop(
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err((
                         transferred,
-                        if is_cancelled(&cancelled, id) { "已取消".into() } else { "会话已断开".into() },
+                        if is_cancelled(&cancelled, id) {
+                            "已取消".into()
+                        } else {
+                            "会话已断开".into()
+                        },
                     ));
                 }
             }
@@ -1143,7 +1266,9 @@ fn download_loop(
         // 5. 完成后改名（若期间出现同名文件则重新避让）
         let mut dest = final_path;
         if dest.exists() {
-            if let (Some(parent), Some(name)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str())) {
+            if let (Some(parent), Some(name)) =
+                (dest.parent(), dest.file_name().and_then(|s| s.to_str()))
+            {
                 dest = unique_path(parent, name);
             }
         }
@@ -1162,9 +1287,9 @@ fn download_loop(
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or(display_name);
-            let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_success(
-                id, name, size, path,
-            )));
+            let _ = tx.send(ClientEvent::FileTransfer(
+                FileTransferUpdate::download_success(id, name, size, path),
+            ));
         }
         Err((done, err)) => {
             // 删除未完成的 .part（取消/失败均清理，避免残留）
@@ -1178,13 +1303,9 @@ fn download_loop(
                     let _ = fs::remove_file(PathBuf::from(p));
                 }
             }
-            let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::download_failed(
-                id,
-                display_name,
-                done,
-                total,
-                err,
-            )));
+            let _ = tx.send(ClientEvent::FileTransfer(
+                FileTransferUpdate::download_failed(id, display_name, done, total, err),
+            ));
         }
     }
     log::debug!("下载线程已退出（id={id}）");
@@ -1310,7 +1431,11 @@ fn reader_loop(
                                         ),
                                     );
                                 } else {
-                                    dispatch_download(&download_waiters, msg.id, DownloadEvent::Done);
+                                    dispatch_download(
+                                        &download_waiters,
+                                        msg.id,
+                                        DownloadEvent::Done,
+                                    );
                                 }
                             }
                         }
@@ -1332,7 +1457,11 @@ fn reader_loop(
                     }
                     FrameKind::FileChunk => match decode_file_chunk(&payload) {
                         Ok((id, data)) => {
-                            dispatch_download(&download_waiters, id, DownloadEvent::Chunk(data.to_vec()));
+                            dispatch_download(
+                                &download_waiters,
+                                id,
+                                DownloadEvent::Chunk(data.to_vec()),
+                            );
                         }
                         Err(e) => log::debug!("收到非法的下载文件块: {e}"),
                     },
@@ -1428,8 +1557,16 @@ mod tests {
             assert_eq!(format!("{c}"), msg);
             let _: &dyn std::error::Error = c;
         }
-        assert!(ConnectError::Auth(AuthFail::Busy).zh_message().contains("其他主控端"));
-        assert!(ConnectError::Auth(AuthFail::EncryptionMismatch).zh_message().contains("加密"));
+        assert!(
+            ConnectError::Auth(AuthFail::Busy)
+                .zh_message()
+                .contains("其他主控端")
+        );
+        assert!(
+            ConnectError::Auth(AuthFail::EncryptionMismatch)
+                .zh_message()
+                .contains("加密")
+        );
         assert!(ConnectError::Timeout.zh_message().contains("超时"));
     }
 
@@ -1463,13 +1600,19 @@ mod tests {
             Ok(_) => panic!("不应连接到未监听的端口"),
             Err(e) => e,
         };
-        assert!(matches!(err, ConnectError::Io(_) | ConnectError::Timeout), "{err:?}");
+        assert!(
+            matches!(err, ConnectError::Io(_) | ConnectError::Timeout),
+            "{err:?}"
+        );
     }
 
     #[test]
     fn 文件传输更新构造与完成状态() {
         let p = FileTransferUpdate::progress(3, "a.bin", 10, 100);
-        assert_eq!((p.id, p.transferred, p.total, p.finished, p.ok), (3, 10, 100, false, false));
+        assert_eq!(
+            (p.id, p.transferred, p.total, p.finished, p.ok),
+            (3, 10, 100, false, false)
+        );
         assert_eq!(p.direction, TransferDirection::Upload);
         assert!(p.error.is_none());
         assert!(p.remote_path.is_none());
@@ -1491,7 +1634,8 @@ mod tests {
         let dp = FileTransferUpdate::download_progress(4, "b.bin", 5, 50);
         assert_eq!(dp.direction, TransferDirection::Download);
         assert!(!dp.finished && !dp.ok);
-        let ds = FileTransferUpdate::download_success(4, "b.bin", 50, PathBuf::from(r"D:\dl\b.bin"));
+        let ds =
+            FileTransferUpdate::download_success(4, "b.bin", 50, PathBuf::from(r"D:\dl\b.bin"));
         assert_eq!(ds.direction, TransferDirection::Download);
         assert!(ds.finished && ds.ok);
         assert_eq!(ds.local_path.as_deref(), Some(Path::new(r"D:\dl\b.bin")));
@@ -1516,7 +1660,11 @@ mod tests {
         })
         .unwrap();
         match wait_file_reply(&rx, Duration::from_millis(200)) {
-            Ok(FileReply::Accept { accepted: true, offset, .. }) => assert_eq!(offset, 7),
+            Ok(FileReply::Accept {
+                accepted: true,
+                offset,
+                ..
+            }) => assert_eq!(offset, 7),
             other => panic!("意外回复: {other:?}"),
         }
         // 通道无消息：超时
@@ -1533,11 +1681,20 @@ mod tests {
 
     #[test]
     fn 等待表分发回复给对应发送线程() {
-        let waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = mpsc::channel();
         lock_waiters(&waiters).insert(9, tx);
         // 未登记的编号不会 panic
-        dispatch_file_reply(&waiters, 100, FileReply::Accept { accepted: false, reason: None, offset: 0 });
+        dispatch_file_reply(
+            &waiters,
+            100,
+            FileReply::Accept {
+                accepted: false,
+                reason: None,
+                offset: 0,
+            },
+        );
         dispatch_file_reply(
             &waiters,
             9,
@@ -1556,16 +1713,29 @@ mod tests {
         }
         // 取出后再次分发不会 panic 且无接收者
         lock_waiters(&waiters).remove(&9);
-        dispatch_file_reply(&waiters, 9, FileReply::Accept { accepted: true, reason: None, offset: 0 });
+        dispatch_file_reply(
+            &waiters,
+            9,
+            FileReply::Accept {
+                accepted: true,
+                reason: None,
+                offset: 0,
+            },
+        );
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn 下载事件分发只在存在等待者时返回真() {
-        let waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = mpsc::channel();
         lock_download_waiters(&waiters).insert(5, tx);
-        assert!(dispatch_download(&waiters, 5, DownloadEvent::Chunk(vec![1, 2, 3])));
+        assert!(dispatch_download(
+            &waiters,
+            5,
+            DownloadEvent::Chunk(vec![1, 2, 3])
+        ));
         assert!(!dispatch_download(&waiters, 6, DownloadEvent::Done));
         match rx.try_recv().unwrap() {
             DownloadEvent::Chunk(d) => assert_eq!(d, vec![1, 2, 3]),
@@ -1601,9 +1771,16 @@ mod tests {
                 "top.bin"
             ]
         );
-        let dirs: Vec<_> = jobs.iter().filter(|j| j.is_dir).map(|j| j.relative_path.as_str()).collect();
+        let dirs: Vec<_> = jobs
+            .iter()
+            .filter(|j| j.is_dir)
+            .map(|j| j.relative_path.as_str())
+            .collect();
         assert_eq!(dirs, vec!["folder", "folder/empty", "folder/sub"]);
-        let file_job = jobs.iter().find(|j| j.relative_path == "folder/sub/b.txt").unwrap();
+        let file_job = jobs
+            .iter()
+            .find(|j| j.relative_path == "folder/sub/b.txt")
+            .unwrap();
         assert_eq!(file_job.name, "b.txt");
         assert_eq!(file_job.size, 6);
         assert!(!file_job.fingerprint.is_empty());
@@ -1614,7 +1791,16 @@ mod tests {
         assert!(expand_send_path(&dir.join("missing"), "missing", 0, &mut bad, &next).is_err());
         // 超过层级限制报错
         let mut deep = Vec::new();
-        assert!(expand_send_path(&dir.join("folder"), "folder", MAX_RELATIVE_DEPTH + 1, &mut deep, &next).is_err());
+        assert!(
+            expand_send_path(
+                &dir.join("folder"),
+                "folder",
+                MAX_RELATIVE_DEPTH + 1,
+                &mut deep,
+                &next
+            )
+            .is_err()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

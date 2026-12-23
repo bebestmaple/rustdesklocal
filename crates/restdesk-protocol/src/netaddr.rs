@@ -1,4 +1,4 @@
-//! 局域网地址判断：RestDesk 仅允许私有/链路本地/回环地址之间建立连接。
+//! 局域网地址判断：RustDeskLocal 仅允许私有/链路本地/回环地址之间建立连接。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

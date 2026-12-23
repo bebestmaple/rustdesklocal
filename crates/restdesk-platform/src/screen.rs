@@ -38,7 +38,12 @@ impl ScreenFrame {
 /// 将 32 位 BGRA 像素缓冲（每像素 4 字节，B,G,R,A/X 顺序）转换为紧凑 RGB24。
 ///
 /// `width * height * 4` 必须不超过 `src.len()`。
-pub fn bgra_to_rgb(src: &[u8], width: usize, height: usize, dst: &mut Vec<u8>) -> Result<(), PlatformError> {
+pub fn bgra_to_rgb(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), PlatformError> {
     let need = width
         .checked_mul(height)
         .and_then(|n| n.checked_mul(4))

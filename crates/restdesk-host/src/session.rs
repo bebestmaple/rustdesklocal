@@ -237,7 +237,11 @@ pub fn handle_connection(
         }
     }
     displays.sort_by_key(|d| (d.origin_x, d.origin_y, d.index));
-    let Some(cur_display) = displays.iter().find(|d| d.primary).or_else(|| displays.first()).cloned()
+    let Some(cur_display) = displays
+        .iter()
+        .find(|d| d.primary)
+        .or_else(|| displays.first())
+        .cloned()
     else {
         log::error!("没有可用的显示器");
         reject(&mut conn, AuthFail::Internal);
@@ -329,19 +333,22 @@ pub fn handle_connection(
         )
     };
     let last_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_text));
-    let last_image: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(
-        initial_image.as_deref().map(content_hash),
-    ));
-    let last_files_sig: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(if initial_files.is_empty() {
-        None
-    } else {
-        Some(files_signature(&initial_files))
-    }));
+    let last_image: Arc<Mutex<Option<u64>>> =
+        Arc::new(Mutex::new(initial_image.as_deref().map(content_hash)));
+    let last_files_sig: Arc<Mutex<Option<u64>>> =
+        Arc::new(Mutex::new(if initial_files.is_empty() {
+            None
+        } else {
+            Some(files_signature(&initial_files))
+        }));
     let remote_batches: Arc<Mutex<RemoteBatches>> = Arc::new(Mutex::new(RemoteBatches::default()));
     let stop = Arc::new(AtomicBool::new(false));
 
     // ---- 7. 启动推流线程、剪贴板线程与隐私屏监视线程 ----
-    let screen_slot = Arc::new(Mutex::new(ScreenSlot { screen, generation: 0 }));
+    let screen_slot = Arc::new(Mutex::new(ScreenSlot {
+        screen,
+        generation: 0,
+    }));
     let producer = {
         let writer = Arc::clone(&writer);
         let ctl = Arc::clone(&ctl);
@@ -463,21 +470,16 @@ pub fn handle_connection(
                             lock_input: msg.lock_input,
                             mode: msg.mode,
                         };
-                        let (enabled, locked, message) = match lock_privacy(&privacy)
-                            .set_options(msg.enabled, &options)
-                        {
-                            Ok(report) => (report.enabled, report.input_locked, report.message),
-                            Err(e) => {
-                                log::warn!("切换隐私屏失败: {e}");
-                                // 开启失败时确保遮罩处于关闭状态
-                                let _ = lock_privacy(&privacy).set_enabled(false);
-                                (
-                                    false,
-                                    false,
-                                    format!("开启隐私屏失败: {e}"),
-                                )
-                            }
-                        };
+                        let (enabled, locked, message) =
+                            match lock_privacy(&privacy).set_options(msg.enabled, &options) {
+                                Ok(report) => (report.enabled, report.input_locked, report.message),
+                                Err(e) => {
+                                    log::warn!("切换隐私屏失败: {e}");
+                                    // 开启失败时确保遮罩处于关闭状态
+                                    let _ = lock_privacy(&privacy).set_enabled(false);
+                                    (false, false, format!("开启隐私屏失败: {e}"))
+                                }
+                            };
                         client_info.set_privacy(enabled);
                         client_info.set_privacy_locked(locked);
                         log::info!(
@@ -691,7 +693,10 @@ pub fn handle_connection(
                 other => log::debug!("忽略未预期的帧类型: {other:?}"),
             },
             Err(e) => {
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
                     bye_reason = "空闲超时".to_string();
                     log::info!("会话空闲超时，断开 {peer}");
                 }
@@ -1017,11 +1022,7 @@ fn png_dimensions(png: &[u8]) -> (u32, u32) {
 
 /// 递归收集被控端剪贴板文件：返回 `(相对路径名, 绝对路径, 大小)` 列表。
 fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
-    fn walk(
-        dir: &Path,
-        rel: &Path,
-        out: &mut Vec<(String, PathBuf, u64)>,
-    ) {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<(String, PathBuf, u64)>) {
         if out.len() >= MAX_REMOTE_FILES {
             return;
         }
@@ -1034,7 +1035,9 @@ fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
             }
             let path = ent.path();
             let rel_child = rel.join(ent.file_name());
-            let Ok(meta) = fs::metadata(&path) else { continue };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
             if meta.is_dir() {
                 walk(&path, &rel_child, out);
             } else if meta.is_file() {
@@ -1131,8 +1134,9 @@ fn stream_loop(
         // 3. 可选缩小后 JPEG 编码
         let encode_result = if scale < 100 {
             match downscale_rgb(&frame.rgb, frame.width, frame.height, scale) {
-                Ok((scaled, w, h)) => encode_jpeg(&scaled, w, h, quality, &mut jpeg)
-                    .map(|()| (w, h)),
+                Ok((scaled, w, h)) => {
+                    encode_jpeg(&scaled, w, h, quality, &mut jpeg).map(|()| (w, h))
+                }
                 Err(e) => Err(e),
             }
         } else {
@@ -1166,7 +1170,9 @@ fn stream_loop(
         last_hash = Some(hash);
         last_scale = scale;
         client.frames.fetch_add(1, Ordering::Relaxed);
-        client.bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
+        client
+            .bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
 
         // 5. 每秒统计一次实时帧率
         window_frames += 1;
@@ -1235,7 +1241,10 @@ fn clipboard_loop(
                 paths.push(path);
             }
             let batch = lock_mutex(remote_batches).register(paths);
-            let msg = RemoteClipboardFiles { batch, files: entries };
+            let msg = RemoteClipboardFiles {
+                batch,
+                files: entries,
+            };
             let Ok(payload) = encode_json(&msg) else {
                 continue;
             };
@@ -1357,7 +1366,10 @@ mod tests {
         let start = Instant::now();
         sleep_interruptible(Duration::from_millis(60), &stop);
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(55), "睡眠时间不足: {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "睡眠时间不足: {elapsed:?}"
+        );
         assert!(elapsed < Duration::from_millis(500));
     }
 
@@ -1418,8 +1430,14 @@ mod tests {
     fn 剪贴板文件签名区分路径与顺序() {
         let a = vec![PathBuf::from(r"C:\tmp\a.txt")];
         let b = vec![PathBuf::from(r"C:\tmp\b.txt")];
-        let ab = vec![PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")];
-        let ba = vec![PathBuf::from(r"C:\tmp\b.txt"), PathBuf::from(r"C:\tmp\a.txt")];
+        let ab = vec![
+            PathBuf::from(r"C:\tmp\a.txt"),
+            PathBuf::from(r"C:\tmp\b.txt"),
+        ];
+        let ba = vec![
+            PathBuf::from(r"C:\tmp\b.txt"),
+            PathBuf::from(r"C:\tmp\a.txt"),
+        ];
         assert_eq!(files_signature(&a), files_signature(&a));
         assert_ne!(files_signature(&a), files_signature(&b));
         assert_ne!(files_signature(&ab), files_signature(&ba));

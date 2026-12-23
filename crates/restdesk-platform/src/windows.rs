@@ -12,27 +12,29 @@ use std::path::PathBuf;
 use std::ptr;
 
 use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, MouseButton};
+use windows_sys::Win32::Foundation::{GlobalFree, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HBITMAP, HDC,
-    HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
+    BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::Foundation::{GlobalFree, LPARAM, RECT};
 
 /// `MONITORINFO::dwFlags` 中的“主显示器”标志位。
 const MONITORINFOF_PRIMARY: u32 = 1;
 use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -231,7 +233,14 @@ impl GdiScreenSource {
             bmi.bmiHeader.biCompression = BI_RGB;
 
             let mut bits: *mut c_void = ptr::null_mut();
-            let dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            let dib = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                ptr::null_mut(),
+                0,
+            );
             if dib.is_null() || bits.is_null() {
                 DeleteDC(mem_dc);
                 ReleaseDC(ptr::null_mut(), screen_dc);
@@ -426,7 +435,10 @@ impl WindowsInputSink {
                     dx: nx,
                     dy: ny,
                     mouseData: data,
-                    dwFlags: flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwFlags: flags
+                        | MOUSEEVENTF_MOVE
+                        | MOUSEEVENTF_ABSOLUTE
+                        | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: INJECT_EXTRA_INFO,
                 },
@@ -901,7 +913,11 @@ impl ClipboardAccess for WindowsClipboard {
                     return false;
                 }
                 ptr::write(dst as *mut DROPFILES, header);
-                ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst.add(header_len), wide.len() * 2);
+                ptr::copy_nonoverlapping(
+                    wide.as_ptr() as *const u8,
+                    dst.add(header_len),
+                    wide.len() * 2,
+                );
                 GlobalUnlock(hmem);
                 // 成功后内存归系统所有，不能再释放
                 let r = SetClipboardData(CF_HDROP, hmem);
@@ -1041,10 +1057,12 @@ mod tests {
 
     #[test]
     fn windows_剪贴板写入读回() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cb = create_clipboard();
         let old = cb.get_text();
-        let marker = format!("RestDesk 剪贴板自测 {}", std::process::id());
+        let marker = format!("RustDeskLocal 剪贴板自测 {}", std::process::id());
         assert!(cb.set_text(&marker), "写入剪贴板失败");
         assert_eq!(cb.get_text().as_deref(), Some(marker.as_str()));
         let seq1 = cb.sequence_number();
@@ -1070,7 +1088,9 @@ mod tests {
 
     #[test]
     fn windows_剪贴板默认构造可用() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = WindowsClipboard::default();
         let mut cb = WindowsClipboard::new();
         // 读取当前剪贴板不应崩溃
@@ -1081,11 +1101,17 @@ mod tests {
 
     #[test]
     fn windows_剪贴板文件列表写入读回() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cb = create_clipboard();
         // 保存原来的剪贴板（文本或文件列表二选一），测试结束后恢复
         let old_files = cb.get_files();
-        let old_text = if old_files.is_empty() { cb.get_text() } else { None };
+        let old_text = if old_files.is_empty() {
+            cb.get_text()
+        } else {
+            None
+        };
 
         let dir = std::env::temp_dir();
         let f1 = dir.join(format!("restdesk-clip-{}-一.txt", std::process::id()));
@@ -1098,8 +1124,18 @@ mod tests {
         let back = cb.get_files();
         assert_eq!(back.len(), 2, "读回文件数量不符: {back:?}");
         // 盘符大小写可能被系统规范化，统一按忽略大小写比较
-        assert!(back[0].to_string_lossy().eq_ignore_ascii_case(&f1.to_string_lossy()), "back={back:?}");
-        assert!(back[1].to_string_lossy().eq_ignore_ascii_case(&f2.to_string_lossy()), "back={back:?}");
+        assert!(
+            back[0]
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&f1.to_string_lossy()),
+            "back={back:?}"
+        );
+        assert!(
+            back[1]
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&f2.to_string_lossy()),
+            "back={back:?}"
+        );
         assert_eq!(cb.get_text(), None, "文件列表存在时不应读到文本");
 
         // 空列表应被拒绝
@@ -1136,7 +1172,10 @@ mod tests {
         assert_eq!(src.dimensions(), (displays[0].width, displays[0].height));
         let mut frame = ScreenFrame::default();
         if src.capture(&mut frame).is_ok() {
-            assert_eq!((frame.width, frame.height), (displays[0].width, displays[0].height));
+            assert_eq!(
+                (frame.width, frame.height),
+                (displays[0].width, displays[0].height)
+            );
         }
         assert!(GdiScreenSource::new_for(displays.len() as u32).is_err());
     }
@@ -1176,10 +1215,16 @@ mod tests {
 
     #[test]
     fn windows_剪贴板图片写入读回() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cb = create_clipboard();
         let old_files = cb.get_files();
-        let old_text = if old_files.is_empty() { cb.get_text() } else { None };
+        let old_text = if old_files.is_empty() {
+            cb.get_text()
+        } else {
+            None
+        };
 
         // 生成一张带明显颜色差异的 12x8 不透明 PNG
         let mut img = RgbaImage::new(12, 8);
@@ -1200,7 +1245,11 @@ mod tests {
         assert_eq!(decoded.dimensions(), (12, 8));
         for (x, y, p) in img.enumerate_pixels() {
             let q = decoded.get_pixel(x, y);
-            assert_eq!((p[0], p[1], p[2]), (q[0], q[1], q[2]), "像素({x},{y})不一致");
+            assert_eq!(
+                (p[0], p[1], p[2]),
+                (q[0], q[1], q[2]),
+                "像素({x},{y})不一致"
+            );
         }
         // 非法 PNG 不应破坏剪贴板
         assert!(!cb.set_image_png(b"not a png"));

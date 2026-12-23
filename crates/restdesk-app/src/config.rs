@@ -244,7 +244,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("restdesk-config-{tag}-{}-{nanos}.json", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "restdesk-config-{tag}-{}-{nanos}.json",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -382,11 +385,20 @@ mod tests {
             cfg.record_recent(&format!("192.168.1.{}:21118", i + 1), "PC", i as u64);
         }
         assert_eq!(cfg.recent.len(), MAX_RECENT);
-        assert_eq!(cfg.recent[0].addr, format!("192.168.1.{}:21118", MAX_RECENT + 3));
+        assert_eq!(
+            cfg.recent[0].addr,
+            format!("192.168.1.{}:21118", MAX_RECENT + 3)
+        );
         // 重复地址去重并移到最前
         cfg.record_recent("192.168.1.5:21118", "NEW", 999);
         assert_eq!(cfg.recent[0].hostname, "NEW");
-        assert_eq!(cfg.recent.iter().filter(|r| r.addr == "192.168.1.5:21118").count(), 1);
+        assert_eq!(
+            cfg.recent
+                .iter()
+                .filter(|r| r.addr == "192.168.1.5:21118")
+                .count(),
+            1
+        );
         // 空地址忽略
         let n = cfg.recent.len();
         cfg.record_recent("  ", "x", 1);
@@ -407,7 +419,9 @@ mod tests {
     #[test]
     fn 数据目录位于_restdesk_local_下() {
         let p = config_path();
-        assert!(p.ends_with("restdesk-local/config.json") || p.ends_with("restdesk-local\\config.json"));
+        assert!(
+            p.ends_with("restdesk-local/config.json") || p.ends_with("restdesk-local\\config.json")
+        );
         assert!(log_dir().ends_with("logs"));
     }
 }

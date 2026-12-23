@@ -349,7 +349,8 @@ mod tests {
         let mut conn = Conn::connect(addr, Some(Duration::from_secs(5))).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         conn.set_send_cipher(&key);
-        conn.write_frame(FrameKind::Clipboard, b"secret-text").unwrap();
+        conn.write_frame(FrameKind::Clipboard, b"secret-text")
+            .unwrap();
         let mut reader = conn.try_clone().unwrap();
         reader.set_recv_cipher(&key);
         let err = reader.read_frame().unwrap_err();

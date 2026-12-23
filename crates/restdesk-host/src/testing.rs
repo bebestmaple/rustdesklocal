@@ -97,7 +97,10 @@ impl ClipboardAccess for SharedClipboard {
     }
 
     fn set_text(&mut self, text: &str) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).set_text(text)
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_text(text)
     }
 
     fn get_files(&mut self) -> Vec<std::path::PathBuf> {
@@ -105,19 +108,31 @@ impl ClipboardAccess for SharedClipboard {
     }
 
     fn set_files(&mut self, paths: &[std::path::PathBuf]) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).set_files(paths)
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_files(paths)
     }
 
     fn get_image_png(&mut self) -> Option<Vec<u8>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).get_image_png()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_image_png()
     }
 
     fn set_image_png(&mut self, png: &[u8]) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).set_image_png(png)
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_image_png(png)
     }
 
     fn sequence_number(&self) -> u32 {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).sequence_number()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sequence_number()
     }
 }
 
@@ -189,7 +204,8 @@ impl restdesk_platform::PrivacyShield for RecordingPrivacy {
         self.enabled.store(enabled, Ordering::Relaxed);
         let locked = enabled && options.lock_input;
         self.input_locked.store(locked, Ordering::Relaxed);
-        self.last_lock_input.store(options.lock_input, Ordering::Relaxed);
+        self.last_lock_input
+            .store(options.lock_input, Ordering::Relaxed);
         *self.last_mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(options.mode);
         Ok(PrivacyReport {
             enabled,
@@ -214,7 +230,10 @@ impl restdesk_platform::PrivacyShield for RecordingPrivacy {
 impl HostBackend for TestBackend {
     fn create_screen(&self) -> Result<Box<dyn ScreenSource>, PlatformError> {
         self.screen_created.fetch_add(1, Ordering::Relaxed);
-        Ok(Box::new(SyntheticScreenSource::new(self.width, self.height)))
+        Ok(Box::new(SyntheticScreenSource::new(
+            self.width,
+            self.height,
+        )))
     }
 
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
@@ -273,7 +292,10 @@ mod tests {
         assert_eq!(cb.sequence_number(), 1);
         // 通过共享句柄读到同一份内容
         let shared = backend.clipboard();
-        assert_eq!(shared.lock().unwrap().get_text().as_deref(), Some("共享剪贴板"));
+        assert_eq!(
+            shared.lock().unwrap().get_text().as_deref(),
+            Some("共享剪贴板")
+        );
         shared.lock().unwrap().set_text("来自共享句柄");
         assert_eq!(cb.get_text().as_deref(), Some("来自共享句柄"));
         assert_eq!(cb.sequence_number(), 2);

@@ -1,6 +1,6 @@
-# RestDesk · 局域网远程桌面
+# RustDeskLocal · 局域网远程桌面
 
-RestDesk 是一个**仅供本地局域网使用**的远程桌面软件，界面与功能参考 RustDesk：被控端显示 9 位设备码与访问密码（随机密码或自定义密码），主控端在同一网段内自动发现设备或手动输入 `IP:端口`，输入密码后即可查看并操作对端桌面。
+RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，界面与功能参考 RustDesk：被控端显示 9 位设备码与访问密码（随机密码或自定义密码），主控端在同一网段内自动发现设备或手动输入 `IP:端口`，输入密码后即可查看并操作对端桌面。
 
 单个可执行文件（Windows 桌面 GUI），启动即同时具备**被控端**与**主控端**能力，**不需要中转节点、打洞服务器、账号或外网连接**。所有连接受「仅私有网段」策略约束，并**禁止本机连接本机**（回环地址与本机网卡地址都会被拦截）。
 
@@ -44,7 +44,7 @@ RestDesk 是一个**仅供本地局域网使用**的远程桌面软件，界面�
 - **仿 RustDesk 侧边栏**：本机、局域网设备、收藏、最近连接、设置；底部实时显示被控状态与设备码。
 - **收藏与最近连接**：设备列表可收藏/取消收藏；成功连接自动记录最近连接（去重、最多 12 条、显示相对时间），支持一键重连。
 - **连接对话框**：输入地址与密码，选择本次传输加密要求，给出中文错误提示（密码错误、被控端忙、加密策略不匹配等）。
-- **系统托盘**：关闭主窗口默认最小化到托盘（后台继续提供被控服务），托盘菜单支持「显示主界面 / 退出 RestDesk」，双击托盘图标恢复窗口；可在设置中关闭或配置启动后直接隐藏到托盘。
+- **系统托盘**：关闭主窗口默认最小化到托盘（后台继续提供被控服务），托盘菜单支持「显示主界面 / 退出 RustDeskLocal」，双击托盘图标恢复窗口；可在设置中关闭或配置启动后直接隐藏到托盘。
 - **开机自启**：设置页一键写入/删除当前用户注册表 `Run` 项。
 - **防火墙放行**：设置页提供「一键放行（需管理员权限）」调用 `netsh` 添加 UDP 发现与 TCP 控制入站规则，同时仍展示可复制的命令。
 - **命令行**：`--selftest`（真实截屏 + 本机回环连接自检）、`--version`、`--help`。
@@ -65,11 +65,11 @@ cargo build -p restdesk-app
 cargo build --release -p restdesk-app
 ```
 
-产物：`target\release\restdesk.exe`（调试版在 `target\debug\restdesk.exe`）。
+产物：`target\release\RustDeskLocal.exe`（调试版在 `target\debug\RustDeskLocal.exe`）。
 
 ### 2. 运行
 
-在两台处于同一局域网的不同 Windows 电脑上分别运行 `restdesk.exe`（**不能在同一台电脑上自己连自己**）。
+在两台处于同一局域网的不同 Windows 电脑上分别运行 `RustDeskLocal.exe`（**不能在同一台电脑上自己连自己**）。
 
 - **被控电脑**：打开「本机」页记下访问密码；在「设置」里可改为自定义密码并设置传输加密策略（默认优先加密）。
 - **主控电脑**：
@@ -83,8 +83,8 @@ cargo build --release -p restdesk-app
 首次运行时 Windows 防火墙可能弹窗，请勾选「专用网络」允许访问。也可以在「设置」页点击「一键放行（需管理员权限）」，或复制命令以管理员身份执行：
 
 ```powershell
-netsh advfirewall firewall add rule name="RestDesk 局域网发现 (UDP 21117)" dir=in action=allow protocol=UDP localport=21117 profile=private
-netsh advfirewall firewall add rule name="RestDesk 远程控制 (TCP 21118)" dir=in action=allow protocol=TCP localport=21118 profile=private
+netsh advfirewall firewall add rule name="RustDeskLocal 局域网发现 (UDP 21117)" dir=in action=allow protocol=UDP localport=21117 profile=private
+netsh advfirewall firewall add rule name="RustDeskLocal 远程控制 (TCP 21118)" dir=in action=allow protocol=TCP localport=21118 profile=private
 ```
 
 默认端口：**UDP 21117**（局域网发现）、**TCP 21118**（远程控制会话）。
@@ -92,14 +92,14 @@ netsh advfirewall firewall add rule name="RestDesk 远程控制 (TCP 21118)" dir
 ### 4. 命令行用法
 
 ```text
-restdesk                              启动图形界面（默认）
-restdesk --selftest                   程序自检：真实截屏 + 本机回环连接，保存证据帧与 selftest-report.txt
-restdesk --selftest --out <目录>      指定自检证据帧输出目录（默认 selftest-output）
-restdesk --version / -V               打印版本号
-restdesk --help / -h                  打印帮助
+RustDeskLocal                              启动图形界面（默认）
+RustDeskLocal --selftest                   程序自检：真实截屏 + 本机回环连接，保存证据帧与 selftest-report.txt
+RustDeskLocal --selftest --out <目录>      指定自检证据帧输出目录（默认 selftest-output）
+RustDeskLocal --version / -V               打印版本号
+RustDeskLocal --help / -h                  打印帮助
 ```
 
-`--selftest` 不注入键鼠、不读写剪贴板，验证「采集 → 编码 → 加密传输 → 解码」链路。需要在**已解锁的可见桌面会话**中运行（锁屏或不可抓屏的远程会话中 GDI `BitBlt` 会失败）。发布版为 GUI 子系统，PowerShell 中请用 `Start-Process .\restdesk.exe -ArgumentList '--selftest','--out','selftest-output' -Wait` 等待结束后查看报告文件。
+`--selftest` 不注入键鼠、不读写剪贴板，验证「采集 → 编码 → 加密传输 → 解码」链路。需要在**已解锁的可见桌面会话**中运行（锁屏或不可抓屏的远程会话中 GDI `BitBlt` 会失败）。发布版为 GUI 子系统，PowerShell 中请用 `Start-Process .\RustDeskLocal.exe -ArgumentList '--selftest','--out','selftest-output' -Wait` 等待结束后查看报告文件。
 
 ---
 
@@ -141,9 +141,9 @@ restdesk --help / -h                  打印帮助
 
 | 内容 | 路径 |
 | --- | --- |
-| 配置文件 | `%APPDATA%\restdesk-local\config.json` |
+| 配置文件 | `%APPDATA%\restdesk-local\config.json`（目录名沿用旧版以兼容已有配置） |
 | 日志文件 | `%APPDATA%\restdesk-local\logs\restdesk.log`（单文件上限 2 MiB，最多保留 2 份历史备份） |
-| 文件接收目录 | `%USERPROFILE%\Downloads\RestDesk`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
+| 文件接收目录 | `%USERPROFILE%\Downloads\RustDeskLocal`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
 | 自检证据帧与报告 | `--selftest` 时由 `--out` 指定，默认 `selftest-output\` |
 
 配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password`、`fps`、`quality`、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。旧版配置缺少新增字段时自动使用安全默认值；非法字段加载时自动修正。
@@ -187,7 +187,7 @@ cargo test --workspace
 cargo build --release -p restdesk-app
 
 # 程序自检（真实截屏 + 加密回环连接，需要已解锁的可见桌面会话）
-Start-Process .\target\release\restdesk.exe -ArgumentList '--selftest','--out','selftest-output' -Wait
+Start-Process .\target\release\RustDeskLocal.exe -ArgumentList '--selftest','--out','selftest-output' -Wait
 ```
 
 ## 许可

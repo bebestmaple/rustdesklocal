@@ -126,9 +126,16 @@ mod tests {
         assert_eq!(sink.snapshot().len(), 3);
         // clone 出来的是同一份共享列表
         let clone = sink.clone();
-        sink.dispatch(&InputEvent::MouseWheel { delta: 120, x: 0, y: 0 });
+        sink.dispatch(&InputEvent::MouseWheel {
+            delta: 120,
+            x: 0,
+            y: 0,
+        });
         assert_eq!(clone.len(), 4);
         assert_eq!(events.lock().unwrap().len(), 4);
-        assert_eq!(events.lock().unwrap()[0], InputEvent::MouseMove { x: 10, y: 20 });
+        assert_eq!(
+            events.lock().unwrap()[0],
+            InputEvent::MouseMove { x: 10, y: 20 }
+        );
     }
 }

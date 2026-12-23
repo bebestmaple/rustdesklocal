@@ -14,7 +14,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 authors = ["restdesk-local"]
-description = "RestDesk：仅供本地局域网使用的远程桌面工具"
+description = "RustDeskLocal：仅供本地局域网使用的远程桌面工具"
 
 [workspace.dependencies]
 # 内部 crate（公共逻辑统一抽取，禁止在各处重复实现）

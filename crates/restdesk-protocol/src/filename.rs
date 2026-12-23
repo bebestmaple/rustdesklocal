@@ -9,7 +9,12 @@ pub const MAX_RELATIVE_DEPTH: usize = 32;
 
 /// 判断 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`..`COM9`、`LPT1`..`LPT9`，带扩展名也算）。
 fn is_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
     match stem.as_str() {
         "CON" | "PRN" | "AUX" | "NUL" => true,
         s if s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) => {
@@ -28,7 +33,12 @@ fn is_reserved_name(name: &str) -> bool {
 ///
 /// 清洗后为空（或只是 `.` / `..`）时返回 `None`，表示拒绝该文件名。
 pub fn sanitize_file_name(raw: &str) -> Option<String> {
-    let last = raw.rsplit(['/', '\\']).next().unwrap_or("").trim().trim_matches('"');
+    let last = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
     if last.is_empty() || last == "." || last == ".." {
         return None;
     }
@@ -128,10 +138,22 @@ mod tests {
 
     #[test]
     fn 文件名清洗规则() {
-        assert_eq!(sanitize_file_name("报告.docx").as_deref(), Some("报告.docx"));
-        assert_eq!(sanitize_file_name(r"C:\Users\me\a.txt").as_deref(), Some("a.txt"));
-        assert_eq!(sanitize_file_name("../../etc/passwd").as_deref(), Some("passwd"));
-        assert_eq!(sanitize_file_name("dir/sub/b.bin").as_deref(), Some("b.bin"));
+        assert_eq!(
+            sanitize_file_name("报告.docx").as_deref(),
+            Some("报告.docx")
+        );
+        assert_eq!(
+            sanitize_file_name(r"C:\Users\me\a.txt").as_deref(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            sanitize_file_name("../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(
+            sanitize_file_name("dir/sub/b.bin").as_deref(),
+            Some("b.bin")
+        );
         assert_eq!(
             sanitize_file_name("a<b>c:d\"e|f?g*h.txt").as_deref(),
             Some("a_b_c_d_e_f_g_h.txt")
@@ -141,7 +163,10 @@ mod tests {
         assert_eq!(sanitize_file_name("nul.txt").as_deref(), Some("_nul.txt"));
         assert_eq!(sanitize_file_name("COM1.log").as_deref(), Some("_COM1.log"));
         assert_eq!(sanitize_file_name("LPT9").as_deref(), Some("_LPT9"));
-        assert_eq!(sanitize_file_name("COM10.txt").as_deref(), Some("COM10.txt"));
+        assert_eq!(
+            sanitize_file_name("COM10.txt").as_deref(),
+            Some("COM10.txt")
+        );
         assert_eq!(sanitize_file_name(""), None);
         assert_eq!(sanitize_file_name("   "), None);
         assert_eq!(sanitize_file_name("."), None);
@@ -164,9 +189,15 @@ mod tests {
         std::fs::write(&p0, b"1").unwrap();
         let p1 = unique_path(&dir, "a.txt");
         assert_eq!(p1, dir.join("a (1).txt"));
-        assert_eq!(unique_path(&dir, "archive.tar.gz"), dir.join("archive.tar.gz"));
+        assert_eq!(
+            unique_path(&dir, "archive.tar.gz"),
+            dir.join("archive.tar.gz")
+        );
         std::fs::write(dir.join("archive.tar.gz"), b"x").unwrap();
-        assert_eq!(unique_path(&dir, "archive.tar.gz"), dir.join("archive.tar (1).gz"));
+        assert_eq!(
+            unique_path(&dir, "archive.tar.gz"),
+            dir.join("archive.tar (1).gz")
+        );
         assert_eq!(unique_path(&dir, ".gitignore"), dir.join(".gitignore"));
         let _ = std::fs::remove_dir_all(&dir);
     }
