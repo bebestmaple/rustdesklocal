@@ -17,8 +17,10 @@ pub use frame::{
 };
 pub use key::KeyCode;
 pub use message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, InputEvent, MouseButton,
-    OwnedVideoFrame, PingMsg, PongMsg, QualityMsg, SessionInfo, VideoFrameData, decode_json,
-    decode_video_payload, encode_json, encode_video_payload,
+    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, FILE_CHUNK_HEADER_LEN,
+    FileAccept, FileDone, FileOffer, FileResult, InputEvent, MAX_FILE_CHUNK_DATA, MouseButton,
+    OwnedVideoFrame, PingMsg, PongMsg, PrivacyMsg, QualityMsg, SessionInfo, VideoFrameData,
+    decode_file_chunk, decode_json, decode_video_payload, encode_file_chunk, encode_json,
+    encode_video_payload,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};

@@ -3,14 +3,16 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use restdesk_platform::system::default_receive_dir;
 use restdesk_platform::{
-    ClipboardAccess, InputSink, PlatformError, ScreenSource, create_clipboard, create_input_sink,
-    create_screen_source,
+    ClipboardAccess, InputSink, PlatformError, PrivacyShield, ScreenSource, create_clipboard,
+    create_input_sink, create_privacy_shield, create_screen_source,
 };
 
 use crate::session::handle_connection;
@@ -35,9 +37,11 @@ pub trait HostBackend: Send + Sync {
     fn create_input(&self) -> Box<dyn InputSink>;
     /// 为一次会话创建剪贴板访问器。
     fn create_clipboard(&self) -> Box<dyn ClipboardAccess>;
+    /// 为一次会话创建隐私屏遮罩控制器。
+    fn create_privacy(&self) -> Box<dyn PrivacyShield>;
 }
 
-/// 真实系统后端：使用 Windows 平台的屏幕采集、SendInput 与剪贴板。
+/// 真实系统后端：使用 Windows 平台的屏幕采集、SendInput、剪贴板与隐私屏遮罩。
 #[derive(Debug, Default)]
 pub struct SystemBackend;
 
@@ -52,6 +56,10 @@ impl HostBackend for SystemBackend {
 
     fn create_clipboard(&self) -> Box<dyn ClipboardAccess> {
         create_clipboard()
+    }
+
+    fn create_privacy(&self) -> Box<dyn PrivacyShield> {
+        create_privacy_shield()
     }
 }
 
@@ -77,10 +85,12 @@ pub struct HostConfig {
     pub quality: u8,
     /// 初始访问密码（为空时自动生成随机密码）
     pub password: String,
+    /// 接收主控端发送文件的保存目录（默认 `下载/RestDesk`）
+    pub receive_dir: PathBuf,
 }
 
 impl HostConfig {
-    /// 构造配置：使用默认帧率/画质并生成随机密码。
+    /// 构造配置：使用默认帧率/画质、生成随机密码，接收目录为系统默认下载目录下的 `RestDesk`。
     pub fn new(device_id: impl Into<String>, hostname: impl Into<String>, control_port: u16) -> Self {
         Self {
             control_port,
@@ -89,6 +99,7 @@ impl HostConfig {
             fps: DEFAULT_FPS,
             quality: DEFAULT_QUALITY,
             password: random_password(),
+            receive_dir: default_receive_dir(),
         }
     }
 }
@@ -176,6 +187,8 @@ pub struct ActiveClient {
     pub bytes: Arc<AtomicU64>,
     /// 最近一次计算的实时帧率 × 10
     pub fps_x10: Arc<AtomicU32>,
+    /// 隐私屏是否已开启（由会话线程在切换遮罩后更新）
+    privacy: Arc<AtomicBool>,
 }
 
 impl ActiveClient {
@@ -187,12 +200,23 @@ impl ActiveClient {
             frames: Arc::new(AtomicU64::new(0)),
             bytes: Arc::new(AtomicU64::new(0)),
             fps_x10: Arc::new(AtomicU32::new(0)),
+            privacy: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// 实时帧率（帧/秒）。
     pub fn fps(&self) -> f32 {
         self.fps_x10.load(Ordering::Relaxed) as f32 / 10.0
+    }
+
+    /// 记录隐私屏状态。
+    pub fn set_privacy(&self, enabled: bool) {
+        self.privacy.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 当前隐私屏是否开启。
+    pub fn is_privacy_on(&self) -> bool {
+        self.privacy.load(Ordering::Relaxed)
     }
 }
 
@@ -209,10 +233,20 @@ pub struct HostState {
     auth_guard: AuthGuard,
     listening: AtomicBool,
     sessions_total: AtomicU64,
+    receive_dir: PathBuf,
+    last_received: Mutex<Option<String>>,
 }
 
 impl HostState {
-    fn new(device_id: &str, hostname: &str, control_port: u16, password: &str, fps: u8, quality: u8) -> Self {
+    fn new(
+        device_id: &str,
+        hostname: &str,
+        control_port: u16,
+        password: &str,
+        fps: u8,
+        quality: u8,
+        receive_dir: PathBuf,
+    ) -> Self {
         let pwd = if password.trim().is_empty() {
             random_password()
         } else {
@@ -230,7 +264,24 @@ impl HostState {
             auth_guard: AuthGuard::new(),
             listening: AtomicBool::new(false),
             sessions_total: AtomicU64::new(0),
+            receive_dir,
+            last_received: Mutex::new(None),
         }
+    }
+
+    /// 接收主控端发送文件的保存目录。
+    pub fn receive_dir(&self) -> &Path {
+        &self.receive_dir
+    }
+
+    /// 记录最近一次成功接收的文件路径（本机页展示用）。
+    pub fn record_received_file(&self, path: &str) {
+        *self.last_received.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+    }
+
+    /// 最近一次成功接收的文件路径。
+    pub fn last_received_file(&self) -> Option<String> {
+        self.last_received.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 当前访问密码。
@@ -391,6 +442,7 @@ impl HostService {
             &config.password,
             config.fps,
             config.quality,
+            config.receive_dir.clone(),
         ));
         state.set_control_port(local_addr.port());
         state.set_listening(true);
@@ -573,7 +625,7 @@ mod tests {
 
     #[test]
     fn 状态密码与帧率画质设置() {
-        let state = HostState::new("123456789", "PC", 21118, "", 15, 70);
+        let state = HostState::new("123456789", "PC", 21118, "", 15, 70, PathBuf::from("."));
         assert_eq!(state.password().len(), 6);
 
         assert!(state.set_password("  abcd1234  "));
@@ -616,7 +668,7 @@ mod tests {
 
     #[test]
     fn 会话占位互斥且守卫释放后可再次占位() {
-        let state = Arc::new(HostState::new("111111111", "PC", 21118, "123456", 15, 70));
+        let state = Arc::new(HostState::new("111111111", "PC", 21118, "123456", 15, 70, PathBuf::from(".")));
         let addr: SocketAddr = "192.168.1.50:50000".parse().unwrap();
         let Some(guard) = state.try_begin_session("主控端".into(), addr) else {
             panic!("首次占位应成功");
@@ -655,5 +707,30 @@ mod tests {
         assert_eq!(cfg.fps, DEFAULT_FPS);
         assert_eq!(cfg.quality, DEFAULT_QUALITY);
         assert_eq!(cfg.password.len(), 6);
+        assert_eq!(cfg.receive_dir.file_name().and_then(|s| s.to_str()), Some("RestDesk"));
+    }
+
+    #[test]
+    fn 活跃客户端的隐私屏标志与最近接收文件() {
+        let c = ActiveClient::new("x".into(), "127.0.0.1:1".parse().unwrap());
+        assert!(!c.is_privacy_on());
+        c.set_privacy(true);
+        assert!(c.is_privacy_on());
+        c.set_privacy(false);
+        assert!(!c.is_privacy_on());
+
+        let state = HostState::new(
+            "123456789",
+            "PC",
+            21118,
+            "",
+            15,
+            70,
+            PathBuf::from(r"D:\recv"),
+        );
+        assert_eq!(state.receive_dir(), Path::new(r"D:\recv"));
+        assert!(state.last_received_file().is_none());
+        state.record_received_file(r"D:\recv\a.txt");
+        assert_eq!(state.last_received_file().as_deref(), Some(r"D:\recv\a.txt"));
     }
 }

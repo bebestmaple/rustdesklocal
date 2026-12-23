@@ -1,4 +1,4 @@
-//! 应用配置：设备码、端口、固定密码、默认帧率与画质。
+//! 应用配置：设备码、端口、自动发现开关、密码模式、默认帧率与画质。
 //!
 //! 配置文件以 JSON 保存在 `%APPDATA%\restdesk-local\config.json`，
 //! 首次启动时自动生成设备码并落盘。
@@ -20,6 +20,8 @@ pub struct AppConfig {
     pub control_port: u16,
     /// 发现端口（UDP）
     pub discovery_port: u16,
+    /// 是否启用局域网自动发现（UDP 广播/查询）；关闭后仍可通过输入 IP 直接连接
+    pub discovery_enabled: bool,
     /// 固定访问密码；为空表示每次启动生成随机 6 位密码
     pub fixed_password: String,
     /// 默认推流帧率上限（1..=60）
@@ -34,6 +36,7 @@ impl Default for AppConfig {
             device_id: String::new(),
             control_port: DEFAULT_CONTROL_PORT,
             discovery_port: DEFAULT_DISCOVERY_PORT,
+            discovery_enabled: true,
             fixed_password: String::new(),
             fps: 15,
             quality: 70,
@@ -162,9 +165,26 @@ mod tests {
         let c = AppConfig::default();
         assert_eq!(c.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(c.discovery_port, DEFAULT_DISCOVERY_PORT);
+        assert!(c.discovery_enabled, "默认应开启局域网自动发现");
         assert_eq!(c.fps, 15);
         assert_eq!(c.quality, 70);
         assert!(c.fixed_password.is_empty());
+    }
+
+    #[test]
+    fn 旧版配置缺少自动发现开关时默认开启且关闭状态可持久化() {
+        // 模拟旧版 config.json（没有 discovery_enabled 字段）
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fixed_password":"","fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.discovery_enabled);
+
+        let path = temp_path("discovery-toggle");
+        let mut off = cfg.clone();
+        off.discovery_enabled = false;
+        off.save(&path).unwrap();
+        let loaded = AppConfig::load(&path);
+        assert!(!loaded.discovery_enabled);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -203,6 +223,7 @@ mod tests {
             fixed_password: "ab".into(),
             fps: 0,
             quality: 255,
+            ..Default::default()
         };
         let changed = cfg.sanitize("HOST|seed");
         assert!(changed);

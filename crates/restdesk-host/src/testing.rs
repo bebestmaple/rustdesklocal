@@ -2,7 +2,7 @@
 //!
 //! 供 host / client 的集成测试与程序自检使用，不触碰真实屏幕、鼠标和系统剪贴板。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use restdesk_platform::clipboard::{ClipboardAccess, MemoryClipboard};
@@ -21,6 +21,7 @@ pub struct TestBackend {
     input: RecordingInputSink,
     clipboard: Arc<Mutex<MemoryClipboard>>,
     screen_created: Arc<AtomicUsize>,
+    privacy: RecordingPrivacy,
 }
 
 impl TestBackend {
@@ -32,7 +33,13 @@ impl TestBackend {
             input: RecordingInputSink::new(),
             clipboard: Arc::new(Mutex::new(MemoryClipboard::new())),
             screen_created: Arc::new(AtomicUsize::new(0)),
+            privacy: RecordingPrivacy::new(),
         }
+    }
+
+    /// 共享的隐私屏记录器（测试可读取模拟遮罩的开关状态）。
+    pub fn privacy(&self) -> RecordingPrivacy {
+        self.privacy.clone()
     }
 
     /// 输入记录器（可读取被控端执行过的输入事件）。
@@ -68,8 +75,54 @@ impl ClipboardAccess for SharedClipboard {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).set_text(text)
     }
 
+    fn get_files(&mut self) -> Vec<std::path::PathBuf> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get_files()
+    }
+
+    fn set_files(&mut self, paths: &[std::path::PathBuf]) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).set_files(paths)
+    }
+
     fn sequence_number(&self) -> u32 {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).sequence_number()
+    }
+}
+
+/// 记录型隐私屏控制器（测试用，不创建真实遮罩窗口）。
+#[derive(Clone, Default)]
+pub struct RecordingPrivacy {
+    enabled: Arc<AtomicBool>,
+    fail_on_enable: Arc<AtomicBool>,
+}
+
+impl RecordingPrivacy {
+    /// 创建未开启的记录型遮罩控制器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前是否开启。
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// 设置后 `set_enabled(true)` 会返回错误（模拟不支持抓屏排除的系统）。
+    pub fn set_fail_on_enable(&self, fail: bool) {
+        self.fail_on_enable.store(fail, Ordering::Relaxed);
+    }
+}
+
+impl restdesk_platform::PrivacyShield for RecordingPrivacy {
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), PlatformError> {
+        if enabled && self.fail_on_enable.load(Ordering::Relaxed) {
+            return Err(PlatformError::Unsupported("隐私屏"));
+        }
+        self.enabled.store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
     }
 }
 
@@ -85,6 +138,10 @@ impl HostBackend for TestBackend {
 
     fn create_clipboard(&self) -> Box<dyn ClipboardAccess> {
         Box::new(SharedClipboard(Arc::clone(&self.clipboard)))
+    }
+
+    fn create_privacy(&self) -> Box<dyn restdesk_platform::PrivacyShield> {
+        Box::new(self.privacy.clone())
     }
 }
 
@@ -122,5 +179,33 @@ mod tests {
         assert_eq!(cb.get_text().as_deref(), Some("来自共享句柄"));
         assert_eq!(cb.sequence_number(), 2);
         let _ = MouseButton::Left;
+    }
+
+    #[test]
+    fn 测试后端的隐私屏记录器与文件剪贴板() {
+        let backend = TestBackend::new(64, 48);
+        let mut shield = backend.create_privacy();
+        let recorder = backend.privacy();
+        assert!(!shield.is_enabled());
+        assert!(!recorder.is_enabled());
+        shield.set_enabled(true).unwrap();
+        assert!(shield.is_enabled());
+        assert!(recorder.is_enabled());
+
+        // 模拟不支持的系统
+        recorder.set_fail_on_enable(true);
+        shield.set_enabled(false).unwrap();
+        assert!(!recorder.is_enabled());
+        assert!(shield.set_enabled(true).is_err());
+        assert!(!shield.is_enabled());
+        recorder.set_fail_on_enable(false);
+        shield.set_enabled(true).unwrap();
+
+        // 文件剪贴板经共享句柄可见
+        let files = vec![std::path::PathBuf::from(r"C:\tmp\a.txt")];
+        let mut cb = backend.create_clipboard();
+        assert!(cb.set_files(&files));
+        assert_eq!(backend.clipboard().lock().unwrap().get_files(), files);
+        assert_eq!(cb.get_text(), None);
     }
 }

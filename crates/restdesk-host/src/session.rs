@@ -1,7 +1,8 @@
-//! 单个被控会话：握手认证 -> 创建采集/输入/剪贴板 -> 推流线程 + 剪贴板线程 + 读循环。
+//! 单个被控会话：握手认证 -> 创建采集/输入/剪贴板/隐私屏 -> 推流线程 + 剪贴板线程 + 读循环。
 //!
 //! 线程模型（每个已认证会话）：
-//! - 当前线程：读循环，处理 Input / Ping / Clipboard / Quality / Bye
+//! - 当前线程：读循环，处理 Input / Ping / Clipboard / Quality / Privacy / FileOffer / FileChunk /
+//!   FileDone / ClipboardFiles / Bye
 //! - `restdesk-host-stream`：屏幕采集 -> JPEG 编码 -> 写入 VideoFrame（画面无变化时跳过）
 //! - `restdesk-host-clip`：轮询本机剪贴板变化并推送给主控端
 //!
@@ -18,8 +19,9 @@ use restdesk_platform::{ClipboardAccess, ScreenFrame, ScreenSource};
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, verify_hmac};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, InputEvent, PingMsg,
-    PongMsg, QualityMsg, SessionInfo, decode_json, encode_json, encode_video_payload,
+    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, FileAccept, FileDone,
+    FileOffer, FileResult, InputEvent, PingMsg, PongMsg, PrivacyMsg, QualityMsg, SessionInfo,
+    decode_file_chunk, decode_json, encode_json, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_transport::Conn;
@@ -27,6 +29,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::encode::encode_jpeg;
+use crate::file_rx::FileReceiver;
 use crate::service::{ActiveClient, HostBackend, HostState};
 
 /// 握手阶段读超时（防止连上不发数据的空连接长期占用线程）。
@@ -207,6 +210,9 @@ pub fn handle_connection(
 
     // ---- 8. 读循环（当前线程）----
     let mut input_sink = backend.create_input();
+    // 隐私屏遮罩与文件接收器随会话创建，会话结束时随作用域析构自动关闭遮罩/清理临时文件
+    let mut privacy = backend.create_privacy();
+    let mut file_rx = FileReceiver::new(state.receive_dir().to_path_buf());
     let mut bye_reason = String::new();
     loop {
         match conn.read_frame() {
@@ -241,6 +247,115 @@ pub fn handle_connection(
                         ctl.quality.store(q.quality.clamp(10, 95), Ordering::Relaxed);
                     }
                 }
+                FrameKind::Privacy => {
+                    if let Ok(msg) = decode_json::<PrivacyMsg>(&payload) {
+                        // 请求开启但系统不支持时保持关闭，并把实际生效状态回发给主控端
+                        let actual = match privacy.set_enabled(msg.enabled) {
+                            Ok(()) => msg.enabled,
+                            Err(e) => {
+                                log::warn!("切换隐私屏失败: {e}");
+                                false
+                            }
+                        };
+                        client_info.set_privacy(actual);
+                        if actual != msg.enabled {
+                            // 确保遮罩处于关闭状态
+                            let _ = privacy.set_enabled(false);
+                        }
+                        log::info!("隐私屏{}", if actual { "已开启" } else { "已关闭" });
+                        if let Ok(bytes) = encode_json(&PrivacyMsg { enabled: actual }) {
+                            let _ = write_locked(&writer, FrameKind::Privacy, &bytes);
+                        }
+                    }
+                }
+                FrameKind::FileOffer => {
+                    if let Ok(offer) = decode_json::<FileOffer>(&payload) {
+                        let accept = match file_rx.offer(offer.id, &offer.name, offer.size, offer.to_clipboard) {
+                            Ok(()) => {
+                                log::info!("开始接收文件: {}（{} 字节）", offer.name, offer.size);
+                                FileAccept {
+                                    id: offer.id,
+                                    accepted: true,
+                                    reason: None,
+                                }
+                            }
+                            Err(reason) => {
+                                log::warn!("拒绝文件 {}: {reason}", offer.name);
+                                FileAccept {
+                                    id: offer.id,
+                                    accepted: false,
+                                    reason: Some(reason),
+                                }
+                            }
+                        };
+                        if let Ok(bytes) = encode_json(&accept) {
+                            let _ = write_locked(&writer, FrameKind::FileAccept, &bytes);
+                        }
+                    }
+                }
+                FrameKind::FileChunk => match decode_file_chunk(&payload) {
+                    Ok((id, data)) => {
+                        let was_receiving = file_rx.is_receiving();
+                        if let Err(reason) = file_rx.write_chunk(id, data) {
+                            log::warn!("写入文件块失败（id={id}）: {reason}");
+                            // 仅在确实处理过该文件时回复失败结果；已中止后的残余块直接忽略，避免刷屏
+                            if was_receiving {
+                                let result = FileResult {
+                                    id,
+                                    ok: false,
+                                    path: None,
+                                    reason: Some(reason),
+                                };
+                                if let Ok(bytes) = encode_json(&result) {
+                                    let _ = write_locked(&writer, FrameKind::FileResult, &bytes);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => log::debug!("收到非法的文件块: {e}"),
+                },
+                FrameKind::FileDone => {
+                    if let Ok(done) = decode_json::<FileDone>(&payload) {
+                        let result = match file_rx.finish(done.id) {
+                            Ok(path) => {
+                                let path_str = path.to_string_lossy().to_string();
+                                state.record_received_file(&path_str);
+                                log::info!("文件接收完成，已保存到 {path_str}");
+                                FileResult {
+                                    id: done.id,
+                                    ok: true,
+                                    path: Some(path_str),
+                                    reason: None,
+                                }
+                            }
+                            Err(reason) => {
+                                log::warn!("文件接收失败（id={}）: {reason}", done.id);
+                                FileResult {
+                                    id: done.id,
+                                    ok: false,
+                                    path: None,
+                                    reason: Some(reason),
+                                }
+                            }
+                        };
+                        if let Ok(bytes) = encode_json(&result) {
+                            let _ = write_locked(&writer, FrameKind::FileResult, &bytes);
+                        }
+                    }
+                }
+                FrameKind::ClipboardFiles => {
+                    // 把本轮接收完成且要求放入剪贴板的文件写入被控端剪贴板，供本地 Ctrl+V 粘贴
+                    let paths = file_rx.take_clipboard_files();
+                    if !paths.is_empty() {
+                        let ok = lock_clip(&clipboard).set_files(&paths);
+                        if ok {
+                            *lock_mutex(&last_clip) = None;
+                            log::info!("已将 {} 个文件放入被控端剪贴板", paths.len());
+                        } else {
+                            log::warn!("写入被控端剪贴板失败");
+                        }
+                    }
+                }
                 FrameKind::Bye => {
                     if let Ok(bye) = decode_json::<ByeMsg>(&payload) {
                         bye_reason = bye.reason;
@@ -269,6 +384,10 @@ pub fn handle_connection(
     if let Ok(h) = clip_thread {
         let _ = h.join();
     }
+    // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）并清掉未接收完的临时文件
+    let _ = privacy.set_enabled(false);
+    drop(privacy);
+    file_rx.abort();
     drop(session_guard);
     log::info!(
         "会话结束: {peer}（{}）",

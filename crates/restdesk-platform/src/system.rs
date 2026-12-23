@@ -27,6 +27,19 @@ pub fn os_name() -> &'static str {
     }
 }
 
+/// 被控端接收文件的默认保存目录（`<用户目录>/Downloads/RestDesk`）。
+///
+/// 找不到用户目录时回退到系统临时目录下的 `RestDesk`。
+pub fn default_receive_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
+    match home {
+        Some(home) if !home.as_os_str().is_empty() => home.join("Downloads").join("RestDesk"),
+        _ => std::env::temp_dir().join("RestDesk"),
+    }
+}
+
 /// 让当前进程感知高 DPI（每个显示器独立缩放）。
 ///
 /// 必须在创建任何窗口、获取屏幕尺寸之前调用。重复调用是安全的。
@@ -57,5 +70,12 @@ mod tests {
     fn dpi_初始化可重复调用() {
         enable_dpi_awareness();
         enable_dpi_awareness();
+    }
+
+    #[test]
+    fn 默认接收目录以_restdesk_结尾() {
+        let dir = default_receive_dir();
+        assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("RestDesk"));
+        assert!(dir.is_absolute(), "接收目录应为绝对路径: {dir:?}");
     }
 }

@@ -1,11 +1,13 @@
 //! Windows 平台实现：
 //! - 屏幕采集：GDI `BitBlt` 抓到 32 位 DIB 内存，再转换为 RGB24
 //! - 键鼠注入：`SendInput`（鼠标绝对坐标归一化到 0..=65535）
-//! - 剪贴板：`CF_UNICODETEXT` 读写 + `GetClipboardSequenceNumber` 变化检测
+//! - 剪贴板：`CF_UNICODETEXT` 文本与 `CF_HDROP` 文件列表读写 + `GetClipboardSequenceNumber` 变化检测
 //! - DPI：`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr;
 
 use restdesk_protocol::{InputEvent, KeyCode, MouseButton};
@@ -19,13 +21,14 @@ use windows_sys::Win32::System::DataExchange::{
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::Foundation::GlobalFree;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_WHEEL, SendInput,
 };
+use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 use crate::PlatformError;
@@ -36,6 +39,8 @@ use crate::screen::{ScreenFrame, ScreenSource, bgra_to_rgb};
 
 /// 剪贴板文本格式常量（`CF_UNICODETEXT`）。
 const CF_UNICODETEXT: u32 = 13;
+/// 剪贴板文件列表格式常量（`CF_HDROP`）。
+const CF_HDROP: u32 = 15;
 
 // ============================== DPI 感知 ==============================
 
@@ -422,6 +427,94 @@ impl ClipboardAccess for WindowsClipboard {
         }
     }
 
+    fn get_files(&mut self) -> Vec<PathBuf> {
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return Vec::new();
+            }
+            let result = (|| {
+                if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+                    return Vec::new();
+                }
+                let handle = GetClipboardData(CF_HDROP);
+                if handle.is_null() {
+                    return Vec::new();
+                }
+                let hdrop = handle as HDROP;
+                // 0xFFFFFFFF 表示查询文件数量
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+                let mut out = Vec::new();
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, ptr::null_mut(), 0) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len + 1];
+                    let n = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                    if n > 0 {
+                        buf.truncate(n);
+                        out.push(PathBuf::from(String::from_utf16_lossy(&buf)));
+                    }
+                }
+                out
+            })();
+            CloseClipboard();
+            result
+        }
+    }
+
+    fn set_files(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return false;
+            }
+            let ok = (|| {
+                if EmptyClipboard() == 0 {
+                    return false;
+                }
+                // DROPFILES 头 + 每个路径（UTF-16、以 0 结尾）+ 额外一个 0 结尾
+                let mut wide: Vec<u16> = Vec::new();
+                for p in paths {
+                    wide.extend(p.as_os_str().encode_wide());
+                    wide.push(0);
+                }
+                wide.push(0);
+                let header = DROPFILES {
+                    pFiles: size_of::<DROPFILES>() as u32,
+                    pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+                    fNC: 0,
+                    fWide: 1,
+                };
+                let header_len = size_of::<DROPFILES>();
+                let total = header_len + wide.len() * 2;
+                let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total);
+                if hmem.is_null() {
+                    return false;
+                }
+                let dst = GlobalLock(hmem) as *mut u8;
+                if dst.is_null() {
+                    GlobalFree(hmem);
+                    return false;
+                }
+                ptr::write(dst as *mut DROPFILES, header);
+                ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst.add(header_len), wide.len() * 2);
+                GlobalUnlock(hmem);
+                // 成功后内存归系统所有，不能再释放
+                let r = SetClipboardData(CF_HDROP, hmem);
+                if r.is_null() {
+                    GlobalFree(hmem);
+                    return false;
+                }
+                true
+            })();
+            CloseClipboard();
+            ok
+        }
+    }
+
     fn sequence_number(&self) -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
@@ -432,6 +525,10 @@ mod tests {
     use super::*;
     use crate::clipboard::create_clipboard;
     use crate::system::enable_dpi_awareness;
+
+    /// 系统剪贴板是全局共享资源，多个测试并行读写会互相破坏剪贴板内容甚至导致崩溃，
+    /// 因此所有触碰真实剪贴板的测试都用同一把锁串行执行。
+    static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn 绝对坐标归一化正确() {
@@ -473,6 +570,7 @@ mod tests {
 
     #[test]
     fn windows_剪贴板写入读回() {
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cb = create_clipboard();
         let old = cb.get_text();
         let marker = format!("RestDesk 剪贴板自测 {}", std::process::id());
@@ -501,10 +599,53 @@ mod tests {
 
     #[test]
     fn windows_剪贴板默认构造可用() {
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = WindowsClipboard::default();
         let mut cb = WindowsClipboard::new();
         // 读取当前剪贴板不应崩溃
         let _ = cb.get_text();
+        let _ = cb.get_files();
         let _ = cb.sequence_number();
+    }
+
+    #[test]
+    fn windows_剪贴板文件列表写入读回() {
+        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cb = create_clipboard();
+        // 保存原来的剪贴板（文本或文件列表二选一），测试结束后恢复
+        let old_files = cb.get_files();
+        let old_text = if old_files.is_empty() { cb.get_text() } else { None };
+
+        let dir = std::env::temp_dir();
+        let f1 = dir.join(format!("restdesk-clip-{}-一.txt", std::process::id()));
+        let f2 = dir.join(format!("restdesk-clip-{}-二.txt", std::process::id()));
+        let _ = std::fs::write(&f1, "a");
+        let _ = std::fs::write(&f2, "b");
+
+        let paths = vec![f1.clone(), f2.clone()];
+        assert!(cb.set_files(&paths), "写入文件剪贴板失败");
+        let back = cb.get_files();
+        assert_eq!(back.len(), 2, "读回文件数量不符: {back:?}");
+        // 盘符大小写可能被系统规范化，统一按忽略大小写比较
+        assert!(back[0].to_string_lossy().eq_ignore_ascii_case(&f1.to_string_lossy()), "back={back:?}");
+        assert!(back[1].to_string_lossy().eq_ignore_ascii_case(&f2.to_string_lossy()), "back={back:?}");
+        assert_eq!(cb.get_text(), None, "文件列表存在时不应读到文本");
+
+        // 空列表应被拒绝
+        assert!(!cb.set_files(&[]));
+
+        // 写回文本后文件列表消失
+        assert!(cb.set_text("restdesk-text"));
+        assert!(cb.get_files().is_empty());
+        assert_eq!(cb.get_text().as_deref(), Some("restdesk-text"));
+
+        // 恢复原剪贴板
+        if !old_files.is_empty() {
+            let _ = cb.set_files(&old_files);
+        } else if let Some(old_text) = old_text {
+            let _ = cb.set_text(&old_text);
+        }
+        let _ = std::fs::remove_file(&f1);
+        let _ = std::fs::remove_file(&f2);
     }
 }

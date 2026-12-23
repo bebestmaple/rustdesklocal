@@ -1,26 +1,68 @@
 //! 被控端 + 主控端端到端集成测试。
 //!
-//! 全部走回环 TCP（127.0.0.1），被控端使用测试替身后端（合成屏幕 + 记录型输入 + 内存剪贴板），
-//! 不触碰真实屏幕、鼠标与系统剪贴板。
+//! 全部走回环 TCP（127.0.0.1），被控端使用测试替身后端（合成屏幕 + 记录型输入 + 内存剪贴板
+//! + 记录型隐私屏），不触碰真实屏幕、鼠标、系统剪贴板，也不会弹出真实隐私屏遮罩。
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use restdesk_client::{ClientEvent, ClientSession, ConnectError, ConnectOptions};
-use restdesk_platform::ClipboardAccess;
+use restdesk_client::{ClientEvent, ClientSession, ConnectError, ConnectOptions, FileTransferUpdate};
 use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState};
+use restdesk_platform::ClipboardAccess;
 use restdesk_protocol::{AuthFail, FrameKind, InputEvent, KeyCode, MouseButton, OwnedVideoFrame};
 use restdesk_transport::Conn;
 
-/// 启动一台使用测试后端的被控端（端口由系统分配）。
+static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
+
+/// 测试用临时目录，析构时删除。
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("restdesk-it-{}-{}-{}", std::process::id(), tag, n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 启动一台使用测试后端的被控端（端口由系统分配，接收目录使用临时目录）。
 fn start_test_host(backend: &TestBackend, password: &str) -> (HostService, Arc<HostState>, std::net::SocketAddr) {
+    let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let recv_dir = std::env::temp_dir().join(format!("restdesk-it-recv-{}-{}", std::process::id(), n));
+    let (host, state, addr) = start_test_host_with_dir(backend, password, recv_dir.clone());
+    let _ = std::fs::remove_dir_all(&recv_dir);
+    (host, state, addr)
+}
+
+/// 启动测试被控端并指定接收目录（便于验证文件传输落盘位置）。
+fn start_test_host_with_dir(
+    backend: &TestBackend,
+    password: &str,
+    receive_dir: PathBuf,
+) -> (HostService, Arc<HostState>, std::net::SocketAddr) {
     let mut cfg = HostConfig::new("123456789", "TEST-HOST", 0);
     cfg.password = password.to_string();
     cfg.fps = 25;
     cfg.quality = 80;
+    cfg.receive_dir = receive_dir;
     let backend_arc: Arc<dyn HostBackend> = Arc::new(backend.clone());
     let host = HostService::start(cfg, backend_arc).expect("启动被控端失败");
     // 监听地址是 0.0.0.0:port，回环连接需改用 127.0.0.1:port
@@ -351,5 +393,244 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     // 发 Bye 正常结束
     let bye = restdesk_protocol::ByeMsg { reason: "测试结束".into() };
     conn.write_frame(FrameKind::Bye, &encode_json(&bye).unwrap()).unwrap();
+    host.stop();
+}
+
+#[test]
+fn 隐私屏开关经被控端确认并在断开会话时自动关闭() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 初始：记录型遮罩未开启，也没有主动推送的 Privacy 事件
+    assert!(!backend.privacy().is_enabled());
+
+    // 开启：被控端回发 enabled=true，遮罩状态与活跃客户端信息同步更新
+    session.send_privacy(true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(_)));
+    assert!(matches!(ev, Some(ClientEvent::Privacy(true))), "应收到开启确认: {ev:?}");
+    assert!(backend.privacy().is_enabled());
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.active().is_some_and(|a| a.is_privacy_on())
+    }));
+
+    // 关闭：回发 enabled=false
+    session.send_privacy(false).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(_)));
+    assert!(matches!(ev, Some(ClientEvent::Privacy(false))), "应收到关闭确认: {ev:?}");
+    assert!(!backend.privacy().is_enabled());
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.active().is_some_and(|a| !a.is_privacy_on())
+    }));
+
+    // 再次开启后直接断开：会话结束必须自动撤下遮罩并释放占位
+    session.send_privacy(true).unwrap();
+    assert!(matches!(
+        wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(true))),
+        Some(ClientEvent::Privacy(true))
+    ));
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert!(!backend.privacy().is_enabled(), "会话结束后隐私屏遮罩应自动关闭");
+
+    host.stop();
+}
+
+#[test]
+fn 系统不支持隐私屏时返回关闭状态() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    backend.privacy().set_fail_on_enable(true);
+
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    session.send_privacy(true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| matches!(e, ClientEvent::Privacy(_)));
+    assert!(matches!(ev, Some(ClientEvent::Privacy(false))), "不支持时应回发关闭状态: {ev:?}");
+    assert!(!backend.privacy().is_enabled());
+    assert!(state.active().is_some_and(|a| !a.is_privacy_on()));
+
+    session.close();
+    host.stop();
+}
+
+/// 收集文件传输事件，直到收齐 `expect_count` 个已结束的文件。
+fn collect_finished_transfers(
+    session: &ClientSession,
+    expect_count: usize,
+    timeout: Duration,
+) -> HashMap<u32, FileTransferUpdate> {
+    let deadline = Instant::now() + timeout;
+    let mut finished: HashMap<u32, FileTransferUpdate> = HashMap::new();
+    while Instant::now() < deadline && finished.len() < expect_count {
+        match session.events().try_recv() {
+            Ok(ClientEvent::FileTransfer(u)) => {
+                assert!(u.transferred <= u.total, "进度不应超过总量: {u:?}");
+                if u.finished {
+                    finished.insert(u.id, u);
+                }
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    finished
+}
+
+#[test]
+fn 发送多个文件到被控端并写入被控端剪贴板() {
+    let recv = TempDir::new("recv");
+    let src = TempDir::new("src");
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) =
+        start_test_host_with_dir(&backend, "880012", recv.path().to_path_buf());
+
+    // 准备：大于一个数据块（64 KiB）的二进制文件、空文件、中文文件名
+    let big_data: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    let big = src.path().join("report.bin");
+    std::fs::write(&big, &big_data).unwrap();
+    let empty = src.path().join("空文件.txt");
+    std::fs::write(&empty, b"").unwrap();
+    let chinese = src.path().join("中文 名称.txt");
+    std::fs::write(&chinese, "你好，RestDesk".as_bytes()).unwrap();
+
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let ids = session.send_files(&[big.clone(), empty.clone(), chinese.clone()], true).unwrap();
+    assert_eq!(ids, vec![1, 2, 3]);
+
+    let finished = collect_finished_transfers(&session, 3, Duration::from_secs(10));
+    assert_eq!(finished.len(), 3, "应收到 3 个文件的完成事件: {finished:?}");
+    for id in [1u32, 2, 3] {
+        let u = finished.get(&id).expect("缺少文件完成事件");
+        assert!(u.ok, "文件 {id} 应发送成功: {u:?}");
+        assert!(u.error.is_none());
+        assert_eq!(u.transferred, u.total);
+        assert!(u.remote_path.is_some(), "成功事件应带被控端保存路径");
+    }
+
+    // 落盘内容与源文件逐一比对（文件名含中文与空格）
+    assert_eq!(std::fs::read(recv.path().join("report.bin")).unwrap(), big_data);
+    assert_eq!(std::fs::read(recv.path().join("空文件.txt")).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::read(recv.path().join("中文 名称.txt")).unwrap(),
+        "你好，RestDesk".as_bytes()
+    );
+    let big_remote = finished[&1].remote_path.clone().unwrap();
+    assert!(big_remote.ends_with("report.bin"), "remote_path={big_remote}");
+    // 被控端状态记录最近接收的文件（应为最后一个文件）
+    assert!(wait_until(Duration::from_secs(2), || {
+        state.last_received_file().is_some_and(|p| p.ends_with("中文 名称.txt"))
+    }));
+
+    // 全部成功后应通知被控端把 3 个文件放入其剪贴板（供被控端 Ctrl+V 粘贴）
+    let host_clip = backend.clipboard();
+    assert!(
+        wait_until(Duration::from_secs(3), || host_clip.lock().unwrap().get_files().len() == 3),
+        "被控端剪贴板应包含 3 个文件"
+    );
+    let files = host_clip.lock().unwrap().get_files();
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, vec!["report.bin", "空文件.txt", "中文 名称.txt"]);
+    for p in &files {
+        assert!(p.exists(), "剪贴板中的文件应真实存在: {p:?}");
+    }
+
+    // 文件剪贴板不应被当成文本回发给主控端
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Clipboard(t)) => panic!("文件剪贴板不应作为文本回发: {t}"),
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 文件参数非法时立即返回错误且不产生传输事件() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let src = TempDir::new("src-bad");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    let err = session.send_files(&[], false).unwrap_err();
+    assert!(err.contains("没有要发送的文件"), "err={err}");
+    let missing = src.path().join("不存在.txt");
+    let err = session.send_files(&[missing], false).unwrap_err();
+    assert!(err.contains("无法读取文件"), "err={err}");
+    // 目录不是普通文件
+    let err = session.send_files(&[src.path().to_path_buf()], false).unwrap_err();
+    assert!(err.contains("不是普通文件"), "err={err}");
+    // 再混入一个合法文件：整批仍应被拒绝（先校验全部）
+    let ok_file = src.path().join("ok.txt");
+    std::fs::write(&ok_file, "ok").unwrap();
+    let err = session
+        .send_files(&[ok_file, src.path().join("missing2.txt")], false)
+        .unwrap_err();
+    assert!(err.contains("无法读取文件"), "err={err}");
+    // 没有任何文件传输事件产生
+    sleep(Duration::from_millis(200));
+    assert!(!matches!(session.events().try_recv(), Ok(ClientEvent::FileTransfer(_))));
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 被控端无法创建接收目录时主控端收到失败事件() {
+    let tmp = TempDir::new("blocked");
+    // 用普通文件占住目录位置，使被控端的 create_dir_all 失败
+    let blocker = tmp.path().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) =
+        start_test_host_with_dir(&backend, "880012", blocker.join("recv-subdir"));
+
+    let src = TempDir::new("src-blocked");
+    let file = src.path().join("a.txt");
+    std::fs::write(&file, b"hello").unwrap();
+
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let ids = session.send_files(&[file], true).unwrap();
+    assert_eq!(ids, vec![1]);
+    let finished = collect_finished_transfers(&session, 1, Duration::from_secs(5));
+    let u = finished.get(&1).expect("应收到失败事件");
+    assert!(u.finished && !u.ok, "{u:?}");
+    let err = u.error.clone().unwrap_or_default();
+    assert!(err.contains("创建接收目录失败"), "err={err}");
+    assert!(u.remote_path.is_none());
+    // 失败时不应通知写剪贴板
+    assert!(backend.clipboard().lock().unwrap().get_files().is_empty());
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 发送过程中断开连接时文件传输线程能及时结束() {
+    let recv = TempDir::new("recv-drop");
+    let src = TempDir::new("src-drop");
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) =
+        start_test_host_with_dir(&backend, "880012", recv.path().to_path_buf());
+
+    // 4 MiB 文件：在回环上需要多个数据块，断开时发送线程应快速停止
+    let big = src.path().join("big.bin");
+    std::fs::write(&big, vec![0xABu8; 4 * 1024 * 1024]).unwrap();
+
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let ids = session.send_files(&[big], false).unwrap();
+    assert_eq!(ids.len(), 1);
+    // 开始后立刻关闭会话
+    session.close();
+    // close 已清空等待表并关闭连接：不应卡住（这里能执行到说明 close 返回）
+    assert!(!session.is_connected());
     host.stop();
 }

@@ -255,6 +255,84 @@ pub struct QualityMsg {
     pub quality: u8,
 }
 
+/// 双向：隐私屏开关。
+///
+/// 主控端发送 `enabled` 请求开启/关闭被控端的隐私屏（遮蔽被控端物理屏幕、但不出现在抓屏结果中）；
+/// 被控端应用后回发实际生效状态（例如系统不支持抓屏排除时回 `enabled=false`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivacyMsg {
+    pub enabled: bool,
+}
+
+/// 文件块负载头长度：`id(4, BE)`。
+pub const FILE_CHUNK_HEADER_LEN: usize = 4;
+
+/// 单个文件块的最大数据长度（256 KiB），用于拒绝异常大的块。
+pub const MAX_FILE_CHUNK_DATA: usize = 256 * 1024;
+
+/// 编码一个文件块负载：`id(4, BE) + data`。
+pub fn encode_file_chunk(id: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FILE_CHUNK_HEADER_LEN + data.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// 解码文件块负载，返回 `(文件 id, 数据切片)`。
+pub fn decode_file_chunk(payload: &[u8]) -> Result<(u32, &[u8]), ProtocolError> {
+    if payload.len() < FILE_CHUNK_HEADER_LEN {
+        return Err(ProtocolError::InvalidFileChunk);
+    }
+    let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let data = &payload[FILE_CHUNK_HEADER_LEN..];
+    if data.len() > MAX_FILE_CHUNK_DATA {
+        return Err(ProtocolError::InvalidFileChunk);
+    }
+    Ok((id, data))
+}
+
+/// 客户端 -> 服务端：发送文件前的元数据。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileOffer {
+    /// 本次文件传输的编号（同一次会话内唯一）
+    pub id: u32,
+    /// 文件名（不含路径）
+    pub name: String,
+    /// 文件字节数
+    pub size: u64,
+    /// 传输完成后是否把该文件放入被控端剪贴板（供被控端 Ctrl+V 粘贴）
+    #[serde(default)]
+    pub to_clipboard: bool,
+}
+
+/// 服务端 -> 客户端：是否接受本次文件传输。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileAccept {
+    pub id: u32,
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 客户端 -> 服务端：文件数据已全部发送完毕。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileDone {
+    pub id: u32,
+}
+
+/// 服务端 -> 客户端：文件接收结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileResult {
+    pub id: u32,
+    pub ok: bool,
+    /// 成功时文件在被控端的保存路径
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 失败原因
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +533,88 @@ mod tests {
     fn 非法_json_返回协议错误() {
         let r: Result<Challenge, _> = decode_json(b"{not json");
         assert!(matches!(r, Err(ProtocolError::Json(_))));
+    }
+
+    #[test]
+    fn 隐私屏与文件传输消息_json_往返() {
+        let p = PrivacyMsg { enabled: true };
+        let back: PrivacyMsg = decode_json(&encode_json(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+
+        let offer = FileOffer {
+            id: 7,
+            name: "年度报告.docx".into(),
+            size: 1_234_567_890,
+            to_clipboard: true,
+        };
+        let json = String::from_utf8(encode_json(&offer).unwrap()).unwrap();
+        assert!(json.contains("\"to_clipboard\":true"));
+        let back: FileOffer = decode_json(json.as_bytes()).unwrap();
+        assert_eq!(back, offer);
+        // to_clipboard 缺省为 false，兼容旧报文
+        let back: FileOffer = decode_json(br#"{"id":1,"name":"a.txt","size":3}"#).unwrap();
+        assert!(!back.to_clipboard);
+
+        let accept = FileAccept {
+            id: 7,
+            accepted: true,
+            reason: None,
+        };
+        let json = String::from_utf8(encode_json(&accept).unwrap()).unwrap();
+        assert!(!json.contains("reason"));
+        let back: FileAccept = decode_json(json.as_bytes()).unwrap();
+        assert_eq!(back, accept);
+
+        let reject = FileAccept {
+            id: 7,
+            accepted: false,
+            reason: Some("已有文件正在传输".into()),
+        };
+        assert_eq!(decode_json::<FileAccept>(&encode_json(&reject).unwrap()).unwrap(), reject);
+
+        let done = FileDone { id: 7 };
+        assert_eq!(decode_json::<FileDone>(&encode_json(&done).unwrap()).unwrap(), done);
+
+        let ok = FileResult {
+            id: 7,
+            ok: true,
+            path: Some(r"C:\Users\me\Downloads\RestDesk\年度报告.docx".into()),
+            reason: None,
+        };
+        let json = String::from_utf8(encode_json(&ok).unwrap()).unwrap();
+        assert!(!json.contains("reason"));
+        assert_eq!(decode_json::<FileResult>(json.as_bytes()).unwrap(), ok);
+
+        let fail = FileResult {
+            id: 7,
+            ok: false,
+            path: None,
+            reason: Some("文件大小不匹配".into()),
+        };
+        let json = String::from_utf8(encode_json(&fail).unwrap()).unwrap();
+        assert!(!json.contains("path"));
+        assert_eq!(decode_json::<FileResult>(json.as_bytes()).unwrap(), fail);
+    }
+
+    #[test]
+    fn 文件块负载编解码() {
+        let payload = encode_file_chunk(0x0102_0304, b"hello");
+        assert_eq!(payload.len(), FILE_CHUNK_HEADER_LEN + 5);
+        assert_eq!(&payload[..4], &[1, 2, 3, 4]);
+        assert_eq!(decode_file_chunk(&payload).unwrap(), (0x0102_0304, &b"hello"[..]));
+
+        // 空数据块合法
+        assert_eq!(decode_file_chunk(&[0, 0, 0, 9]).unwrap(), (9, &[][..]));
+
+        // 头部不完整
+        assert_eq!(decode_file_chunk(&[]), Err(ProtocolError::InvalidFileChunk));
+        assert_eq!(decode_file_chunk(&[0, 0, 0]), Err(ProtocolError::InvalidFileChunk));
+
+        // 超过单块上限
+        let big = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA + 1]);
+        assert_eq!(decode_file_chunk(&big), Err(ProtocolError::InvalidFileChunk));
+        // 恰好等于上限可通过
+        let max = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA]);
+        assert_eq!(decode_file_chunk(&max).unwrap().1.len(), MAX_FILE_CHUNK_DATA);
     }
 }

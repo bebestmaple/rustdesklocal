@@ -1,7 +1,17 @@
 //! RestDesk 入口：默认启动桌面图形界面；支持 `--selftest` 程序自检、`--version`、`--help`。
+//!
+//! 关于控制台窗口：
+//! - 调试版（`cargo build` / `cargo run`）保留控制台子系统，方便直接看到日志与 `--selftest` 输出；
+//! - 发布版（`cargo build --release`）使用 Windows GUI 子系统，启动时不再弹出黑色控制台窗口；
+//!   从命令行运行时通过 [`attach_parent_console`] 附加到父进程控制台，`--version`/`--help`/`--selftest`
+//!   的输出仍然可见，同时自检还会把报告写入输出目录下的 `selftest-report.txt`。
+
+// 发布版使用 GUI 子系统：不创建控制台窗口（调试版保留控制台便于诊断）
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod config;
+mod file_dialog;
 mod keymap_egui;
 mod logger;
 mod selftest;
@@ -82,7 +92,68 @@ fn print_help() {
     );
 }
 
+/// 发布版为 GUI 子系统进程，从命令行（cmd / PowerShell）启动时标准句柄为空。
+/// 这里附加到父进程控制台并把标准输入/输出/错误绑定到新的控制台，
+/// 使 `--version`、`--help`、`--selftest` 的输出仍可显示；从资源管理器双击启动（没有父控制台）时静默跳过。
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    unsafe {
+        // 标准输出已有效（例如被重定向到文件/管道）时保持原样
+        let existing = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !existing.is_null() && existing != INVALID_HANDLE_VALUE {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        // 附加成功后把标准句柄指向新的控制台
+        let out_name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let out = CreateFileW(
+            out_name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if !out.is_null() && out != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_OUTPUT_HANDLE, out);
+            SetStdHandle(STD_ERROR_HANDLE, out);
+        }
+        let in_name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+        let inp = CreateFileW(
+            in_name.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if !inp.is_null() && inp != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_INPUT_HANDLE, inp);
+        }
+    }
+}
+
+/// 非 Windows 或调试版无需附加控制台。
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
+
 fn main() -> ExitCode {
+    // 发布版若从命令行启动，先附加到父进程控制台，保证后续 println!/eprintln! 可见
+    attach_parent_console();
     // 进程启动即开启 DPI 感知，保证截屏像素与鼠标坐标一致
     restdesk_platform::system::enable_dpi_awareness();
 
@@ -106,41 +177,61 @@ fn main() -> ExitCode {
     }
 }
 
-/// 命令行自检：结果打印到标准输出。
+/// 命令行自检：结果打印到标准输出，并同时写入 `<输出目录>/selftest-report.txt`（便于无控制台时查看）。
 fn run_selftest_cli(out_dir: &Path) -> ExitCode {
-    println!("RestDesk 自检开始（真实屏幕采集 + 本机回环连接；不注入键鼠、不发送剪贴板）");
-    match selftest::run_selftest(out_dir) {
+    let mut lines: Vec<String> = vec![
+        format!("RestDesk {} 自检报告", env!("CARGO_PKG_VERSION")),
+        "RestDesk 自检开始（真实屏幕采集 + 本机回环连接；不注入键鼠、不发送剪贴板）".to_string(),
+    ];
+    let code = match selftest::run_selftest(out_dir) {
         Ok(report) => {
-            println!("  被控端主屏尺寸: {}x{}", report.screen_width, report.screen_height);
-            println!(
+            lines.push(format!("  被控端主屏尺寸: {}x{}", report.screen_width, report.screen_height));
+            lines.push(format!(
                 "  收到画面帧: {} 帧，共 {} 字节（{:.1} KiB）",
                 report.frames_received,
                 report.total_bytes,
                 report.total_bytes as f64 / 1024.0
-            );
-            println!(
+            ));
+            lines.push(format!(
                 "  JPEG 解码校验: 成功 {} 帧，失败 {} 帧",
                 report.decoded_ok, report.decode_failed
-            );
-            println!(
+            ));
+            lines.push(format!(
                 "  证据帧已保存: {} 张，目录: {}",
                 report.frames_saved,
                 report.out_dir.display()
-            );
-            println!("  耗时: {:.2} 秒", report.elapsed.as_secs_f32());
+            ));
+            lines.push(format!("  耗时: {:.2} 秒", report.elapsed.as_secs_f32()));
             if report.decoded_ok > 0 && report.decode_failed == 0 {
-                println!("自检通过");
+                lines.push("自检通过".to_string());
                 ExitCode::SUCCESS
             } else {
-                println!("自检失败：存在无法解码的画面帧");
+                lines.push("自检失败：存在无法解码的画面帧".to_string());
                 ExitCode::FAILURE
             }
         }
         Err(e) => {
-            eprintln!("自检失败: {e}");
+            lines.push(format!("自检失败: {e}"));
             ExitCode::FAILURE
         }
+    };
+
+    for line in &lines {
+        println!("{line}");
     }
+
+    // 写入报告文件：发布版以 GUI 子系统运行且没有可附加的控制台时，仍可从文件查看结果
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        eprintln!("写入自检报告失败（无法创建目录 {}）: {e}", out_dir.display());
+    } else {
+        let report_path = out_dir.join("selftest-report.txt");
+        let mut text = lines.join("\r\n");
+        text.push_str("\r\n");
+        if let Err(e) = std::fs::write(&report_path, text) {
+            eprintln!("写入自检报告 {} 失败: {e}", report_path.display());
+        }
+    }
+    code
 }
 
 /// 启动图形界面。

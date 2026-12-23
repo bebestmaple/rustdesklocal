@@ -90,6 +90,26 @@ fn parse_host(host: &str) -> Result<Ipv4Addr, String> {
         .map_err(|_| format!("无效的 IPv4 地址：{h}（例如 192.168.1.20）"))
 }
 
+/// 校验连接目标不是本机：禁止回环地址（127.0.0.0/8、localhost）、未指定地址（0.0.0.0）
+/// 以及本机任一网卡 IPv4 地址，避免“自己连自己”。
+pub fn validate_target_not_self(addr: SocketAddr, local_ips: &[Ipv4Addr]) -> Result<(), String> {
+    let IpAddr::V4(ip) = addr.ip() else {
+        return Err("仅支持 IPv4 局域网地址".to_string());
+    };
+    if ip.is_loopback() {
+        return Err("不能连接本机：禁止使用回环地址（127.0.0.1 / localhost），请输入其它电脑的局域网 IP".to_string());
+    }
+    if ip.is_unspecified() {
+        return Err("不能连接本机：0.0.0.0 不是有效的目标地址，请输入其它电脑的局域网 IP".to_string());
+    }
+    if local_ips.contains(&ip) {
+        return Err(format!(
+            "不能连接本机：{ip} 是本机的局域网地址，请输入其它电脑的 IP"
+        ));
+    }
+    Ok(())
+}
+
 /// 生成放行 RestDesk 端口的 Windows 防火墙命令（管理员命令行执行）。
 pub fn firewall_commands(discovery_port: u16, control_port: u16) -> [String; 2] {
     [
@@ -110,7 +130,7 @@ fn error_banner(ui: &mut egui::Ui, text: &str) {
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("✗ {text}")).color(Color32::from_rgb(254, 226, 226)));
+            ui.label(RichText::new(format!("× {text}")).color(Color32::from_rgb(254, 226, 226)));
         });
 }
 
@@ -144,6 +164,8 @@ pub struct RestDeskApp {
     settings_fps: u8,
     settings_quality: u8,
     settings_fixed_pwd: String,
+    /// 设置页密码模式：`true` 使用自定义密码，`false` 使用每次启动随机生成的密码
+    settings_use_custom_pwd: bool,
     settings_message: Option<(String, bool)>,
 }
 
@@ -157,6 +179,7 @@ impl RestDeskApp {
             settings_fps: cfg.fps,
             settings_quality: cfg.quality,
             settings_fixed_pwd: cfg.fixed_password.clone(),
+            settings_use_custom_pwd: !cfg.fixed_password.is_empty(),
             settings_message: None,
             cfg,
             cfg_path,
@@ -175,7 +198,11 @@ impl RestDeskApp {
             toast: None,
         };
         app.start_host();
-        app.start_discovery();
+        if app.cfg.discovery_enabled {
+            app.start_discovery();
+        } else {
+            log::info!("局域网自动发现已在配置中关闭，启动时不监听 UDP 发现端口");
+        }
         app
     }
 
@@ -236,6 +263,36 @@ impl RestDeskApp {
                 log::error!("局域网发现服务启动失败: {e}");
                 self.discovery = None;
             }
+        }
+    }
+
+    /// 开启或关闭局域网自动发现：立即生效并写入配置。
+    fn set_discovery_enabled(&mut self, enabled: bool) {
+        if self.cfg.discovery_enabled == enabled {
+            return;
+        }
+        self.cfg.discovery_enabled = enabled;
+        if let Err(e) = self.cfg.save(&self.cfg_path) {
+            log::warn!("保存配置失败: {e}");
+            self.push_toast(format!("保存配置失败：{e}"), true);
+        }
+        if enabled {
+            // 重新开启时换一本空的设备簿，避免展示关闭前的过期设备
+            self.book = Arc::new(DeviceBook::new());
+            self.start_discovery();
+            if self.discovery.is_some() {
+                log::info!("局域网自动发现已开启");
+                self.push_toast("已开启局域网自动发现", false);
+            } else {
+                self.push_toast("局域网自动发现启动失败（UDP 端口可能被占用）", true);
+            }
+        } else {
+            if let Some(mut d) = self.discovery.take() {
+                d.stop();
+            }
+            self.book = Arc::new(DeviceBook::new());
+            log::info!("局域网自动发现已关闭");
+            self.push_toast("已关闭局域网自动发现，仍可通过输入 IP 直接连接", false);
         }
     }
 
@@ -343,6 +400,12 @@ impl RestDeskApp {
                 return;
             }
         };
+        // 严禁本机连本机：拒绝回环地址与本机任一网卡地址
+        let local_ips = discovery::local_ipv4_addresses();
+        if let Err(msg) = validate_target_not_self(addr, &local_ips) {
+            dialog.error = Some(msg);
+            return;
+        }
         let password = dialog.password.trim().to_string();
         if password.is_empty() {
             dialog.error = Some("请输入被控端的访问密码".to_string());
@@ -468,8 +531,16 @@ impl RestDeskApp {
                     });
                     ui.add_space(40.0);
                     // 右：访问密码
+                    let is_custom_pwd = !self.cfg.fixed_password.is_empty();
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("访问密码").color(colors::MUTED).size(13.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("访问密码").color(colors::MUTED).size(13.0));
+                            ui.label(
+                                RichText::new(if is_custom_pwd { "自定义密码" } else { "随机密码 · 每次启动自动生成" })
+                                    .color(colors::MUTED)
+                                    .size(12.0),
+                            );
+                        });
                         let pwd = self
                             .host
                             .as_ref()
@@ -496,16 +567,10 @@ impl RestDeskApp {
                             if ui.small_button("复制").clicked() && self.host.is_some() {
                                 self.copy_text(&pwd, "访问密码已复制到剪贴板");
                             }
-                            if ui.small_button("刷新").clicked() {
+                            // 仅随机密码模式提供“刷新”；自定义密码请在“设置”页修改
+                            if !is_custom_pwd && ui.small_button("刷新").clicked() {
                                 let refreshed = if let Some(h) = &self.host {
-                                    let new_pwd = h.state().refresh_password();
-                                    if !self.cfg.fixed_password.is_empty() {
-                                        // 固定密码模式下刷新：把新密码写回配置，重启后保持不变
-                                        self.cfg.fixed_password = new_pwd;
-                                        if let Err(e) = self.cfg.save(&self.cfg_path) {
-                                            log::warn!("保存配置失败: {e}");
-                                        }
-                                    }
+                                    h.state().refresh_password();
                                     true
                                 } else {
                                     false
@@ -517,7 +582,14 @@ impl RestDeskApp {
                                 }
                             }
                         });
-                        ui.label(theme::muted("主控端连接本机时需要输入此密码").small());
+                        ui.label(
+                            theme::muted(if is_custom_pwd {
+                                "主控端连接本机时需要输入此自定义密码（可在“设置”页修改或改回随机密码）"
+                            } else {
+                                "主控端连接本机时需要输入此密码；重启 RestDesk 后会自动更换"
+                            })
+                            .small(),
+                        );
                     });
                 });
 
@@ -618,6 +690,14 @@ impl RestDeskApp {
                                     theme::format_bytes(client.bytes.load(Ordering::Relaxed)),
                                     client.fps()
                                 )));
+                                ui.label(theme::muted(format!(
+                                    "隐私屏：{}",
+                                    if client.is_privacy_on() {
+                                        "已开启（本机屏幕显示遮罩，主控端仍可正常操作）"
+                                    } else {
+                                        "未开启"
+                                    }
+                                )));
                             }
                             None => {
                                 ui.label(theme::muted("当前没有主控端连接本机"));
@@ -633,6 +713,50 @@ impl RestDeskApp {
                 });
             });
 
+            // ---- 文件传输（接收目录与最近接收记录） ----
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("文件传输与隐私屏").strong().size(15.0));
+                ui.add_space(4.0);
+                let receive_dir = self
+                    .host
+                    .as_ref()
+                    .map(|h| h.state().receive_dir().display().to_string())
+                    .unwrap_or_else(|| restdesk_platform::system::default_receive_dir().display().to_string());
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("文件接收目录："));
+                    ui.monospace(receive_dir);
+                });
+                let last = self
+                    .host
+                    .as_ref()
+                    .and_then(|h| h.state().last_received_file());
+                match last {
+                    Some(path) => {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("最近接收的文件："));
+                            ui.monospace(path);
+                        });
+                    }
+                    None => {
+                        ui.label(theme::muted("最近接收的文件：暂无"));
+                    }
+                }
+                ui.label(
+                    theme::muted(
+                        "主控端在远程会话中点击“发送文件”，或直接在本机复制文件（资源管理器 Ctrl+C），文件会自动传到本机接收目录；复制方式还会写入本机剪贴板，可在资源管理器中直接 Ctrl+V 粘贴。",
+                    )
+                    .small(),
+                );
+                ui.label(
+                    theme::muted(
+                        "隐私屏由主控端在远程会话中开启：开启后本机屏幕显示全屏黑色遮罩（遮罩不会被主控端截到），但本地键鼠仍可正常使用。",
+                    )
+                    .small(),
+                );
+            });
+
             // ---- 使用提示 ----
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
@@ -641,9 +765,10 @@ impl RestDeskApp {
                 ui.add_space(4.0);
                 for line in [
                     "1. 在另一台同一局域网的电脑上运行 RestDesk，打开“局域网设备”页即可看到本机；",
-                    "2. 点击“连接”，输入本机上方显示的 6 位访问密码，即可看到并控制本机屏幕；",
-                    "3. 若对方列表为空：请确认两台电脑在同一网段，并在对方电脑的“设置”页按提示放行防火墙（UDP 21117 / TCP 21118）；",
-                    "4. 同一时间只允许一个主控端连接；本机正在被控时其它主控端会收到“被控端忙”的提示。",
+                    "2. 点击“连接”，输入本机上方显示的访问密码（随机密码或自定义密码），即可看到并控制本机屏幕；",
+                    "3. 若对方列表为空：请确认两台电脑在同一网段、对方已开启“局域网自动发现”，并在对方电脑的“设置”页按提示放行防火墙（UDP 21117 / TCP 21118）；也可以直接输入本机“连接地址”中的 IP:端口 连接；",
+                    "4. 同一时间只允许一个主控端连接；本机正在被控时其它主控端会收到“被控端忙”的提示；",
+                    "5. 为避免自己控制自己，RestDesk 禁止连接本机（本机 IP 与 127.0.0.1 均会被拒绝），请从另一台电脑连接。",
                 ] {
                     ui.label(theme::muted(line).size(13.0));
                 }
@@ -658,12 +783,18 @@ impl RestDeskApp {
         ui.horizontal(|ui| {
             ui.heading("局域网设备");
             ui.add_space(12.0);
-            if ui.button("刷新").clicked() {
+            // 自动发现开关：即时启停并写入配置
+            let mut discovery_on = self.cfg.discovery_enabled;
+            if ui.checkbox(&mut discovery_on, "启用局域网自动发现").changed() {
+                self.set_discovery_enabled(discovery_on);
+            }
+            ui.label(theme::muted(format!("（UDP {} 广播）", self.cfg.discovery_port)));
+            ui.add_space(8.0);
+            let can_refresh = self.cfg.discovery_enabled && self.discovery.is_some();
+            if ui.add_enabled(can_refresh, egui::Button::new("刷新")).clicked() {
                 if let Some(d) = &self.discovery {
                     let n = d.query();
                     self.push_toast(format!("已发送发现查询（{n} 个广播目标）"), false);
-                } else {
-                    self.push_toast("局域网发现服务未启动", true);
                 }
             }
             if ui.button("手动输入地址连接").clicked() {
@@ -672,34 +803,45 @@ impl RestDeskApp {
         });
         ui.add_space(4.0);
 
-        // 手动添加发现目标（单播）
-        ui.horizontal(|ui| {
-            ui.label(theme::muted("找不到设备？输入对方 IP 添加单播发现目标："));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.manual_addr)
-                    .hint_text(format!("例如 192.168.1.20（默认 UDP {}）", self.cfg.discovery_port))
-                    .desired_width(300.0),
-            );
-            if ui.button("添加").clicked() {
-                let text = self.manual_addr.trim().to_string();
-                match parse_target(&text, self.cfg.discovery_port) {
-                    Ok(addr) => {
-                        let added = if let Some(d) = &self.discovery {
-                            d.add_target(addr);
-                            true
-                        } else {
-                            false
-                        };
-                        if added {
-                            self.manual_addr.clear();
-                            self.push_toast(format!("已添加发现目标 {addr}，等待对方公告（约 2 秒）"), false);
-                        } else {
-                            self.push_toast("局域网发现服务未启动，无法添加", true);
+        // 手动添加发现目标（单播）；关闭自动发现时禁用
+        ui.add_enabled_ui(self.cfg.discovery_enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::muted("找不到设备？输入对方 IP 添加单播发现目标："));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.manual_addr)
+                        .hint_text(format!("例如 192.168.1.20（默认 UDP {}）", self.cfg.discovery_port))
+                        .desired_width(300.0),
+                );
+                if ui.button("添加").clicked() {
+                    let text = self.manual_addr.trim().to_string();
+                    match parse_target(&text, self.cfg.discovery_port) {
+                        Ok(addr) => {
+                            // 禁止把本机地址添加为发现目标
+                            match validate_target_not_self(addr, &discovery::local_ipv4_addresses()) {
+                                Err(msg) => self.push_toast(msg, true),
+                                Ok(()) => {
+                                    let added = if let Some(d) = &self.discovery {
+                                        d.add_target(addr);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if added {
+                                        self.manual_addr.clear();
+                                        self.push_toast(
+                                            format!("已添加发现目标 {addr}，等待对方公告（约 2 秒）"),
+                                            false,
+                                        );
+                                    } else {
+                                        self.push_toast("局域网发现服务未启动，无法添加", true);
+                                    }
+                                }
+                            }
                         }
+                        Err(msg) => self.push_toast(msg, true),
                     }
-                    Err(msg) => self.push_toast(msg, true),
                 }
-            }
+            });
         });
         ui.add_space(10.0);
 
@@ -707,7 +849,22 @@ impl RestDeskApp {
         let discovery_running = self.discovery.is_some();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if !discovery_running {
+            if !self.cfg.discovery_enabled {
+                Frame::NONE
+                    .fill(Color32::from_rgb(30, 41, 59))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "局域网自动发现已关闭：本机不会广播，也不会接收其它设备的公告。可点击上方“手动输入地址连接”，直接输入对方 IP 与访问密码连接。",
+                            )
+                            .color(colors::TEXT),
+                        );
+                    });
+                ui.add_space(10.0);
+            } else if !discovery_running {
                 error_banner(
                     ui,
                     "局域网发现服务未启动（UDP 端口可能被占用），暂无法自动发现设备；仍可通过“手动输入地址连接”直接连接。",
@@ -717,14 +874,22 @@ impl RestDeskApp {
             if devices.is_empty() {
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("暂未发现局域网内其它运行 RestDesk 的设备").strong());
-                    ui.add_space(4.0);
-                    ui.label(theme::muted(
-                        "请确认：两台电脑连接到同一个局域网（同一路由器或交换机）；对方已运行 RestDesk；Windows 防火墙已放行 UDP 21117 与 TCP 21118。",
-                    ));
-                    ui.label(theme::muted(
-                        "设备默认每 2 秒广播一次公告，也可点击上方“刷新”立即探测，或输入对方 IP 添加单播发现目标。",
-                    ));
+                    if !self.cfg.discovery_enabled {
+                        ui.label(RichText::new("局域网自动发现已关闭").strong());
+                        ui.add_space(4.0);
+                        ui.label(theme::muted(
+                            "点击上方“手动输入地址连接”，输入对方电脑“本机”页显示的 IP（默认端口 21118）与访问密码即可连接。",
+                        ));
+                    } else {
+                        ui.label(RichText::new("暂未发现局域网内其它运行 RestDesk 的设备").strong());
+                        ui.add_space(4.0);
+                        ui.label(theme::muted(
+                            "请确认：两台电脑连接到同一个局域网（同一路由器或交换机）；对方已运行 RestDesk 且已开启“启用局域网自动发现”；Windows 防火墙已放行 UDP 21117 与 TCP 21118。",
+                        ));
+                        ui.label(theme::muted(
+                            "设备默认每 2 秒广播一次公告，也可点击上方“刷新”立即探测，或输入对方 IP 添加单播发现目标。",
+                        ));
+                    }
                 });
             } else {
                 for dev in &devices {
@@ -805,18 +970,29 @@ impl RestDeskApp {
                         ui.add(egui::Slider::new(&mut self.settings_quality, 30..=95));
                         ui.end_row();
 
-                        ui.label("固定访问密码");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings_fixed_pwd)
-                                .password(true)
-                                .hint_text("留空表示每次启动随机生成")
-                                .desired_width(220.0),
-                        );
+                        ui.label("访问密码验证方式");
+                        ui.vertical(|ui| {
+                            ui.radio_value(
+                                &mut self.settings_use_custom_pwd,
+                                false,
+                                "随机密码（每次启动自动生成 6 位数字）",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut self.settings_use_custom_pwd, true, "自定义密码");
+                                ui.add_enabled(
+                                    self.settings_use_custom_pwd,
+                                    egui::TextEdit::singleline(&mut self.settings_fixed_pwd)
+                                        .password(true)
+                                        .hint_text("4-64 个字符")
+                                        .desired_width(200.0),
+                                );
+                            });
+                        });
                         ui.end_row();
                     });
                 ui.add_space(4.0);
                 ui.label(
-                    theme::muted("固定密码留空时每次启动都会随机生成 6 位数字密码；填写 4-64 个字符并保存后立即生效。控制端口需重启 RestDesk 后生效。")
+                    theme::muted("随机密码模式每次启动都会生成新的 6 位数字密码；自定义密码为 4-64 个字符，保存后立即生效并长期保持不变。控制端口需重启 RestDesk 后生效。")
                         .small(),
                 );
                 ui.add_space(8.0);
@@ -849,6 +1025,10 @@ impl RestDeskApp {
                     ui.label(theme::muted("日志文件："));
                     ui.monospace(crate::config::log_dir().join("restdesk.log").display().to_string());
                 });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("文件接收目录："));
+                    ui.monospace(restdesk_platform::system::default_receive_dir().display().to_string());
+                });
             });
 
             ui.add_space(14.0);
@@ -875,10 +1055,12 @@ impl RestDeskApp {
                 ui.add_space(4.0);
                 for line in [
                     "• 仅接受来自私有网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8）的主控端连接，公网地址一律拒绝。",
-                    "• 连接需要访问密码：密码经挑战-响应 HMAC-SHA256 验证，不在网络上明文传输。",
+                    "• 连接需要访问密码：密码经挑战-响应 HMAC-SHA256 验证，不在网络上明文传输；支持每次启动随机密码或自定义密码。",
                     "• 同一来源 IP 在 2 分钟内连续 5 次密码错误将被锁定 60 秒。",
-                    "• 同一时间只允许一个主控端会话，忙碌时会自动拒绝新的连接。",
-                    "• 已知限制：屏幕与键鼠数据在认证后以明文传输（未做链路加密），请仅在可信局域网内使用；暂不支持文件传输、多显示器与输入法文本直传。",
+                    "• 同一时间只允许一个主控端会话，忙碌时会自动拒绝新的连接；禁止主控端连接本机自身。",
+                    "• 隐私屏：主控端开启后本机显示全屏遮罩且遮罩不会被主控端截屏看到，需要 Windows 10 2004 及以上；遮罩只做视觉遮蔽，不阻断本地键鼠。",
+                    "• 文件传输：主控端可点击“发送文件”或直接复制文件（Ctrl+C）后粘贴到被控端（被控端 Ctrl+V），文件保存在接收目录；仅支持主控端 → 被控端方向，不支持断点续传。",
+                    "• 已知限制：屏幕、键鼠、剪贴板与文件数据在认证后以明文传输（未做链路加密），请仅在可信局域网内使用；暂不支持多显示器与输入法文本直传。",
                 ] {
                     ui.label(theme::muted(line).size(13.0));
                 }
@@ -897,13 +1079,16 @@ impl RestDeskApp {
                 return;
             }
         }
-        let fixed = self.settings_fixed_pwd.trim().to_string();
-        if !fixed.is_empty() && !(4..=64).contains(&fixed.len()) {
-            self.settings_message = Some((
-                "固定密码长度需为 4-64 个字符（留空表示使用随机密码）".to_string(),
-                true,
-            ));
-            return;
+        let mut fixed = String::new();
+        if self.settings_use_custom_pwd {
+            fixed = self.settings_fixed_pwd.trim().to_string();
+            if !(4..=64).contains(&fixed.len()) {
+                self.settings_message = Some((
+                    "自定义密码长度需为 4-64 个字符（或改选随机密码）".to_string(),
+                    true,
+                ));
+                return;
+            }
         }
         new_cfg.fixed_password = fixed;
         new_cfg.fps = self.settings_fps.clamp(1, 60);
@@ -961,7 +1146,7 @@ impl RestDeskApp {
                     .interactive(!dialog.busy),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new("访问密码（被控端“本机”页面显示的 6 位密码）").size(13.0));
+            ui.label(RichText::new("访问密码（被控端“本机”页面显示的访问密码）").size(13.0));
             let pwd_edit = ui.add(
                 egui::TextEdit::singleline(&mut dialog.password)
                     .password(true)
@@ -973,7 +1158,7 @@ impl RestDeskApp {
 
             if let Some(err) = &dialog.error {
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("✗ {err}")).color(colors::DANGER));
+                ui.label(RichText::new(format!("× {err}")).color(colors::DANGER));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -1140,5 +1325,32 @@ mod tests {
     fn 默认端口常量符合文档() {
         assert_eq!(DEFAULT_CONTROL_PORT, 21118);
         assert_eq!(DEFAULT_DISCOVERY_PORT, 21117);
+    }
+
+    #[test]
+    fn 禁止连接本机回环地址与本机网卡地址() {
+        let local = vec![Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(10, 0, 0, 5)];
+        let mk = |s: &str| s.parse::<SocketAddr>().unwrap();
+
+        // 其它局域网电脑允许连接
+        assert!(validate_target_not_self(mk("192.168.1.20:21118"), &local).is_ok());
+        // 回环、未指定、本机任一网卡地址一律拒绝
+        for bad in [
+            "127.0.0.1:21118",
+            "127.0.0.2:21118",
+            "0.0.0.0:21118",
+            "192.168.1.10:21118",
+            "10.0.0.5:21119",
+        ] {
+            let err = validate_target_not_self(mk(bad), &local).unwrap_err();
+            assert!(err.contains("不能连接本机"), "{bad} -> {err}");
+        }
+        // 通过解析得到的 localhost 与本机 IP 同样被拒绝
+        let localhost = parse_target("localhost", 21118).unwrap();
+        assert!(validate_target_not_self(localhost, &local).is_err());
+        let own_ip = parse_target("192.168.1.10:21118", 21118).unwrap();
+        assert!(validate_target_not_self(own_ip, &local).is_err());
+        // 本机没有任何网卡信息时，回环地址仍被拒绝
+        assert!(validate_target_not_self(mk("127.0.0.1:21118"), &[]).is_err());
     }
 }

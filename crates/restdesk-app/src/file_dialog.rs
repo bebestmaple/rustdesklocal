@@ -1,0 +1,132 @@
+//! Windows 多选文件对话框（`GetOpenFileNameW`）与选择结果解析。
+//!
+//! 解析逻辑抽成纯函数 [`parse_open_file_buffer`]，便于在无窗口环境下单元测试；
+//! 非 Windows 平台返回空列表（远程会话中的“发送文件”按钮仅在 Windows 上可用）。
+
+use std::path::PathBuf;
+
+/// 解析 `GetOpenFileNameW` 多选缓冲按 NUL 切分后的结果：
+/// - 空列表：用户取消或没有选择；
+/// - 仅 1 项：单选，该项即完整路径；
+/// - 多项：首项是所在目录，后续各项是文件名，需拼接为完整路径。
+pub fn parse_open_file_buffer(items: &[String]) -> Vec<PathBuf> {
+    match items.len() {
+        0 => Vec::new(),
+        1 => {
+            if items[0].is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(&items[0])]
+            }
+        }
+        _ => {
+            let dir = PathBuf::from(&items[0]);
+            items[1..]
+                .iter()
+                .filter(|name| !name.is_empty())
+                .map(|name| dir.join(name))
+                .collect()
+        }
+    }
+}
+
+/// 弹出系统“打开文件”对话框让用户选择一个或多个文件；取消时返回空列表。
+#[cfg(windows)]
+pub fn pick_files() -> Vec<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+        OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    // 32K 个宽字符的路径缓冲，足够一次选择大量文件
+    const BUF_LEN: usize = 32 * 1024;
+
+    let mut buf = vec![0u16; BUF_LEN];
+    // 过滤器与标题都需要以双 NUL 结尾
+    let filter: Vec<u16> = "所有文件\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "选择要发送的文件\0".encode_utf16().collect();
+
+    // SAFETY: OPENFILENAMEW 为纯 C 结构体，全零初始化后按官方字段填充；
+    // 缓冲、过滤器与标题在调用期间均保持有效。
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = BUF_LEN as u32;
+    ofn.Flags = OFN_ALLOWMULTISELECT
+        | OFN_EXPLORER
+        | OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_HIDEREADONLY;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+
+    // 缓冲以双 NUL 结尾：按 NUL 切分成字符串列表后交给纯函数解析
+    let mut items: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let Some(rel_end) = buf[start..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        if rel_end == 0 {
+            break;
+        }
+        let end = start + rel_end;
+        items.push(String::from_utf16_lossy(&buf[start..end]));
+        start = end + 1;
+    }
+    parse_open_file_buffer(&items)
+}
+
+/// 非 Windows 平台没有系统文件对话框，直接返回空列表。
+#[cfg(not(windows))]
+pub fn pick_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn 单选时返回完整路径() {
+        let got = parse_open_file_buffer(&strs(&[r"C:\Users\me\报告.pdf"]));
+        assert_eq!(got, vec![PathBuf::from(r"C:\Users\me\报告.pdf")]);
+    }
+
+    #[test]
+    fn 多选时首项为目录其余为文件名() {
+        let got = parse_open_file_buffer(&strs(&[
+            r"C:\Users\me\Desktop",
+            "a.txt",
+            "中文 文件.docx",
+            "c.bin",
+        ]));
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from(r"C:\Users\me\Desktop\a.txt"),
+                PathBuf::from(r"C:\Users\me\Desktop\中文 文件.docx"),
+                PathBuf::from(r"C:\Users\me\Desktop\c.bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn 空结果或空名称被忽略() {
+        assert!(parse_open_file_buffer(&[]).is_empty());
+        assert!(parse_open_file_buffer(&strs(&[""]).to_vec()).is_empty());
+        // 多选场景下空文件名跳过
+        let got = parse_open_file_buffer(&strs(&[r"D:\data", "", "x.txt"]));
+        assert_eq!(got, vec![PathBuf::from(r"D:\data\x.txt")]);
+    }
+}

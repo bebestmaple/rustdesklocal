@@ -1,18 +1,21 @@
-//! 远程会话视图：显示远端画面、把本机鼠标键盘事件转发给被控端、双向同步剪贴板文本。
+//! 远程会话视图：显示远端画面、把本机鼠标键盘事件转发给被控端、双向同步剪贴板（文本与文件）、
+//! 发送文件、开关隐私屏。
 //!
 //! 坐标约定：界面上的显示矩形（`img_rect`）按比例适配画布居中；
 //! 鼠标位置按比例换算为被控端主屏像素坐标后发送。
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, Frame, Margin, Pos2, Rect, RichText, TextureHandle, TextureOptions,
 };
-use restdesk_client::{ClientEvent, ClientSession};
+use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate};
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{InputEvent, KeyCode, MouseButton, SessionInfo};
 
+use crate::file_dialog;
 use crate::keymap_egui::{map_key, map_pointer_button};
 use crate::session_mgr::FramePipeline;
 use crate::ui::theme::{self, colors};
@@ -105,6 +108,30 @@ pub fn modifier_changes(prev: ModState, cur: ModState) -> Vec<(KeyCode, bool)> {
     out
 }
 
+/// 计算文件列表签名（路径 + 大小 + 修改时间），用于判断剪贴板中的文件是否与上次已同步的一致，
+/// 避免同一批文件被反复发送。
+pub fn files_signature(files: &[PathBuf]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for path in files {
+        path.hash(&mut hasher);
+        if let Ok(meta) = std::fs::metadata(path) {
+            meta.len().hash(&mut hasher);
+            if let Ok(modified) = meta.modified() {
+                if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    d.as_nanos().hash(&mut hasher);
+                }
+            }
+        }
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// 判断路径是否可发送（普通文件），用于测试与剪贴板同步前的过滤。
+pub fn is_sendable_file(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
 // ============================================================
 // 码率/帧率统计
 // ============================================================
@@ -158,6 +185,20 @@ impl SessionStats {
 }
 
 // ============================================================
+// 文件传输进度行
+// ============================================================
+
+/// 工具条中展示的一行文件传输进度/结果。
+struct TransferRow {
+    update: FileTransferUpdate,
+    /// 结束时刻（结束后保留一段时间再自动移除）
+    done_at: Option<Instant>,
+}
+
+/// 已结束的文件传输行保留时长。
+const TRANSFER_ROW_LINGER: Duration = Duration::from_secs(8);
+
+// ============================================================
 // 会话视图
 // ============================================================
 
@@ -191,6 +232,14 @@ pub struct SessionView {
     last_mouse: Option<(i32, i32)>,
     /// 是否处于全屏显示
     fullscreen: bool,
+    /// 是否请求开启隐私屏（以被控端回发确认的实际状态为准）
+    privacy_requested: bool,
+    /// 最近一次已同步到被控端剪贴板的文件列表签名（避免同一批文件重复发送）
+    last_synced_files: Option<String>,
+    /// 正在/最近发送的文件传输进度
+    transfers: Vec<TransferRow>,
+    /// 工具条上的短暂提示（文案 + 到期时间）
+    notice: Option<(String, Instant)>,
 }
 
 impl SessionView {
@@ -218,6 +267,74 @@ impl SessionView {
             modifiers: ModState::default(),
             last_mouse: None,
             fullscreen: false,
+            privacy_requested: false,
+            last_synced_files: None,
+            transfers: Vec::new(),
+            notice: None,
+        }
+    }
+
+    /// 在工具条上显示一条短暂提示（4 秒后自动消失）。
+    fn set_notice(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    /// 在后台线程中发送多个文件到被控端（普通“发送文件”，不写入被控端剪贴板）。
+    fn start_send_files(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.session.send_files(paths, false) {
+            Ok(ids) => {
+                log::info!("开始发送 {} 个文件到被控端（传输编号 {:?}）", ids.len(), ids);
+                self.set_notice(format!("开始发送 {} 个文件…", ids.len()));
+            }
+            Err(e) => {
+                log::warn!("发送文件失败: {e}");
+                self.set_notice(format!("发送文件失败：{e}"));
+            }
+        }
+    }
+
+    /// 本机剪贴板发生变化：优先按文件列表处理（复制文件 → 远程粘贴），否则按文本同步。
+    fn sync_local_clipboard(&mut self) {
+        let files = self.local_clipboard.get_files();
+        if !files.is_empty() {
+            let sig = files_signature(&files);
+            if self.last_synced_files.as_deref() == Some(sig.as_str()) {
+                return;
+            }
+            match self.session.send_files(&files, true) {
+                Ok(ids) => {
+                    log::info!(
+                        "检测到本机复制了 {} 个文件，发送到被控端剪贴板（传输编号 {:?}）",
+                        files.len(),
+                        ids
+                    );
+                    self.last_synced_files = Some(sig);
+                    self.last_synced_clip = None;
+                    self.set_notice(format!(
+                        "检测到复制的 {} 个文件，正在发送到被控端剪贴板（Ctrl+V 可粘贴）…",
+                        files.len()
+                    ));
+                }
+                Err(e) => {
+                    log::warn!("发送剪贴板文件失败: {e}");
+                    self.set_notice(format!("发送剪贴板文件失败：{e}"));
+                }
+            }
+            return;
+        }
+        if let Some(text) = self.local_clipboard.get_text() {
+            let is_echo = self.last_synced_clip.as_deref() == Some(text.as_str());
+            if !text.is_empty() && !is_echo {
+                if let Err(e) = self.session.send_clipboard(&text) {
+                    log::debug!("发送剪贴板失败: {e}");
+                } else {
+                    self.last_synced_clip = Some(text);
+                    self.last_synced_files = None;
+                }
+            }
         }
     }
 
@@ -255,7 +372,49 @@ impl SessionView {
                             self.last_clip_seq = self.local_clipboard.sequence_number();
                         }
                         self.last_synced_clip = Some(text);
+                        // 本机剪贴板已被远端文本覆盖，之后再复制文件应视为新的文件列表
+                        self.last_synced_files = None;
                         self.clipboard_flash = Some(Instant::now());
+                    }
+                }
+                Ok(ClientEvent::Privacy(actual)) => {
+                    // 以被控端回发的实际状态为准；请求开启却被回发关闭说明系统不支持
+                    let requested = self.privacy_requested;
+                    self.privacy_requested = actual;
+                    if actual {
+                        self.set_notice("已开启隐私屏：被控端本地屏幕已遮蔽");
+                    } else if requested {
+                        self.set_notice("被控端不支持隐私屏（需要 Windows 10 2004 及以上）");
+                    } else {
+                        self.set_notice("已关闭隐私屏");
+                    }
+                }
+                Ok(ClientEvent::FileTransfer(update)) => {
+                    if update.finished {
+                        if update.ok {
+                            log::info!(
+                                "文件已发送到被控端：{} -> {}",
+                                update.name,
+                                update.remote_path.as_deref().unwrap_or("?")
+                            );
+                        } else {
+                            log::warn!(
+                                "文件发送失败：{} -> {}",
+                                update.name,
+                                update.error.as_deref().unwrap_or("未知错误")
+                            );
+                        }
+                    }
+                    let now_row = Instant::now();
+                    if let Some(row) = self.transfers.iter_mut().find(|r| r.update.id == update.id) {
+                        let finished = update.finished;
+                        row.update = update;
+                        if finished && row.done_at.is_none() {
+                            row.done_at = Some(now_row);
+                        }
+                    } else {
+                        let done_at = if update.finished { Some(now_row) } else { None };
+                        self.transfers.push(TransferRow { update, done_at });
                     }
                 }
                 Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
@@ -287,27 +446,20 @@ impl SessionView {
             }
         }
 
-        // 3. 统计刷新
+        // 3. 统计刷新；清理已结束并超过保留时长的文件传输行
         let now = Instant::now();
         self.stats.tick(now);
+        self.transfers
+            .retain(|row| row.done_at.map_or(true, |t| now.saturating_duration_since(t) < TRANSFER_ROW_LINGER));
 
-        // 4. 本机剪贴板变化 -> 发送到被控端（400ms 防抖）
+        // 4. 本机剪贴板变化 -> 发送到被控端（400ms 防抖；优先文件列表，其次文本）
         if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
             self.last_clip_poll = now;
             let seq = self.local_clipboard.sequence_number();
             if self.clipboard_sync {
                 if seq != self.last_clip_seq {
                     self.last_clip_seq = seq;
-                    if let Some(text) = self.local_clipboard.get_text() {
-                        let is_echo = self.last_synced_clip.as_deref() == Some(text.as_str());
-                        if !text.is_empty() && !is_echo {
-                            if let Err(e) = self.session.send_clipboard(&text) {
-                                log::debug!("发送剪贴板失败: {e}");
-                            } else {
-                                self.last_synced_clip = Some(text);
-                            }
-                        }
-                    }
+                    self.sync_local_clipboard();
                 }
             } else {
                 // 关闭同步期间只跟随序列号，避免重新开启时误发旧内容
@@ -374,6 +526,23 @@ impl SessionView {
     pub fn show(&mut self, ui: &mut egui::Ui) -> SessionAction {
         let mut action = SessionAction::None;
 
+        // 支持把文件直接拖进窗口发送到被控端
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let files: Vec<PathBuf> = dropped.into_iter().filter(|p| is_sendable_file(p)).collect();
+            if files.is_empty() {
+                self.set_notice("拖入的内容中没有可发送的文件");
+            } else {
+                self.start_send_files(&files);
+            }
+        }
+
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
             .frame(
@@ -400,6 +569,11 @@ impl SessionView {
                     {
                         ui.label(RichText::new("剪贴板已同步").color(colors::SUCCESS).small());
                     }
+                    if let Some((text, until)) = &self.notice {
+                        if Instant::now() < *until {
+                            ui.label(RichText::new(text.clone()).color(colors::WARN).small());
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(theme::danger_button("断开连接")).clicked() {
                             self.session.close();
@@ -409,9 +583,70 @@ impl SessionView {
                         if ui.button(full_label).clicked() {
                             self.toggle_fullscreen(ui.ctx());
                         }
+                        if ui.button("发送文件").clicked() {
+                            let paths = file_dialog::pick_files();
+                            self.start_send_files(&paths);
+                        }
+                        let mut privacy = self.privacy_requested;
+                        if ui.checkbox(&mut privacy, "隐私屏").changed() {
+                            self.privacy_requested = privacy;
+                            if let Err(e) = self.session.send_privacy(privacy) {
+                                log::warn!("发送隐私屏指令失败: {e}");
+                                self.set_notice(format!("发送隐私屏指令失败：{e}"));
+                            }
+                        }
                         ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
                     });
                 });
+
+                // 文件传输进度/结果列表（没有传输时隐藏）
+                if !self.transfers.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    for row in &self.transfers {
+                        let u = &row.update;
+                        ui.horizontal(|ui| {
+                            if u.finished {
+                                if u.ok {
+                                    let dest = u.remote_path.clone().unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(format!("√ {} 已发送到 {dest}", u.name))
+                                            .color(colors::SUCCESS)
+                                            .small(),
+                                    );
+                                } else {
+                                    let err = u.error.clone().unwrap_or_else(|| "未知错误".to_string());
+                                    ui.label(
+                                        RichText::new(format!("× {} 发送失败：{err}", u.name))
+                                            .color(colors::DANGER)
+                                            .small(),
+                                    );
+                                }
+                            } else {
+                                let frac = if u.total == 0 {
+                                    1.0
+                                } else {
+                                    (u.transferred as f32 / u.total as f32).clamp(0.0, 1.0)
+                                };
+                                ui.label(RichText::new(format!("↑ {}", u.name)).small());
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(160.0)
+                                        .show_percentage(),
+                                );
+                                ui.label(
+                                    theme::muted(format!(
+                                        "{}/{}",
+                                        theme::format_bytes(u.transferred),
+                                        theme::format_bytes(u.total)
+                                    ))
+                                    .small(),
+                                );
+                            }
+                        });
+                    }
+                }
             });
 
         // ---------- 中央远程画面 ----------
@@ -664,5 +899,35 @@ mod tests {
         assert!((stats.fps - 0.5).abs() < 1e-3);
         assert!((stats.kbps - 20.0).abs() < 1e-2);
         assert_eq!(stats.total_frames, 3);
+    }
+
+    #[test]
+    fn 文件列表签名稳定且随列表与文件变化() {
+        let dir = std::env::temp_dir().join(format!("restdesk-sig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"hello").unwrap();
+        std::fs::write(&b, b"world").unwrap();
+
+        // 同一列表签名稳定
+        let s1 = files_signature(&[a.clone(), b.clone()]);
+        assert_eq!(s1, files_signature(&[a.clone(), b.clone()]));
+        // 顺序、数量不同则签名不同
+        assert_ne!(s1, files_signature(&[b.clone(), a.clone()]));
+        assert_ne!(s1, files_signature(&[a.clone()]));
+        assert_ne!(files_signature(&[]), s1);
+        // 文件内容（大小）变化后签名变化
+        std::fs::write(&a, b"hello world, longer content").unwrap();
+        assert_ne!(s1, files_signature(&[a.clone(), b.clone()]));
+        // 不存在的路径也能计算签名；is_sendable_file 仅接受普通文件
+        let ghost = dir.join("不存在.bin");
+        assert!(!is_sendable_file(&ghost));
+        assert!(is_sendable_file(&a));
+        assert!(!is_sendable_file(&dir));
+        assert_eq!(files_signature(&[ghost.clone()]), files_signature(&[ghost]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

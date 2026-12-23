@@ -3,7 +3,8 @@
 //! 通过 trait 把操作系统相关能力与业务逻辑解耦：
 //! - [`screen`]：屏幕采集（Windows 使用 GDI `BitBlt` 到 DIB 内存）
 //! - [`input`]：键鼠输入注入（Windows 使用 `SendInput`）
-//! - [`clipboard`]：剪贴板文本读写（Windows 使用 `CF_UNICODETEXT`）
+//! - [`clipboard`]：剪贴板文本与文件列表读写（Windows 使用 `CF_UNICODETEXT` / `CF_HDROP`）
+//! - [`privacy`]：隐私屏遮罩（Windows 使用置顶穿透分层窗口 + `WDA_EXCLUDEFROMCAPTURE`）
 //! - [`keymap`]：平台无关键码到 Windows 虚拟键码的映射
 //! - [`system`]：主机名、DPI 感知等系统辅助
 //!
@@ -13,6 +14,7 @@
 pub mod clipboard;
 pub mod input;
 pub mod keymap;
+pub mod privacy;
 pub mod screen;
 pub mod system;
 
@@ -23,6 +25,7 @@ use std::fmt;
 
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
+pub use privacy::{PrivacyShield, create_privacy_shield};
 pub use screen::{ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source};
 
 /// 平台能力错误。

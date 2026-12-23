@@ -68,7 +68,10 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
     while frames.len() < 5 && Instant::now() < deadline {
         match session.events().try_recv() {
             Ok(ClientEvent::Frame(f)) => frames.push(f),
-            Ok(ClientEvent::Latency(_)) | Ok(ClientEvent::Clipboard(_)) => {}
+            Ok(ClientEvent::Latency(_))
+            | Ok(ClientEvent::Clipboard(_))
+            | Ok(ClientEvent::Privacy(_))
+            | Ok(ClientEvent::FileTransfer(_)) => {}
             Ok(ClientEvent::Disconnected(reason)) => {
                 disconnected = Some(reason);
                 break;
