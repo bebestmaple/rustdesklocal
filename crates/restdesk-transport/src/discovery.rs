@@ -241,6 +241,8 @@ pub struct DiscoveryHandle {
     busy: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     local_addr: SocketAddr,
+    /// 发送端 socket 副本：仅用于主动发送查询报文（`query`）
+    sender: Option<UdpSocket>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -248,6 +250,26 @@ impl DiscoveryHandle {
     /// 获取设备簿（可跨线程共享）。
     pub fn book(&self) -> Arc<DeviceBook> {
         Arc::clone(&self.book)
+    }
+
+    /// 立即向所有公告目标发送一次查询报文，促使局域网内设备立刻回复公告。
+    ///
+    /// 返回成功发送的目标数量（用于界面上的“刷新”按钮）。
+    pub fn query(&self) -> usize {
+        let Some(socket) = &self.sender else {
+            return 0;
+        };
+        let Ok(data) = serde_json::to_vec(&DiscoveryPacket::Query) else {
+            return 0;
+        };
+        let targets = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sent = 0;
+        for target in targets.iter() {
+            if socket.send_to(&data, target).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// 运行期追加一个单播公告目标（例如手动指定的设备地址），已存在时忽略。
@@ -322,6 +344,8 @@ pub fn start_discovery(cfg: DiscoveryConfig) -> io::Result<DiscoveryHandle> {
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(READ_POLL))?;
     let local_addr = socket.local_addr()?;
+    // 克隆一份 socket 给句柄，用于主动发送查询报文
+    let sender = socket.try_clone().ok();
 
     let book = Arc::new(DeviceBook::new());
     let stop = Arc::new(AtomicBool::new(false));
@@ -356,6 +380,7 @@ pub fn start_discovery(cfg: DiscoveryConfig) -> io::Result<DiscoveryHandle> {
         busy,
         paused,
         local_addr,
+        sender,
         join: Some(join),
     })
 }
@@ -821,5 +846,46 @@ mod tests {
         assert!(h2.book().get("555555555").is_none(), "不应把自己的公告记入设备簿");
         drop(h);
         drop(h2);
+    }
+
+    #[test]
+    fn 主动查询可立即获得设备回复() {
+        // B 不广播、不主动发送、公告间隔很长：只有收到 Query 才会单播回复
+        let mut cfg_b = DiscoveryConfig::new("333333333", "HOST-B", 21118);
+        cfg_b.discovery_port = 0;
+        cfg_b.enable_broadcast = false;
+        cfg_b.interval = Duration::from_secs(30);
+        cfg_b.timeout = Duration::from_secs(5);
+        let b = start_discovery(cfg_b).unwrap();
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), b.local_addr().port());
+
+        let mut cfg_a = DiscoveryConfig::new("444444444", "HOST-A", 21118);
+        cfg_a.discovery_port = 0;
+        cfg_a.enable_broadcast = false;
+        cfg_a.interval = Duration::from_secs(30);
+        cfg_a.timeout = Duration::from_secs(5);
+        cfg_a.extra_targets = vec![addr_b];
+        let a = start_discovery(cfg_a).unwrap();
+
+        // 等待 A 的首轮公告发出（B 应发现 A），此时 B 未公告过，A 的设备簿应为空
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && b.book().get("444444444").is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(b.book().get("444444444").is_some(), "B 应收到 A 的公告");
+        assert!(a.book().get("333333333").is_none(), "查询前 A 不应发现 B");
+
+        // 主动查询：A 发送 Query，B 立即单播回复公告
+        assert!(a.query() >= 1, "应有至少一个查询目标");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut found = false;
+        while Instant::now() < deadline {
+            if a.book().get("333333333").is_some() {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(found, "A 查询后应立即发现 B");
     }
 }

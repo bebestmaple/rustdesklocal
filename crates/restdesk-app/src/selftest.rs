@@ -1,0 +1,147 @@
+//! 程序自检：真实屏幕采集 + 本机回环 TCP 会话，验证“采集 → 编码 → 认证 → 传输 → 解码”整条链路。
+//!
+//! 自检使用真实的 [`SystemBackend`] 采集本机屏幕，但：
+//! - 不注入任何键鼠事件；
+//! - 不主动发送剪贴板内容，因此不会改写系统剪贴板；
+//! - 被控端监听系统分配的临时端口（0），不占用正式的控制端口。
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use restdesk_client::{ClientEvent, ClientSession, ConnectOptions};
+use restdesk_host::{HostBackend, HostConfig, HostService, SystemBackend};
+use restdesk_protocol::OwnedVideoFrame;
+
+use crate::session_mgr::decode_jpeg_frame;
+
+/// 自检使用的被控端设备码。
+pub const SELFTEST_DEVICE_ID: &str = "900000001";
+
+/// 自检报告。
+#[derive(Debug, Clone)]
+pub struct SelfTestReport {
+    /// 被控端报告的主屏宽高
+    pub screen_width: u32,
+    pub screen_height: u32,
+    /// 自检期间收到的画面帧数
+    pub frames_received: usize,
+    /// 已保存为证据文件的帧数
+    pub frames_saved: usize,
+    /// 收到的 JPEG 总字节数
+    pub total_bytes: u64,
+    /// 解码成功 / 失败的帧数
+    pub decoded_ok: usize,
+    pub decode_failed: usize,
+    /// 从发起到收到首帧（或超时）的总耗时
+    pub elapsed: Duration,
+    /// 证据帧所在目录
+    pub out_dir: PathBuf,
+}
+
+/// 运行自检，返回报告；任何关键步骤失败时返回中文错误说明。
+pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("创建输出目录 {} 失败: {e}", out_dir.display()))?;
+
+    let mut cfg = HostConfig::new(SELFTEST_DEVICE_ID, "RESTDESK-SELFTEST", 0);
+    cfg.fps = 10;
+    cfg.quality = 80;
+    let password = cfg.password.clone();
+
+    let backend: Arc<dyn HostBackend> = Arc::new(SystemBackend);
+    let mut host = HostService::start(cfg, backend).map_err(|e| format!("启动被控端失败: {e}"))?;
+    let port = host.local_addr().port();
+    // Windows 上不能连接 0.0.0.0，使用回环地址连接
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, password, "RestDesk 自检主控端"))
+        .map_err(|e| format!("连接本机被控端失败: {e}"))?;
+
+    let info = session.info().clone();
+    let started = Instant::now();
+
+    // 等待屏幕帧：画面静止时被控端不会重新推送，因此“收到若干帧”或“等待超时”都视为正常结束
+    let mut frames: Vec<OwnedVideoFrame> = Vec::new();
+    let mut disconnected: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while frames.len() < 5 && Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Frame(f)) => frames.push(f),
+            Ok(ClientEvent::Latency(_)) | Ok(ClientEvent::Clipboard(_)) => {}
+            Ok(ClientEvent::Disconnected(reason)) => {
+                disconnected = Some(reason);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let elapsed = started.elapsed();
+
+    session.close();
+    host.stop();
+
+    if frames.is_empty() {
+        return Err(match disconnected {
+            Some(reason) => format!("未收到屏幕帧，连接已断开: {reason}"),
+            None => "6 秒内未收到任何屏幕帧".to_string(),
+        });
+    }
+
+    // 解码校验 + 保存前几帧作为证据
+    let mut total_bytes = 0u64;
+    let mut decoded_ok = 0usize;
+    let mut decode_failed = 0usize;
+    let mut frames_saved = 0usize;
+    for (i, frame) in frames.iter().enumerate() {
+        total_bytes += frame.jpeg.len() as u64;
+        match decode_jpeg_frame(frame) {
+            Ok(decoded) => {
+                decoded_ok += 1;
+                if decoded.width != frame.width as u32 || decoded.height != frame.height as u32 {
+                    log::warn!(
+                        "帧 {} 尺寸不一致：头部 {}x{}，实际 {}x{}",
+                        frame.seq,
+                        frame.width,
+                        frame.height,
+                        decoded.width,
+                        decoded.height
+                    );
+                }
+            }
+            Err(e) => {
+                decode_failed += 1;
+                log::warn!("帧 {} 解码失败: {e}", frame.seq);
+            }
+        }
+        if i < 3 {
+            let path = out_dir.join(format!("selftest-frame-{:02}.jpg", i + 1));
+            match fs::write(&path, &frame.jpeg) {
+                Ok(()) => frames_saved += 1,
+                Err(e) => log::warn!("保存证据帧 {} 失败: {e}", path.display()),
+            }
+        }
+    }
+
+    log::info!(
+        "自检完成：屏幕 {}x{}，收到 {} 帧共 {} 字节，解码成功 {} 帧，耗时 {:.2}s",
+        info.screen_width,
+        info.screen_height,
+        frames.len(),
+        total_bytes,
+        decoded_ok,
+        elapsed.as_secs_f32()
+    );
+
+    Ok(SelfTestReport {
+        screen_width: info.screen_width,
+        screen_height: info.screen_height,
+        frames_received: frames.len(),
+        frames_saved,
+        total_bytes,
+        decoded_ok,
+        decode_failed,
+        elapsed,
+        out_dir: out_dir.to_path_buf(),
+    })
+}

@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn 测试后端可记录输入与共享剪贴板() {
         let backend = TestBackend::new(320, 240);
-        let mut screen = backend.create_screen().unwrap();
+        let screen = backend.create_screen().unwrap();
         assert_eq!(screen.dimensions(), (320, 240));
         assert_eq!(backend.screen_created_count(), 1);
 

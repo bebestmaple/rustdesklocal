@@ -1,0 +1,1144 @@
+//! 主应用：本机被控页、局域网设备页、设置页、连接对话框与远程会话切换。
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke,
+};
+use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
+use restdesk_host::{HostConfig, HostService, SystemBackend};
+use restdesk_protocol::DEFAULT_CONTROL_PORT;
+use restdesk_transport::discovery::{
+    self, DeviceBook, DeviceEntry, DiscoveryConfig, DiscoveryHandle, start_discovery,
+};
+
+use crate::config::AppConfig;
+use crate::ui::session_view::{SessionAction, SessionView};
+use crate::ui::theme::{self, colors};
+
+/// 顶部导航页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// 本机：设备码、访问密码、被控开关、连接地址
+    Local,
+    /// 局域网设备：自动发现的设备列表
+    Devices,
+    /// 设置：端口、帧率、质量、固定密码、安全说明
+    Settings,
+}
+
+/// 连接对话框状态。
+struct ConnectDialog {
+    /// 对话框副标题（目标设备名称或“手动输入”）
+    title: String,
+    /// 目标地址文本（`IP` 或 `IP:端口`）
+    addr: String,
+    /// 访问密码
+    password: String,
+    /// 上次连接失败的原因
+    error: Option<String>,
+    /// 是否正在后台连接中
+    busy: bool,
+}
+
+/// 后台连接线程的接收端。
+struct PendingConnect {
+    rx: Receiver<Result<ClientSession, ConnectError>>,
+}
+
+/// 底部短暂提示。
+struct Toast {
+    text: String,
+    is_error: bool,
+    until: Instant,
+}
+
+/// 解析用户输入的设备地址：`IP`、`IP:端口` 或 `localhost[:端口]`。
+///
+/// 未指定端口时使用 `default_port`；只支持 IPv4（局域网场景）。
+pub fn parse_target(text: &str, default_port: u16) -> Result<SocketAddr, String> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Err("请输入被控端地址（例如 192.168.1.20:21118）".to_string());
+    }
+    if let Some((host, port_text)) = s.rsplit_once(':') {
+        let port: u16 = port_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("端口号无效：{port_text}（应为 1-65535）"))?;
+        if port == 0 {
+            return Err("端口号不能为 0".to_string());
+        }
+        let ip = parse_host(host)?;
+        return Ok(SocketAddr::new(IpAddr::V4(ip), port));
+    }
+    let ip = parse_host(s)?;
+    Ok(SocketAddr::new(IpAddr::V4(ip), default_port))
+}
+
+fn parse_host(host: &str) -> Result<Ipv4Addr, String> {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") {
+        return Ok(Ipv4Addr::LOCALHOST);
+    }
+    h.parse::<Ipv4Addr>()
+        .map_err(|_| format!("无效的 IPv4 地址：{h}（例如 192.168.1.20）"))
+}
+
+/// 生成放行 RestDesk 端口的 Windows 防火墙命令（管理员命令行执行）。
+pub fn firewall_commands(discovery_port: u16, control_port: u16) -> [String; 2] {
+    [
+        format!(
+            "netsh advfirewall firewall add rule name=\"RestDesk UDP {discovery_port}\" dir=in action=allow protocol=UDP localport={discovery_port}"
+        ),
+        format!(
+            "netsh advfirewall firewall add rule name=\"RestDesk TCP {control_port}\" dir=in action=allow protocol=TCP localport={control_port}"
+        ),
+    ]
+}
+
+/// 绘制错误横幅。
+fn error_banner(ui: &mut egui::Ui, text: &str) {
+    Frame::NONE
+        .fill(Color32::from_rgb(127, 29, 29))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("✗ {text}")).color(Color32::from_rgb(254, 226, 226)));
+        });
+}
+
+/// RestDesk 主应用。
+pub struct RestDeskApp {
+    cfg: AppConfig,
+    cfg_path: PathBuf,
+    hostname: String,
+    /// 本机被控端服务
+    host: Option<HostService>,
+    /// 被控端启动失败原因
+    host_error: Option<String>,
+    /// 局域网发现服务
+    discovery: Option<DiscoveryHandle>,
+    /// 发现到的设备簿（与发现服务共享）
+    book: Arc<DeviceBook>,
+    tab: Tab,
+    /// 当前远程控制会话（主控端）
+    session: Option<SessionView>,
+    connect_dialog: Option<ConnectDialog>,
+    connecting: Option<PendingConnect>,
+    /// “添加发现目标”输入框
+    manual_addr: String,
+    /// 本机密码是否明文显示
+    password_visible: bool,
+    /// 用于复制文本到系统剪贴板
+    clipboard: Box<dyn restdesk_platform::ClipboardAccess>,
+    toast: Option<Toast>,
+    // ---- 设置页编辑副本 ----
+    settings_port: String,
+    settings_fps: u8,
+    settings_quality: u8,
+    settings_fixed_pwd: String,
+    settings_message: Option<(String, bool)>,
+}
+
+impl RestDeskApp {
+    /// 创建主应用：加载主题、启动被控端与局域网发现服务。
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, cfg_path: PathBuf) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let hostname = restdesk_platform::system::hostname();
+        let mut app = Self {
+            settings_port: cfg.control_port.to_string(),
+            settings_fps: cfg.fps,
+            settings_quality: cfg.quality,
+            settings_fixed_pwd: cfg.fixed_password.clone(),
+            settings_message: None,
+            cfg,
+            cfg_path,
+            hostname,
+            host: None,
+            host_error: None,
+            discovery: None,
+            book: Arc::new(DeviceBook::new()),
+            tab: Tab::Local,
+            session: None,
+            connect_dialog: None,
+            connecting: None,
+            manual_addr: String::new(),
+            password_visible: false,
+            clipboard: restdesk_platform::create_clipboard(),
+            toast: None,
+        };
+        app.start_host();
+        app.start_discovery();
+        app
+    }
+
+    /// 启动被控端（监听控制端口）。
+    fn start_host(&mut self) {
+        let mut hc = HostConfig::new(
+            self.cfg.device_id.clone(),
+            self.hostname.clone(),
+            self.cfg.control_port,
+        );
+        hc.fps = self.cfg.fps;
+        hc.quality = self.cfg.quality;
+        if !self.cfg.fixed_password.is_empty() {
+            hc.password = self.cfg.fixed_password.clone();
+        }
+        match HostService::start(hc, Arc::new(SystemBackend)) {
+            Ok(svc) => {
+                log::info!(
+                    "被控端已启动：监听 0.0.0.0:{}（设备码 {}）",
+                    svc.local_addr().port(),
+                    self.cfg.device_id
+                );
+                self.host = Some(svc);
+                self.host_error = None;
+            }
+            Err(e) => {
+                log::error!("被控端启动失败（端口 {}）: {e}", self.cfg.control_port);
+                self.host_error = Some(format!(
+                    "被控端启动失败：无法监听 TCP 端口 {}（{e}）。端口可能已被其它程序占用，可在“设置”中更换端口并重启 RestDesk。",
+                    self.cfg.control_port
+                ));
+                self.host = None;
+            }
+        }
+    }
+
+    /// 启动局域网发现服务（UDP 广播/查询）。
+    fn start_discovery(&mut self) {
+        let control_port = self
+            .host
+            .as_ref()
+            .map(|h| h.local_addr().port())
+            .unwrap_or(self.cfg.control_port);
+        let mut dc = DiscoveryConfig::new(
+            self.cfg.device_id.clone(),
+            self.hostname.clone(),
+            control_port,
+        );
+        dc.discovery_port = self.cfg.discovery_port;
+        match start_discovery(dc) {
+            Ok(handle) => {
+                let addr = handle.local_addr();
+                self.book = handle.book();
+                self.discovery = Some(handle);
+                log::info!("局域网发现服务已启动（UDP {addr}）");
+            }
+            Err(e) => {
+                log::error!("局域网发现服务启动失败: {e}");
+                self.discovery = None;
+            }
+        }
+    }
+
+    /// 把被控端的忙碌/暂停状态同步到发现公告中。
+    fn sync_discovery(&mut self) {
+        let Some(handle) = &self.discovery else {
+            return;
+        };
+        let (busy, paused) = match &self.host {
+            Some(h) => {
+                let st = h.state();
+                (st.is_busy(), st.is_paused())
+            }
+            None => (false, false),
+        };
+        if handle.is_busy() != busy {
+            handle.set_busy(busy);
+        }
+        if handle.is_paused() != paused {
+            handle.set_paused(paused);
+        }
+    }
+
+    /// 弹出底部提示（错误提示停留更久）。
+    fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        let text = text.into();
+        if is_error {
+            log::warn!("{text}");
+        } else {
+            log::info!("{text}");
+        }
+        let ms = if is_error { 4500 } else { 2500 };
+        self.toast = Some(Toast {
+            text,
+            is_error,
+            until: Instant::now() + Duration::from_millis(ms),
+        });
+    }
+
+    /// 把文本写入系统剪贴板并给出提示。
+    fn copy_text(&mut self, text: &str, ok_msg: &str) {
+        let ok = self.clipboard.set_text(text);
+        if ok {
+            self.push_toast(ok_msg, false);
+        } else {
+            self.push_toast("写入系统剪贴板失败", true);
+        }
+    }
+
+    /// 每帧的后台推进：连接结果、会话事件、发现状态同步。
+    fn tick(&mut self, ctx: &egui::Context) {
+        self.drain_connect_result(ctx);
+        if let Some(session) = &mut self.session {
+            session.poll(ctx);
+        }
+        self.sync_discovery();
+    }
+
+    /// 检查后台连接线程的结果。
+    fn drain_connect_result(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.connecting else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(Ok(session)) => {
+                let info = session.info().clone();
+                log::info!("已连接到 {}（{}）@ {}×{}", info.hostname, info.device_id, info.screen_width, info.screen_height);
+                self.connecting = None;
+                self.connect_dialog = None;
+                self.session = Some(SessionView::new(session, ctx));
+            }
+            Ok(Err(e)) => {
+                log::warn!("连接失败: {e}");
+                self.connecting = None;
+                let msg = e.zh_message();
+                if let Some(dialog) = &mut self.connect_dialog {
+                    dialog.busy = false;
+                    dialog.error = Some(msg);
+                } else {
+                    self.push_toast(msg, true);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.connecting = None;
+                if let Some(dialog) = &mut self.connect_dialog {
+                    dialog.busy = false;
+                    dialog.error = Some("连接线程异常退出".to_string());
+                }
+            }
+        }
+    }
+
+    /// 提交连接对话框：解析地址并在后台线程连接（避免阻塞界面）。
+    fn submit_connect(&mut self, dialog: &mut ConnectDialog) {
+        let addr_text = dialog.addr.trim();
+        if addr_text.is_empty() {
+            dialog.error = Some("请输入被控端地址（例如 192.168.1.20:21118）".to_string());
+            return;
+        }
+        let addr = match parse_target(addr_text, DEFAULT_CONTROL_PORT) {
+            Ok(a) => a,
+            Err(msg) => {
+                dialog.error = Some(msg);
+                return;
+            }
+        };
+        let password = dialog.password.trim().to_string();
+        if password.is_empty() {
+            dialog.error = Some("请输入被控端的访问密码".to_string());
+            return;
+        }
+        let client_name = format!("{} (RestDesk)", self.hostname);
+        let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
+        let spawned = std::thread::Builder::new()
+            .name("restdesk-app-connect".to_string())
+            .spawn(move || {
+                let result = ClientSession::connect(ConnectOptions::new(addr, password, client_name));
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                log::info!("正在连接 {addr} …");
+                self.connecting = Some(PendingConnect { rx });
+                dialog.busy = true;
+                dialog.error = None;
+            }
+            Err(e) => {
+                dialog.error = Some(format!("无法创建连接线程: {e}"));
+            }
+        }
+    }
+
+    /// 为某台设备打开连接对话框。
+    fn open_connect_dialog(&mut self, title: String, addr: String) {
+        self.connect_dialog = Some(ConnectDialog {
+            title,
+            addr,
+            password: String::new(),
+            error: None,
+            busy: false,
+        });
+    }
+
+    // ============================================================
+    // 界面绘制
+    // ============================================================
+
+    /// 顶部导航栏。
+    fn show_nav(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("restdesk-nav")
+            .frame(
+                Frame::NONE
+                    .fill(colors::PANEL)
+                    .inner_margin(Margin::symmetric(20, 10))
+                    .stroke(Stroke::new(1.0, colors::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("RestDesk").size(20.0).strong().color(colors::PRIMARY));
+                    ui.label(RichText::new("局域网远程桌面").size(13.0).color(colors::MUTED));
+                    ui.add_space(24.0);
+                    for (tab, label) in [
+                        (Tab::Local, "本机"),
+                        (Tab::Devices, "局域网设备"),
+                        (Tab::Settings, "设置"),
+                    ] {
+                        let selected = self.tab == tab;
+                        let text = if selected {
+                            RichText::new(label).strong().color(Color32::WHITE)
+                        } else {
+                            RichText::new(label).color(colors::MUTED)
+                        };
+                        if ui.selectable_label(selected, text).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (text, color) = match (&self.host, &self.session) {
+                            (Some(_), Some(s)) => {
+                                (format!("正在控制 {}", s.host_name()), colors::SUCCESS)
+                            }
+                            (Some(_), None) => ("本机可被控".to_string(), colors::SUCCESS),
+                            (None, _) => ("被控端未启动".to_string(), colors::DANGER),
+                        };
+                        ui.label(RichText::new(format!("● {text}")).color(color).size(13.0));
+                    });
+                });
+            });
+    }
+
+    /// 当前页签的主体内容。
+    fn show_page(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(colors::BG).inner_margin(Margin::same(22)))
+            .show(ui, |ui| match self.tab {
+                Tab::Local => self.ui_local(ui),
+                Tab::Devices => self.ui_devices(ui),
+                Tab::Settings => self.ui_settings(ui),
+            });
+    }
+
+    /// “本机”页：设备码、访问密码、被控开关、连接地址与当前状态。
+    fn ui_local(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("本机");
+            ui.add_space(4.0);
+
+            if let Some(err) = &self.host_error {
+                error_banner(ui, err);
+                ui.add_space(12.0);
+            }
+
+            // ---- 设备码 / 访问密码 / 被控开关 ----
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    // 左：设备码
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("本机设备码").color(colors::MUTED).size(13.0));
+                        ui.label(
+                            RichText::new(theme::format_device_code(&self.cfg.device_id))
+                                .size(34.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            theme::muted("其它电脑在“局域网设备”列表中按主机名找到本机，设备码用于核对身份").small(),
+                        );
+                    });
+                    ui.add_space(40.0);
+                    // 右：访问密码
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("访问密码").color(colors::MUTED).size(13.0));
+                        let pwd = self
+                            .host
+                            .as_ref()
+                            .map(|h| h.state().password())
+                            .unwrap_or_else(|| "------".to_string());
+                        let shown = if self.password_visible {
+                            pwd.clone()
+                        } else {
+                            "● ● ● ● ● ●".to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(shown)
+                                    .size(30.0)
+                                    .strong()
+                                    .color(colors::PRIMARY),
+                            );
+                            if ui
+                                .small_button(if self.password_visible { "隐藏" } else { "显示" })
+                                .clicked()
+                            {
+                                self.password_visible = !self.password_visible;
+                            }
+                            if ui.small_button("复制").clicked() && self.host.is_some() {
+                                self.copy_text(&pwd, "访问密码已复制到剪贴板");
+                            }
+                            if ui.small_button("刷新").clicked() {
+                                let refreshed = if let Some(h) = &self.host {
+                                    let new_pwd = h.state().refresh_password();
+                                    if !self.cfg.fixed_password.is_empty() {
+                                        // 固定密码模式下刷新：把新密码写回配置，重启后保持不变
+                                        self.cfg.fixed_password = new_pwd;
+                                        if let Err(e) = self.cfg.save(&self.cfg_path) {
+                                            log::warn!("保存配置失败: {e}");
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    false
+                                };
+                                if refreshed {
+                                    self.push_toast("已生成新的随机访问密码", false);
+                                } else {
+                                    self.push_toast("被控端未启动，无法刷新密码", true);
+                                }
+                            }
+                        });
+                        ui.label(theme::muted("主控端连接本机时需要输入此密码").small());
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 被控开关与状态
+                ui.horizontal(|ui| {
+                    let mut allow = self
+                        .host
+                        .as_ref()
+                        .map(|h| !h.state().is_paused())
+                        .unwrap_or(false);
+                    let changed = ui
+                        .add_enabled(
+                            self.host.is_some(),
+                            egui::Checkbox::new(
+                                &mut allow,
+                                RichText::new("允许局域网内的其它设备控制本机").strong(),
+                            ),
+                        )
+                        .changed();
+                    if changed {
+                        if let Some(h) = &self.host {
+                            h.state().set_paused(!allow);
+                            log::info!("允许被控：{allow}");
+                        }
+                    }
+                    if let Some(h) = &self.host {
+                        let st = h.state();
+                        if st.is_paused() {
+                            ui.label(RichText::new("已暂停：拒绝新的远程控制连接").color(colors::WARN));
+                        } else if st.is_busy() {
+                            ui.label(RichText::new("● 正在被远程控制").color(colors::PRIMARY));
+                        } else {
+                            ui.label(theme::muted("● 等待主控端连接"));
+                        }
+                    }
+                });
+            });
+
+            // ---- 连接地址 / 当前状态 ----
+            ui.add_space(14.0);
+            ui.horizontal_top(|ui| {
+                theme::card().show(ui, |ui| {
+                    // 注意：卡片位于 horizontal_top 内，内部需显式 vertical 才会逐行排列
+                    ui.vertical(|ui| {
+                        ui.set_min_width(380.0);
+                        ui.set_min_height(140.0);
+                        ui.label(RichText::new("连接地址").strong().size(15.0));
+                        ui.add_space(4.0);
+                        let port = self
+                            .host
+                            .as_ref()
+                            .map(|h| h.local_addr().port())
+                            .unwrap_or(self.cfg.control_port);
+                        let ips = discovery::local_ipv4_addresses();
+                        if ips.is_empty() {
+                            ui.label(theme::muted("未检测到局域网 IPv4 地址，请检查网卡连接"));
+                        }
+                        for ip in ips {
+                            ui.label(
+                                RichText::new(format!("{ip}:{port}"))
+                                    .monospace()
+                                    .size(15.0)
+                                    .color(colors::TEXT),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            theme::muted("同一局域网内的 RestDesk 会自动发现本机，通常无需手动输入地址").small(),
+                        );
+                    });
+                });
+                ui.add_space(14.0);
+                theme::card().show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(380.0);
+                        ui.set_min_height(140.0);
+                        ui.label(RichText::new("当前状态").strong().size(15.0));
+                        ui.add_space(4.0);
+                        match self.host.as_ref().and_then(|h| h.state().active()) {
+                            Some(client) => {
+                                ui.label(
+                                    RichText::new(format!("正在被控：{}", client.name))
+                                        .strong()
+                                        .color(colors::SUCCESS),
+                                );
+                                ui.label(theme::muted(format!("来源地址：{}", client.addr)));
+                                ui.label(theme::muted(format!(
+                                    "已持续：{} 秒",
+                                    client.since.elapsed().as_secs()
+                                )));
+                                ui.label(theme::muted(format!(
+                                    "已推送：{} 帧 · {} · {:.1} fps",
+                                    client.frames.load(Ordering::Relaxed),
+                                    theme::format_bytes(client.bytes.load(Ordering::Relaxed)),
+                                    client.fps()
+                                )));
+                            }
+                            None => {
+                                ui.label(theme::muted("当前没有主控端连接本机"));
+                                if let Some(h) = &self.host {
+                                    ui.label(theme::muted(format!(
+                                        "累计被控会话：{} 次",
+                                        h.state().sessions_total()
+                                    )));
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+            // ---- 使用提示 ----
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("如何被远程控制").strong().size(15.0));
+                ui.add_space(4.0);
+                for line in [
+                    "1. 在另一台同一局域网的电脑上运行 RestDesk，打开“局域网设备”页即可看到本机；",
+                    "2. 点击“连接”，输入本机上方显示的 6 位访问密码，即可看到并控制本机屏幕；",
+                    "3. 若对方列表为空：请确认两台电脑在同一网段，并在对方电脑的“设置”页按提示放行防火墙（UDP 21117 / TCP 21118）；",
+                    "4. 同一时间只允许一个主控端连接；本机正在被控时其它主控端会收到“被控端忙”的提示。",
+                ] {
+                    ui.label(theme::muted(line).size(13.0));
+                }
+            });
+        });
+    }
+
+    /// “局域网设备”页：刷新、手动添加发现目标、设备列表。
+    fn ui_devices(&mut self, ui: &mut egui::Ui) {
+        let mut connect_request: Option<(String, String)> = None;
+
+        ui.horizontal(|ui| {
+            ui.heading("局域网设备");
+            ui.add_space(12.0);
+            if ui.button("刷新").clicked() {
+                if let Some(d) = &self.discovery {
+                    let n = d.query();
+                    self.push_toast(format!("已发送发现查询（{n} 个广播目标）"), false);
+                } else {
+                    self.push_toast("局域网发现服务未启动", true);
+                }
+            }
+            if ui.button("手动输入地址连接").clicked() {
+                connect_request = Some(("手动输入地址".to_string(), String::new()));
+            }
+        });
+        ui.add_space(4.0);
+
+        // 手动添加发现目标（单播）
+        ui.horizontal(|ui| {
+            ui.label(theme::muted("找不到设备？输入对方 IP 添加单播发现目标："));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.manual_addr)
+                    .hint_text(format!("例如 192.168.1.20（默认 UDP {}）", self.cfg.discovery_port))
+                    .desired_width(300.0),
+            );
+            if ui.button("添加").clicked() {
+                let text = self.manual_addr.trim().to_string();
+                match parse_target(&text, self.cfg.discovery_port) {
+                    Ok(addr) => {
+                        let added = if let Some(d) = &self.discovery {
+                            d.add_target(addr);
+                            true
+                        } else {
+                            false
+                        };
+                        if added {
+                            self.manual_addr.clear();
+                            self.push_toast(format!("已添加发现目标 {addr}，等待对方公告（约 2 秒）"), false);
+                        } else {
+                            self.push_toast("局域网发现服务未启动，无法添加", true);
+                        }
+                    }
+                    Err(msg) => self.push_toast(msg, true),
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let devices: Vec<DeviceEntry> = self.book.list();
+        let discovery_running = self.discovery.is_some();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if !discovery_running {
+                error_banner(
+                    ui,
+                    "局域网发现服务未启动（UDP 端口可能被占用），暂无法自动发现设备；仍可通过“手动输入地址连接”直接连接。",
+                );
+                ui.add_space(10.0);
+            }
+            if devices.is_empty() {
+                theme::card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("暂未发现局域网内其它运行 RestDesk 的设备").strong());
+                    ui.add_space(4.0);
+                    ui.label(theme::muted(
+                        "请确认：两台电脑连接到同一个局域网（同一路由器或交换机）；对方已运行 RestDesk；Windows 防火墙已放行 UDP 21117 与 TCP 21118。",
+                    ));
+                    ui.label(theme::muted(
+                        "设备默认每 2 秒广播一次公告，也可点击上方“刷新”立即探测，或输入对方 IP 添加单播发现目标。",
+                    ));
+                });
+            } else {
+                for dev in &devices {
+                    let (status_text, status_color) = if dev.paused {
+                        ("已暂停被控", colors::MUTED)
+                    } else if dev.busy {
+                        ("忙碌中", colors::WARN)
+                    } else {
+                        ("在线", colors::SUCCESS)
+                    };
+                    theme::card_tight().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&dev.hostname)
+                                            .size(16.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("● {status_text}"))
+                                            .color(status_color)
+                                            .size(13.0),
+                                    );
+                                });
+                                ui.label(theme::muted(format!(
+                                    "设备码 {}  ·  {}  ·  版本 {}",
+                                    dev.device_id,
+                                    dev.socket_addr(),
+                                    dev.version
+                                )));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(theme::primary_button("连接")).clicked() {
+                                    connect_request = Some((
+                                        format!("{} ({})", dev.hostname, dev.ip),
+                                        dev.socket_addr().to_string(),
+                                    ));
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+            }
+        });
+
+        if let Some((title, addr)) = connect_request {
+            self.open_connect_dialog(title, addr);
+        }
+    }
+
+    /// “设置”页：端口、帧率、质量、固定密码、文件位置、防火墙命令与安全说明。
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("设置");
+            ui.add_space(6.0);
+
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("服务与画质").strong().size(15.0));
+                ui.add_space(6.0);
+                egui::Grid::new("restdesk-settings-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("控制端口（TCP）");
+                        ui.add(egui::TextEdit::singleline(&mut self.settings_port).desired_width(120.0));
+                        ui.end_row();
+
+                        ui.label("默认帧率上限");
+                        ui.add(egui::Slider::new(&mut self.settings_fps, 5..=30).suffix(" fps"));
+                        ui.end_row();
+
+                        ui.label("默认画面质量");
+                        ui.add(egui::Slider::new(&mut self.settings_quality, 30..=95));
+                        ui.end_row();
+
+                        ui.label("固定访问密码");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_fixed_pwd)
+                                .password(true)
+                                .hint_text("留空表示每次启动随机生成")
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                ui.label(
+                    theme::muted("固定密码留空时每次启动都会随机生成 6 位数字密码；填写 4-64 个字符并保存后立即生效。控制端口需重启 RestDesk 后生效。")
+                        .small(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary_button("保存并应用")).clicked() {
+                        self.apply_settings();
+                    }
+                    if let Some((msg, is_err)) = &self.settings_message {
+                        ui.label(
+                            RichText::new(msg.clone()).color(if *is_err {
+                                colors::DANGER
+                            } else {
+                                colors::SUCCESS
+                            }),
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("文件位置").strong().size(15.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("配置文件："));
+                    ui.monospace(self.cfg_path.display().to_string());
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("日志文件："));
+                    ui.monospace(crate::config::log_dir().join("restdesk.log").display().to_string());
+                });
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Windows 防火墙放行").strong().size(15.0));
+                ui.add_space(2.0);
+                ui.label(theme::muted("如果其它电脑发现不了本机或连接超时，请以管理员身份运行命令提示符，执行以下命令放行端口：").small());
+                ui.add_space(4.0);
+                for cmd in firewall_commands(self.cfg.discovery_port, self.cfg.control_port) {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&cmd).monospace().size(12.0)));
+                        if ui.small_button("复制").clicked() {
+                            self.copy_text(&cmd, "命令已复制到剪贴板");
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("安全说明与已知限制").strong().size(15.0));
+                ui.add_space(4.0);
+                for line in [
+                    "• 仅接受来自私有网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8）的主控端连接，公网地址一律拒绝。",
+                    "• 连接需要访问密码：密码经挑战-响应 HMAC-SHA256 验证，不在网络上明文传输。",
+                    "• 同一来源 IP 在 2 分钟内连续 5 次密码错误将被锁定 60 秒。",
+                    "• 同一时间只允许一个主控端会话，忙碌时会自动拒绝新的连接。",
+                    "• 已知限制：屏幕与键鼠数据在认证后以明文传输（未做链路加密），请仅在可信局域网内使用；暂不支持文件传输、多显示器与输入法文本直传。",
+                ] {
+                    ui.label(theme::muted(line).size(13.0));
+                }
+            });
+        });
+    }
+
+    /// 校验并保存设置页的修改。
+    fn apply_settings(&mut self) {
+        let mut new_cfg = self.cfg.clone();
+        match self.settings_port.trim().parse::<u16>() {
+            Ok(p) if p > 0 => new_cfg.control_port = p,
+            _ => {
+                self.settings_message =
+                    Some(("控制端口必须是 1-65535 之间的整数".to_string(), true));
+                return;
+            }
+        }
+        let fixed = self.settings_fixed_pwd.trim().to_string();
+        if !fixed.is_empty() && !(4..=64).contains(&fixed.len()) {
+            self.settings_message = Some((
+                "固定密码长度需为 4-64 个字符（留空表示使用随机密码）".to_string(),
+                true,
+            ));
+            return;
+        }
+        new_cfg.fixed_password = fixed;
+        new_cfg.fps = self.settings_fps.clamp(1, 60);
+        new_cfg.quality = self.settings_quality.clamp(10, 95);
+
+        let port_changed = new_cfg.control_port != self.cfg.control_port;
+        if let Err(e) = new_cfg.save(&self.cfg_path) {
+            self.settings_message = Some((format!("保存配置失败: {e}"), true));
+            return;
+        }
+
+        // 无需重启即可生效的项：帧率、质量、访问密码
+        let previously_fixed = !self.cfg.fixed_password.is_empty();
+        let now_random = new_cfg.fixed_password.is_empty();
+        if let Some(h) = &self.host {
+            let st = h.state();
+            st.set_fps(new_cfg.fps);
+            st.set_quality(new_cfg.quality);
+            if !new_cfg.fixed_password.is_empty() {
+                st.set_password(&new_cfg.fixed_password);
+            } else if previously_fixed && now_random {
+                // 从固定密码切回随机模式：立即换成新的随机密码
+                st.refresh_password();
+            }
+        }
+        self.cfg = new_cfg;
+        let msg = if port_changed {
+            "已保存：帧率、画质与密码已立即生效；控制端口修改需重启 RestDesk 后生效"
+        } else {
+            "设置已保存并生效"
+        };
+        self.settings_message = Some((msg.to_string(), false));
+        self.push_toast("设置已保存", false);
+    }
+
+    /// 连接对话框（模态窗口）。
+    fn show_connect_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.connect_dialog.take() else {
+            return;
+        };
+        // 0 = 保持打开，1 = 取消关闭，2 = 提交连接
+        let mut outcome = 0u8;
+        let modal = egui::Modal::new(Id::unique("restdesk-connect-dialog")).show(ctx, |ui| {
+            ui.set_min_width(430.0);
+            ui.heading("连接到远程设备");
+            ui.add_space(6.0);
+            ui.label(theme::muted(format!("目标：{}", dialog.title)));
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("设备地址（IP 或 IP:端口）").size(13.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.addr)
+                    .hint_text("例如 192.168.1.20:21118")
+                    .desired_width(f32::INFINITY)
+                    .interactive(!dialog.busy),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("访问密码（被控端“本机”页面显示的 6 位密码）").size(13.0));
+            let pwd_edit = ui.add(
+                egui::TextEdit::singleline(&mut dialog.password)
+                    .password(true)
+                    .hint_text("请输入访问密码")
+                    .desired_width(f32::INFINITY)
+                    .interactive(!dialog.busy),
+            );
+            let enter_pressed = !dialog.busy && pwd_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            if let Some(err) = &dialog.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("✗ {err}")).color(colors::DANGER));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dialog.busy {
+                        ui.label(theme::muted("正在连接…"));
+                        ui.add(egui::Spinner::new());
+                    } else {
+                        if ui.add(theme::primary_button("连接")).clicked() || enter_pressed {
+                            outcome = 2;
+                        }
+                        if ui.button("取消").clicked() {
+                            outcome = 1;
+                        }
+                    }
+                });
+            });
+        });
+        // 点击遮罩或按 Esc 关闭（连接进行中时不响应）
+        if modal.should_close() && !dialog.busy {
+            outcome = 1;
+        }
+
+        match outcome {
+            1 => {
+                // 用户取消：关闭对话框
+            }
+            2 => {
+                self.submit_connect(&mut dialog);
+                self.connect_dialog = Some(dialog);
+            }
+            _ => {
+                self.connect_dialog = Some(dialog);
+            }
+        }
+    }
+
+    /// 底部悬浮提示条。
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = &self.toast else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= toast.until {
+            self.toast = None;
+            return;
+        }
+        let remaining = toast.until - now;
+        let bg = if toast.is_error {
+            Color32::from_rgb(127, 29, 29)
+        } else {
+            Color32::from_rgb(6, 78, 59)
+        };
+        egui::Area::new(Id::unique("restdesk-toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -26.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(bg)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&toast.text).color(Color32::WHITE));
+                    });
+            });
+        // 到期后自动消失
+        ctx.request_repaint_after(remaining);
+    }
+}
+
+impl Drop for RestDeskApp {
+    fn drop(&mut self) {
+        // 先断开远程会话，再停止被控端与发现服务，释放端口
+        self.session = None;
+        if let Some(mut d) = self.discovery.take() {
+            d.stop();
+        }
+        if let Some(mut h) = self.host.take() {
+            h.stop();
+        }
+    }
+}
+
+impl eframe::App for RestDeskApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+
+        // 处于远程会话中：整屏显示会话视图
+        if self.session.is_some() {
+            let error = self.session.as_mut().and_then(|s| s.take_error());
+            if let Some(reason) = error {
+                self.session = None;
+                self.push_toast(format!("远程会话已结束：{reason}"), true);
+            } else if let Some(session) = &mut self.session {
+                if session.show(ui) == SessionAction::Disconnect {
+                    self.session = None;
+                    self.push_toast("已断开远程连接", false);
+                }
+            }
+            self.show_toast(&ctx);
+            return;
+        }
+
+        self.show_nav(ui);
+        self.show_page(ui);
+        self.show_connect_dialog(&ctx);
+        self.show_toast(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use restdesk_protocol::DEFAULT_DISCOVERY_PORT;
+
+    #[test]
+    fn 解析设备地址() {
+        assert_eq!(
+            parse_target("192.168.1.20", 21118).unwrap(),
+            "192.168.1.20:21118".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_target("  192.168.1.20:21119 ", 21118).unwrap(),
+            "192.168.1.20:21119".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_target("localhost", 21117).unwrap(),
+            "127.0.0.1:21117".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_target("LOCALHOST:21118", 21117).unwrap(),
+            "127.0.0.1:21118".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn 非法地址给出中文提示() {
+        assert!(parse_target("", 21118).unwrap_err().contains("请输入被控端地址"));
+        assert!(parse_target("not-an-ip", 21118).unwrap_err().contains("无效的 IPv4 地址"));
+        assert!(parse_target("192.168.1.20:0", 21118).unwrap_err().contains("不能为 0"));
+        assert!(parse_target("192.168.1.20:abc", 21118).unwrap_err().contains("端口号无效"));
+        assert!(parse_target("192.168.1.20:70000", 21118).unwrap_err().contains("端口号无效"));
+        assert!(parse_target("192.168.1.20:", 21118).unwrap_err().contains("端口号无效"));
+    }
+
+    #[test]
+    fn 防火墙命令包含端口与协议() {
+        let cmds = firewall_commands(21117, 21118);
+        assert!(cmds[0].contains("protocol=UDP"));
+        assert!(cmds[0].contains("localport=21117"));
+        assert!(cmds[0].contains("name=\"RestDesk UDP 21117\""));
+        assert!(cmds[1].contains("protocol=TCP"));
+        assert!(cmds[1].contains("localport=21118"));
+        assert!(cmds[1].contains("dir=in action=allow"));
+
+        let custom = firewall_commands(31000, 31001);
+        assert!(custom[0].contains("localport=31000"));
+        assert!(custom[1].contains("localport=31001"));
+    }
+
+    #[test]
+    fn 默认端口常量符合文档() {
+        assert_eq!(DEFAULT_CONTROL_PORT, 21118);
+        assert_eq!(DEFAULT_DISCOVERY_PORT, 21117);
+    }
+}
