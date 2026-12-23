@@ -239,6 +239,42 @@ mod imp {
         Ok(())
     }
 
+    /// 以管理员身份重新启动当前程序（UAC 提权，参照 RustDesk 的 Elevate）。
+    ///
+    /// 成功后调用方应退出当前进程；用户取消 UAC 时返回错误说明。
+    pub fn restart_elevated() -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+        let exe_wide: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        // SAFETY: 字符串均以 0 结尾且在调用期间有效；ShellExecuteW 不保留指针。
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                exe_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW 返回值大于 32 表示成功
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "请求管理员权限失败（返回码 {}），可能取消了 UAC 确认",
+                result as isize
+            ))
+        }
+    }
+
     /// 系统托盘句柄（保持存活期间托盘图标显示）。
     pub struct Tray {
         _icon: tray_icon::TrayIcon,
@@ -324,6 +360,10 @@ mod imp {
         Err("防火墙放行仅支持 Windows".to_string())
     }
 
+    pub fn restart_elevated() -> Result<(), String> {
+        Err("管理员提权仅支持 Windows".to_string())
+    }
+
     pub fn tray_quit_requested() -> bool {
         false
     }
@@ -341,7 +381,10 @@ mod imp {
     }
 }
 
-pub use imp::{Tray, apply_firewall_rules, autostart_enabled, set_autostart, tray_quit_requested};
+pub use imp::{
+    Tray, apply_firewall_rules, autostart_enabled, restart_elevated, set_autostart,
+    tray_quit_requested,
+};
 
 #[cfg(test)]
 mod tests {

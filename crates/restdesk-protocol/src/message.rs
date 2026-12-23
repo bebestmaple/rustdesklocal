@@ -16,6 +16,164 @@ pub fn decode_json<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Protoco
     serde_json::from_slice(bytes).map_err(ProtocolError::from)
 }
 
+/// 连接审批方式（参照 RustDesk 的 `approve-mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// 仅密码验证，密码正确即建立连接
+    #[default]
+    Password,
+    /// 仅点击同意：主控端无需密码，被控端界面弹出请求后手动接受
+    Click,
+    /// 密码 + 点击同意：先通过密码验证，再等待被控端点击接受
+    Both,
+}
+
+impl ApprovalMode {
+    /// 是否必须先通过密码校验。
+    pub fn requires_password(self) -> bool {
+        !matches!(self, Self::Click)
+    }
+
+    /// 是否必须由被控端操作者点击接受。
+    pub fn requires_click(self) -> bool {
+        matches!(self, Self::Click | Self::Both)
+    }
+
+    /// 面向用户的中文名称。
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::Password => "密码验证",
+            Self::Click => "点击同意",
+            Self::Both => "密码 + 点击同意",
+        }
+    }
+}
+
+/// 访问密码验证方式（参照 RustDesk 的 `verification-method`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationMethod {
+    /// 仅接受一次性密码
+    OneTime,
+    /// 仅接受永久密码
+    Permanent,
+    /// 一次性密码与永久密码均可接受
+    #[default]
+    Both,
+}
+
+impl VerificationMethod {
+    /// 是否允许一次性密码。
+    pub fn allows_one_time(self) -> bool {
+        matches!(self, Self::OneTime | Self::Both)
+    }
+
+    /// 是否允许永久密码。
+    pub fn allows_permanent(self) -> bool {
+        matches!(self, Self::Permanent | Self::Both)
+    }
+
+    /// 面向用户的中文名称。
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::OneTime => "仅一次性密码",
+            Self::Permanent => "仅永久密码",
+            Self::Both => "一次性密码或永久密码",
+        }
+    }
+}
+
+/// 单次连接授予被控端能力的细项权限（参照 RustDesk 的 `enable-*` 权限开关）。
+///
+/// 缺省全部为 `true`，以兼容未携带权限字段的旧版报文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permissions {
+    /// 允许主控端转发键盘/鼠标输入
+    #[serde(default = "default_true")]
+    pub keyboard_mouse: bool,
+    /// 允许双向同步剪贴板（文本/图片/文件）
+    #[serde(default = "default_true")]
+    pub clipboard: bool,
+    /// 允许上传/下载文件与目录
+    #[serde(default = "default_true")]
+    pub file_transfer: bool,
+    /// 允许开启隐私屏
+    #[serde(default = "default_true")]
+    pub privacy_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// 权限细项标识（用于界面勾选与运行时切换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PermissionKind {
+    KeyboardMouse,
+    Clipboard,
+    FileTransfer,
+    PrivacyMode,
+}
+
+impl PermissionKind {
+    /// 全部权限细项（界面按固定顺序展示）。
+    pub const ALL: [Self; 4] = [
+        Self::KeyboardMouse,
+        Self::Clipboard,
+        Self::FileTransfer,
+        Self::PrivacyMode,
+    ];
+
+    /// 中文名称。
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::KeyboardMouse => "键盘/鼠标控制",
+            Self::Clipboard => "剪贴板同步",
+            Self::FileTransfer => "文件传输",
+            Self::PrivacyMode => "隐私屏",
+        }
+    }
+}
+
+impl Permissions {
+    /// 全部允许。
+    pub fn all() -> Self {
+        Self {
+            keyboard_mouse: true,
+            clipboard: true,
+            file_transfer: true,
+            privacy_mode: true,
+        }
+    }
+
+    /// 读取某一项权限。
+    pub fn get(&self, kind: PermissionKind) -> bool {
+        match kind {
+            PermissionKind::KeyboardMouse => self.keyboard_mouse,
+            PermissionKind::Clipboard => self.clipboard,
+            PermissionKind::FileTransfer => self.file_transfer,
+            PermissionKind::PrivacyMode => self.privacy_mode,
+        }
+    }
+
+    /// 设置某一项权限。
+    pub fn set(&mut self, kind: PermissionKind, enabled: bool) {
+        match kind {
+            PermissionKind::KeyboardMouse => self.keyboard_mouse = enabled,
+            PermissionKind::Clipboard => self.clipboard = enabled,
+            PermissionKind::FileTransfer => self.file_transfer = enabled,
+            PermissionKind::PrivacyMode => self.privacy_mode = enabled,
+        }
+    }
+}
+
 /// 服务端 -> 客户端：认证挑战。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Challenge {
@@ -30,6 +188,9 @@ pub struct Challenge {
     /// 被控端的传输加密设置（用于主控端提前展示/协商）
     #[serde(default)]
     pub encryption: EncryptionMode,
+    /// 被控端的连接审批方式；旧版报文缺省按密码验证处理
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
 }
 
 /// 客户端 -> 服务端：认证请求。
@@ -68,6 +229,12 @@ pub enum AuthFail {
     EncryptionMismatch,
     /// 被控端内部错误（例如无法创建屏幕采集源）
     Internal,
+    /// 来源 IP 被黑名单拦截或不在白名单内
+    NotAllowed,
+    /// 被控端操作者拒绝了本次连接
+    ApprovalDenied,
+    /// 等待被控端操作者点击接受超时
+    ApprovalTimeout,
 }
 
 impl AuthFail {
@@ -81,6 +248,9 @@ impl AuthFail {
             Self::ProtocolMismatch => "协议版本不一致，请使用相同版本的 RustDeskLocal",
             Self::EncryptionMismatch => "传输加密要求不一致：一方要求强制加密，另一方已关闭加密",
             Self::Internal => "被控端内部错误（例如无法采集屏幕）",
+            Self::NotAllowed => "本机 IP 不在被控端允许范围内（被黑名单拦截或不在白名单中）",
+            Self::ApprovalDenied => "被控端拒绝了本次连接请求",
+            Self::ApprovalTimeout => "等待被控端点击接受超时",
         }
     }
 }
@@ -133,6 +303,9 @@ pub struct AuthResult {
     /// 是否启用了帧级加密传输（握手完成后生效）
     #[serde(default)]
     pub encryption: bool,
+    /// 被控端授予本次会话的权限（旧版报文缺省全部允许）
+    #[serde(default)]
+    pub permissions: Permissions,
 }
 
 impl AuthResult {
@@ -143,11 +316,17 @@ impl AuthResult {
 
     /// 构造成功结果并指定是否启用加密。
     pub fn success_with_encryption(info: SessionInfo, encryption: bool) -> Self {
+        Self::success_with(info, encryption, Permissions::all())
+    }
+
+    /// 构造成功结果并指定是否启用加密与授予的权限。
+    pub fn success_with(info: SessionInfo, encryption: bool, permissions: Permissions) -> Self {
         Self {
             ok: true,
             reason: None,
             info: Some(info),
             encryption,
+            permissions,
         }
     }
 
@@ -158,6 +337,7 @@ impl AuthResult {
             reason: Some(reason),
             info: None,
             encryption: false,
+            permissions: Permissions::all(),
         }
     }
 }
@@ -690,14 +870,72 @@ mod tests {
             hostname: "DESKTOP-ABC".into(),
             nonce: "0a0b".into(),
             encryption: EncryptionMode::Preferred,
+            approval_mode: ApprovalMode::Both,
         };
         let bytes = encode_json(&msg).unwrap();
         let back: Challenge = decode_json(&bytes).unwrap();
         assert_eq!(back, msg);
-        // encryption 缺省时按“优先加密”解析，兼容旧报文
+        // encryption 与 approval_mode 缺省时兼容旧报文
         let legacy: Challenge =
             decode_json(br#"{"protocol":1,"device_id":"1","hostname":"h","nonce":"n"}"#).unwrap();
         assert_eq!(legacy.encryption, EncryptionMode::Preferred);
+        assert_eq!(legacy.approval_mode, ApprovalMode::Password);
+        assert!(!legacy.approval_mode.requires_click());
+        assert!(legacy.approval_mode.requires_password());
+        // 点击同意模式不需要密码
+        assert!(!ApprovalMode::Click.requires_password());
+        assert!(ApprovalMode::Click.requires_click());
+        assert!(ApprovalMode::Both.requires_click());
+    }
+
+    #[test]
+    fn 权限与验证方式_json_兼容默认值() {
+        let perms = Permissions {
+            keyboard_mouse: true,
+            clipboard: false,
+            file_transfer: true,
+            privacy_mode: false,
+        };
+        let back: Permissions = decode_json(&encode_json(&perms).unwrap()).unwrap();
+        assert_eq!(back, perms);
+        // 缺省字段全部允许
+        let legacy: Permissions = decode_json(b"{}").unwrap();
+        assert_eq!(legacy, Permissions::all());
+        // 旧 AuthResult 没有 permissions 字段时默认全部允许
+        let legacy_result: AuthResult = decode_json(
+            br#"{"ok":true,"encryption":false,"info":{"device_id":"1","hostname":"h","screen_width":1,"screen_height":1,"fps":15,"quality":70}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_result.permissions, Permissions::all());
+        // 权限细项读写
+        let mut p = Permissions::all();
+        for kind in PermissionKind::ALL {
+            assert!(p.get(kind));
+            p.set(kind, false);
+            assert!(!p.get(kind));
+        }
+        assert!(!p.keyboard_mouse && !p.clipboard && !p.file_transfer && !p.privacy_mode);
+        // 验证方式属性与序列化
+        assert!(VerificationMethod::Both.allows_one_time());
+        assert!(VerificationMethod::Both.allows_permanent());
+        assert!(VerificationMethod::OneTime.allows_one_time());
+        assert!(!VerificationMethod::OneTime.allows_permanent());
+        assert!(VerificationMethod::Permanent.allows_permanent());
+        assert!(!VerificationMethod::Permanent.allows_one_time());
+        for v in [
+            VerificationMethod::OneTime,
+            VerificationMethod::Permanent,
+            VerificationMethod::Both,
+        ] {
+            let back: VerificationMethod = decode_json(&encode_json(&v).unwrap()).unwrap();
+            assert_eq!(back, v);
+            assert!(!v.zh_name().is_empty());
+        }
+        for m in [ApprovalMode::Password, ApprovalMode::Click, ApprovalMode::Both] {
+            let back: ApprovalMode = decode_json(&encode_json(&m).unwrap()).unwrap();
+            assert_eq!(back, m);
+            assert!(!m.zh_name().is_empty());
+        }
     }
 
     #[test]
@@ -775,6 +1013,9 @@ mod tests {
             AuthFail::ProtocolMismatch,
             AuthFail::EncryptionMismatch,
             AuthFail::Internal,
+            AuthFail::NotAllowed,
+            AuthFail::ApprovalDenied,
+            AuthFail::ApprovalTimeout,
         ] {
             assert!(!r.zh_message().is_empty());
             // snake_case 序列化往返

@@ -21,11 +21,11 @@ use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo, DisplayMsg,
-    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, PingMsg, PongMsg, PrivacyMode, PrivacyMsg,
-    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk,
-    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo,
+    DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
+    FileResult, InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg,
+    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
+    decode_file_chunk, decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
     encode_image_payload, encode_json,
 };
 use restdesk_transport::Conn;
@@ -36,6 +36,8 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(2);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
 /// 握手阶段读超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+/// 点击同意模式下等待被控端操作者审批的读超时（略长于被控端 60 秒审批超时）。
+const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
 /// 会话期间写超时。
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 默认 TCP 连接超时。
@@ -357,6 +359,7 @@ pub struct ClientSession {
     events_tx: Sender<ClientEvent>,
     info: SessionInfo,
     encrypted: bool,
+    permissions: Permissions,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     /// 下一个文件传输编号（从 1 开始，上传/下载共用）
@@ -406,7 +409,13 @@ impl ClientSession {
             .map_err(|_| ConnectError::Auth(AuthFail::EncryptionMismatch))?;
 
         // ---- 2. 计算挑战响应并发送认证请求 ----
-        let hmac = compute_hmac_hex(&options.password, &challenge.nonce);
+        // 点击同意模式没有密码，统一用空口令计算 HMAC 与派生会话密钥，保证加密协商一致
+        let login_secret = if challenge.approval_mode == ApprovalMode::Click {
+            ""
+        } else {
+            options.password.as_str()
+        };
+        let hmac = compute_hmac_hex(login_secret, &challenge.nonce);
         let client_nonce = random_hex(16);
         let request = AuthRequest {
             client_name: options.client_name,
@@ -415,6 +424,9 @@ impl ClientSession {
             client_nonce: client_nonce.clone(),
             encryption: options.encryption,
         };
+        if challenge.approval_mode.requires_click() {
+            conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
+        }
         let request_payload =
             encode_json(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
         conn.write_frame(FrameKind::Auth, &request_payload)?;
@@ -437,6 +449,7 @@ impl ClientSession {
             .info
             .ok_or_else(|| ConnectError::Protocol("认证成功但缺少会话信息".to_string()))?;
         let encrypted = result.encryption;
+        let permissions = result.permissions;
         if encrypted && !use_encryption {
             return Err(ConnectError::Protocol(
                 "被控端启用了未协商的传输加密".to_string(),
@@ -447,7 +460,7 @@ impl ClientSession {
         let mut writer_conn = conn.try_clone()?;
         if encrypted {
             let (c2h, h2c) =
-                derive_session_keys(&options.password, &challenge.nonce, &client_nonce);
+                derive_session_keys(login_secret, &challenge.nonce, &client_nonce);
             writer_conn.set_send_cipher(&c2h);
             conn.set_recv_cipher(&h2c);
         }
@@ -485,6 +498,7 @@ impl ClientSession {
             events_tx,
             info,
             encrypted,
+            permissions,
             stop,
             reader: Some(reader),
             next_file_id: Arc::new(AtomicU32::new(1)),
@@ -492,6 +506,11 @@ impl ClientSession {
             download_waiters,
             cancelled: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    /// 被控端授予本次会话的权限。
+    pub fn permissions(&self) -> Permissions {
+        self.permissions
     }
 
     /// 认证通过后由被控端下发的会话信息。

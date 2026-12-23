@@ -17,22 +17,21 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
     ClipboardAccess, PrivacyOptions, PrivacyShield, ScreenFrame, ScreenSource,
 };
-use restdesk_protocol::auth::{NONCE_BYTES, random_hex, verify_hmac};
+use restdesk_protocol::auth::{NONCE_BYTES, random_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo, DisplayMsg,
-    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, PingMsg, PongMsg, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
-    SessionInfo, decode_file_chunk, decode_image_payload, decode_json, encode_file_chunk,
-    encode_image_payload, encode_json, encode_video_payload,
+    AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
+    FileResult, InputEvent, PermissionKind, Permissions, PingMsg, PongMsg, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk, decode_image_payload,
+    decode_json, encode_file_chunk, encode_image_payload, encode_json, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_transport::Conn;
@@ -41,7 +40,10 @@ use serde::de::DeserializeOwned;
 
 use crate::encode::{downscale_rgb, encode_jpeg};
 use crate::file_rx::FileReceiver;
-use crate::service::{ActiveClient, HostBackend, HostState};
+use crate::service::{ActiveClient, HostBackend, HostState, PasswordKind};
+
+/// 等待被控端操作者点击同意的超时时间。
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 握手阶段读超时（防止连上不发数据的空连接长期占用线程）。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -140,13 +142,21 @@ pub fn handle_connection(
         return;
     }
 
-    // ---- 2. 握手：下发挑战（携带被控端加密设置），等待认证请求 ----
+    // ---- 1.5 IP 白名单/黑名单过滤（参照 RustDesk 的 IP whitelist/blacklist） ----
+    if !state.is_ip_allowed(ip) {
+        log::warn!("拒绝被 IP 规则拦截的连接: {peer}");
+        reject(&mut conn, AuthFail::NotAllowed);
+        return;
+    }
+
+    // ---- 2. 握手：下发挑战（携带被控端加密设置与审批方式），等待认证请求 ----
     if let Err(e) = conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT)) {
         log::warn!("设置握手读超时失败: {e}");
         conn.shutdown();
         return;
     }
     let host_encryption = state.encryption();
+    let approval_mode = state.approval_mode();
     let nonce = random_hex(NONCE_BYTES);
     let challenge = Challenge {
         protocol: PROTOCOL_VERSION,
@@ -154,6 +164,7 @@ pub fn handle_connection(
         hostname: state.hostname.clone(),
         nonce: nonce.clone(),
         encryption: host_encryption,
+        approval_mode,
     };
     if write_json(&mut conn, FrameKind::Challenge, &challenge).is_err() {
         conn.shutdown();
@@ -180,15 +191,22 @@ pub fn handle_connection(
         reject(&mut conn, AuthFail::Paused);
         return;
     }
-    let password = state.password();
-    if !verify_hmac(&password, &nonce, &req.hmac) {
-        auth_guard.record_failure(ip, Instant::now());
-        log::warn!("来自 {peer} 的访问密码错误");
-        reject(&mut conn, AuthFail::BadPassword);
-        return;
-    }
+    // 密码验证：点击同意模式无需密码；其余模式按验证方式校验一次性/永久密码
+    let password_match = if approval_mode.requires_password() {
+        match state.verify_password_hmac(&req.hmac, &nonce) {
+            Some(v) => Some(v),
+            None => {
+                auth_guard.record_failure(ip, Instant::now());
+                log::warn!("来自 {peer} 的访问密码错误");
+                reject(&mut conn, AuthFail::BadPassword);
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
-    // ---- 3.5 传输加密协商与密钥派生（密码校验通过后才处理，避免向暴力破解者泄露策略差异） ----
+    // ---- 3.5 传输加密协商（密码校验通过后才处理，避免向暴力破解者泄露策略差异） ----
     let encrypted = match negotiate_encryption(host_encryption, req.encryption) {
         Ok(v) => v,
         Err(_) => {
@@ -202,14 +220,49 @@ pub fn handle_connection(
         reject(&mut conn, AuthFail::EncryptionMismatch);
         return;
     }
+
+    // ---- 3.6 占用检查与点击同意审批（参照 RustDesk 的 approve-mode） ----
+    if state.is_busy() {
+        log::info!("已有其他主控端在控制中，拒绝 {peer}");
+        reject(&mut conn, AuthFail::Busy);
+        return;
+    }
+    let client_name = sanitize_client_name(&req.client_name, peer);
+    if approval_mode.requires_click() {
+        let wait = match state.begin_approval(client_name.clone(), peer) {
+            Ok(w) => w,
+            Err(reason) => {
+                reject(&mut conn, reason);
+                return;
+            }
+        };
+        log::info!("等待本机操作者点击同意主控端 {}（{peer}）", client_name);
+        match wait.wait_timeout(APPROVAL_TIMEOUT) {
+            Some(true) => log::info!("本机操作者已接受 {peer} 的连接请求"),
+            Some(false) => {
+                log::info!("本机操作者拒绝了 {peer} 的连接请求");
+                reject(&mut conn, AuthFail::ApprovalDenied);
+                return;
+            }
+            None => {
+                log::info!("等待本机操作者审批超时: {peer}");
+                reject(&mut conn, AuthFail::ApprovalTimeout);
+                return;
+            }
+        }
+    }
     auth_guard.record_success(ip);
 
     // ---- 4. 占位控制会话（同时只允许一个主控端） ----
-    let client_name = sanitize_client_name(&req.client_name, peer);
     let Some(session_guard) = state.try_begin_session(client_name, peer) else {
         log::info!("已有其他主控端在控制中，拒绝 {peer}");
         reject(&mut conn, AuthFail::Busy);
         return;
+    };
+    // 点击同意模式无密码，使用空口令派生；其余模式使用实际命中的密码口令
+    let session_secret = match &password_match {
+        Some((_, secret)) => secret.clone(),
+        None => String::new(),
     };
 
     // ---- 5. 枚举显示器并创建当前显示器采集源 ----
@@ -280,25 +333,44 @@ pub fn handle_connection(
         displays: displays.clone(),
     };
 
+    // 在回复认证成功之前获取剪贴板基准，避免主控端收到成功响应后立即复制的内容被误当成“旧内容”而漏同步
+    let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> =
+        Arc::new(Mutex::new(backend.create_clipboard()));
+    let (initial_seq, initial_files, initial_image, initial_text) = {
+        let mut cb = lock_clip(&clipboard);
+        (
+            cb.sequence_number(),
+            cb.get_files(),
+            cb.get_image_png(),
+            cb.get_text(),
+        )
+    };
+
     // ---- 5.5 回复认证成功（明文帧），随后按协商结果启用双向帧级加密 ----
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
     let client_info = session_guard.client();
+    let permissions_handle = client_info.permissions_handle();
     client_info.set_encrypted(encrypted);
     if write_json(
         &mut conn,
         FrameKind::AuthResult,
-        &AuthResult::success_with_encryption(info, encrypted),
+        &AuthResult::success_with(info, encrypted, client_info.permissions()),
     )
     .is_err()
     {
         conn.shutdown();
         return;
     }
+    // 一次性密码成功用于建立会话后立即轮换，符合 RustDesk 的一次性密码语义
+    if matches!(password_match, Some((PasswordKind::OneTime, _))) {
+        state.refresh_password();
+    }
     log::info!(
-        "主控端 {}（{peer}）认证通过，屏幕 {sw}x{sh}（{} 台显示器），加密={}，开始远程会话",
+        "主控端 {}（{peer}）认证通过，屏幕 {sw}x{sh}（{} 台显示器），加密={}，权限={:?}，开始远程会话",
         client_info.name,
         displays.len(),
-        if encrypted { "开启" } else { "关闭" }
+        if encrypted { "开启" } else { "关闭" },
+        client_info.permissions()
     );
 
     // ---- 6. 准备写端与共享状态 ----
@@ -311,7 +383,7 @@ pub fn handle_connection(
     };
     let _ = writer_conn.set_write_timeout(Some(WRITE_TIMEOUT));
     if encrypted {
-        let (c2h, h2c) = derive_session_keys(&password, &nonce, req.client_nonce.trim());
+        let (c2h, h2c) = derive_session_keys(&session_secret, &nonce, req.client_nonce.trim());
         conn.set_recv_cipher(&c2h);
         writer_conn.set_send_cipher(&h2c);
     }
@@ -319,19 +391,6 @@ pub fn handle_connection(
     // 会话期间读超时放宽到空闲超时；主控端每 2 秒一次的 Ping 会持续刷新
     let _ = conn.set_read_timeout(Some(SESSION_IDLE_TIMEOUT));
 
-    let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> =
-        Arc::new(Mutex::new(backend.create_clipboard()));
-    // 以当前剪贴板内容作为基准，避免一连上就把旧内容推给主控端；
-    // 同时记录序列号并在子线程中沿用，避免“取基准后到线程启动前”的剪贴板变化被漏掉
-    let (initial_seq, initial_files, initial_image, initial_text) = {
-        let mut cb = lock_clip(&clipboard);
-        (
-            cb.sequence_number(),
-            cb.get_files(),
-            cb.get_image_png(),
-            cb.get_text(),
-        )
-    };
     let last_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_text));
     let last_image: Arc<Mutex<Option<u64>>> =
         Arc::new(Mutex::new(initial_image.as_deref().map(content_hash)));
@@ -369,6 +428,7 @@ pub fn handle_connection(
         let last_image = Arc::clone(&last_image);
         let last_files_sig = Arc::clone(&last_files_sig);
         let remote_batches = Arc::clone(&remote_batches);
+        let permissions = Arc::clone(&permissions_handle);
         thread::Builder::new()
             .name("restdesk-host-clip".to_string())
             .spawn(move || {
@@ -380,6 +440,7 @@ pub fn handle_connection(
                     &last_image,
                     &last_files_sig,
                     &remote_batches,
+                    &permissions,
                     &stop,
                 );
             })
@@ -416,7 +477,13 @@ pub fn handle_connection(
         match conn.read_frame() {
             Ok((kind, payload)) => match kind {
                 FrameKind::Input => match decode_json::<InputEvent>(&payload) {
-                    Ok(ev) => input_sink.dispatch(&ev),
+                    Ok(ev) => {
+                        if permission_enabled(&permissions_handle, PermissionKind::KeyboardMouse) {
+                            input_sink.dispatch(&ev);
+                        } else {
+                            log::debug!("键盘/鼠标权限未开启，忽略输入事件");
+                        }
+                    }
                     Err(e) => log::debug!("收到非法的输入事件: {e}"),
                 },
                 FrameKind::Ping => {
@@ -431,7 +498,9 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::Clipboard => {
-                    if let Ok(msg) = decode_json::<ClipboardMsg>(&payload) {
+                    if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
+                        log::debug!("剪贴板权限未开启，忽略文本同步");
+                    } else if let Ok(msg) = decode_json::<ClipboardMsg>(&payload) {
                         // 写入本机剪贴板，并记录为“最近同步内容”，防止剪贴板线程再回发给主控端
                         let ok = lock_clip(&clipboard).set_text(&msg.text);
                         if ok {
@@ -442,23 +511,29 @@ pub fn handle_connection(
                         }
                     }
                 }
-                FrameKind::ClipboardImage => match decode_image_payload(&payload) {
-                    Ok(img) => {
-                        let png = img.png.to_vec();
-                        let (w, h) = (img.width, img.height);
-                        let ok = lock_clip(&clipboard).set_image_png(&png);
-                        if ok {
-                            *lock_mutex(&last_image) = Some(content_hash(&png));
-                            *lock_mutex(&last_clip) = None;
-                            *lock_mutex(&last_files_sig) = None;
-                            lock_mutex(&remote_batches).clear();
-                            log::debug!("已写入主控端同步的剪贴板图片（{w}x{h}）");
-                        } else {
-                            log::warn!("写入剪贴板图片失败");
+                FrameKind::ClipboardImage => {
+                    if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
+                        log::debug!("剪贴板权限未开启，忽略图片同步");
+                    } else {
+                        match decode_image_payload(&payload) {
+                            Ok(img) => {
+                                let png = img.png.to_vec();
+                                let (w, h) = (img.width, img.height);
+                                let ok = lock_clip(&clipboard).set_image_png(&png);
+                                if ok {
+                                    *lock_mutex(&last_image) = Some(content_hash(&png));
+                                    *lock_mutex(&last_clip) = None;
+                                    *lock_mutex(&last_files_sig) = None;
+                                    lock_mutex(&remote_batches).clear();
+                                    log::debug!("已写入主控端同步的剪贴板图片（{w}x{h}）");
+                                } else {
+                                    log::warn!("写入剪贴板图片失败");
+                                }
+                            }
+                            Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
                         }
                     }
-                    Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
-                },
+                }
                 FrameKind::Quality => {
                     if let Ok(q) = decode_json::<QualityMsg>(&payload) {
                         ctl.apply(&q);
@@ -470,7 +545,12 @@ pub fn handle_connection(
                             lock_input: msg.lock_input,
                             mode: msg.mode,
                         };
-                        let (enabled, locked, message) =
+                        let (enabled, locked, message) = if msg.enabled
+                            && !permission_enabled(&permissions_handle, PermissionKind::PrivacyMode)
+                        {
+                            log::info!("隐私屏权限未开启，拒绝主控端开启请求");
+                            (false, false, "被控端未授予隐私屏权限".to_string())
+                        } else {
                             match lock_privacy(&privacy).set_options(msg.enabled, &options) {
                                 Ok(report) => (report.enabled, report.input_locked, report.message),
                                 Err(e) => {
@@ -479,7 +559,8 @@ pub fn handle_connection(
                                     let _ = lock_privacy(&privacy).set_enabled(false);
                                     (false, false, format!("开启隐私屏失败: {e}"))
                                 }
-                            };
+                            }
+                        };
                         client_info.set_privacy(enabled);
                         client_info.set_privacy_locked(locked);
                         log::info!(
@@ -554,6 +635,19 @@ pub fn handle_connection(
                 }
                 FrameKind::FileOffer => {
                     if let Ok(offer) = decode_json::<FileOffer>(&payload) {
+                        if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
+                            log::info!("文件传输权限未开启，拒绝文件 {}", offer.name);
+                            let accept = FileAccept {
+                                id: offer.id,
+                                accepted: false,
+                                reason: Some("被控端未授予文件传输权限".to_string()),
+                                offset: 0,
+                            };
+                            if let Ok(bytes) = encode_json(&accept) {
+                                let _ = write_locked(&writer, FrameKind::FileAccept, &bytes);
+                            }
+                            continue;
+                        }
                         let fp = if offer.fingerprint.is_empty() {
                             None
                         } else {
@@ -600,6 +694,10 @@ pub fn handle_connection(
                 }
                 FrameKind::FileChunk => match decode_file_chunk(&payload) {
                     Ok((id, data)) => {
+                        if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
+                            log::debug!("文件传输权限未开启，忽略文件块（id={id}）");
+                            continue;
+                        }
                         let was_receiving = file_rx.is_receiving();
                         if let Err(reason) = file_rx.write_chunk(id, data) {
                             log::warn!("写入文件块失败（id={id}）: {reason}");
@@ -621,6 +719,18 @@ pub fn handle_connection(
                 },
                 FrameKind::FileDone => {
                     if let Ok(done) = decode_json::<FileDone>(&payload) {
+                        if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
+                            let result = FileResult {
+                                id: done.id,
+                                ok: false,
+                                path: None,
+                                reason: Some("被控端未授予文件传输权限".to_string()),
+                            };
+                            if let Ok(bytes) = encode_json(&result) {
+                                let _ = write_locked(&writer, FrameKind::FileResult, &bytes);
+                            }
+                            continue;
+                        }
                         let result = match file_rx.finish(done.id) {
                             Ok(path) => {
                                 let path_str = path.to_string_lossy().to_string();
@@ -659,6 +769,12 @@ pub fn handle_connection(
                 }
                 FrameKind::ClipboardFiles => {
                     // 把本轮接收完成且要求放入剪贴板的文件写入被控端剪贴板，供本地 Ctrl+V 粘贴
+                    if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer)
+                        || !permission_enabled(&permissions_handle, PermissionKind::Clipboard)
+                    {
+                        log::debug!("文件传输或剪贴板权限未开启，忽略文件剪贴板写入");
+                        continue;
+                    }
                     let paths = file_rx.take_clipboard_files();
                     if !paths.is_empty() {
                         let ok = lock_clip(&clipboard).set_files(&paths);
@@ -675,6 +791,11 @@ pub fn handle_connection(
                 }
                 FrameKind::FilePull => {
                     if let Ok(req) = decode_json::<FilePullRequest>(&payload) {
+                        if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
+                            log::info!("文件传输权限未开启，拒绝下载请求（id={}）", req.id);
+                            send_download_fail(&writer, req.id, "被控端未授予文件传输权限");
+                            continue;
+                        }
                         handle_file_pull(
                             req,
                             &remote_batches,
@@ -1067,6 +1188,15 @@ fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
 }
 
 /// 可被停止信号打断的睡眠。
+/// 读取当前会话某一项权限是否开启。
+fn permission_enabled(permissions: &Arc<RwLock<Permissions>>, kind: PermissionKind) -> bool {
+    permissions
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(kind)
+}
+
+/// 读取当前会话某一项权限是否开启。
 fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + duration;
     while !stop.load(Ordering::Relaxed) {
@@ -1205,6 +1335,7 @@ fn clipboard_loop(
     last_image: &Mutex<Option<u64>>,
     last_files_sig: &Mutex<Option<u64>>,
     remote_batches: &Mutex<RemoteBatches>,
+    permissions: &Arc<RwLock<Permissions>>,
     stop: &AtomicBool,
 ) {
     let mut last_seq = initial_seq;
@@ -1212,6 +1343,9 @@ fn clipboard_loop(
         sleep_interruptible(CLIPBOARD_POLL, stop);
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if !permission_enabled(permissions, PermissionKind::Clipboard) {
+            continue;
         }
         let (files, image_png, text) = {
             let mut cb = lock_clip(clipboard);

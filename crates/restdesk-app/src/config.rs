@@ -1,4 +1,4 @@
-//! 应用配置：设备码、端口、自动发现开关、密码模式、默认帧率与画质、加密模式与系统集成选项。
+//! 应用配置：设备码、端口、自动发现、一次性/永久密码、审批方式、权限矩阵、IP 规则、画质、加密与系统集成选项。
 //!
 //! 配置文件以 JSON 保存在 `%APPDATA%\restdesk-local\config.json`，
 //! 首次启动时自动生成设备码并落盘。
@@ -7,8 +7,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use restdesk_protocol::{DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, device};
+use restdesk_protocol::{
+    ApprovalMode, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, Permissions,
+    VerificationMethod, device, normalize_ip_rules, parse_ip_rule,
+};
 use serde::{Deserialize, Serialize};
+
+use crate::secret::{is_protected, protect_secret, unprotect_secret};
 
 /// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,8 +42,24 @@ pub struct AppConfig {
     pub discovery_port: u16,
     /// 是否启用局域网自动发现（UDP 广播/查询）；关闭后仍可通过输入 IP 直接连接
     pub discovery_enabled: bool,
-    /// 固定访问密码；为空表示每次启动生成随机 6 位密码
+    /// 永久访问密码（内存中保存明文，落盘时由 `fixed_password_protected` 经 DPAPI 加密保存）
+    #[serde(skip_serializing)]
     pub fixed_password: String,
+    /// DPAPI 保护后的永久密码（仅用于落盘，加载时解密到 `fixed_password`）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fixed_password_protected: String,
+    /// 一次性密码长度（6/8/10，参照 RustDesk）
+    pub one_time_password_len: u8,
+    /// 访问密码验证方式（仅一次性 / 仅永久 / 两者）
+    pub verification_method: VerificationMethod,
+    /// 连接审批方式（密码 / 点击同意 / 密码+点击同意）
+    pub approval_mode: ApprovalMode,
+    /// 被控端新会话默认权限
+    pub host_permissions: Permissions,
+    /// 被控端 IP 白名单（空表示不限制）
+    pub ip_whitelist: Vec<String>,
+    /// 被控端 IP 黑名单（优先于白名单）
+    pub ip_blacklist: Vec<String>,
     /// 默认推流帧率上限（1..=60）
     pub fps: u8,
     /// 默认 JPEG 质量（10..=95）
@@ -67,6 +88,13 @@ impl Default for AppConfig {
             discovery_port: DEFAULT_DISCOVERY_PORT,
             discovery_enabled: true,
             fixed_password: String::new(),
+            fixed_password_protected: String::new(),
+            one_time_password_len: 6,
+            verification_method: VerificationMethod::Both,
+            approval_mode: ApprovalMode::Password,
+            host_permissions: Permissions::all(),
+            ip_whitelist: Vec::new(),
+            ip_blacklist: Vec::new(),
             fps: 15,
             quality: 70,
             encryption_mode: EncryptionMode::Preferred,
@@ -125,7 +153,28 @@ impl AppConfig {
     pub fn load(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
-                Ok(cfg) => cfg,
+                Ok(mut cfg) => {
+                    // 优先解密受保护字段；旧版明文 `fixed_password` 仍可读取并在下次保存时迁移为密文
+                    if !cfg.fixed_password_protected.is_empty() {
+                        if is_protected(&cfg.fixed_password_protected) {
+                            match unprotect_secret(&cfg.fixed_password_protected) {
+                                Some(p) => cfg.fixed_password = p,
+                                None => {
+                                    log::warn!(
+                                        "配置文件 {} 中的永久密码无法解密（可能复制自其他 Windows 账户），已清空",
+                                        path.display()
+                                    );
+                                    cfg.fixed_password.clear();
+                                }
+                            }
+                        } else {
+                            log::warn!("配置文件中的永久密码保护格式非法，已清空");
+                            cfg.fixed_password.clear();
+                        }
+                        cfg.fixed_password_protected.clear();
+                    }
+                    cfg
+                }
                 Err(e) => {
                     log::warn!("配置文件 {} 解析失败（{e}），使用默认配置", path.display());
                     Self::default()
@@ -135,12 +184,18 @@ impl AppConfig {
         }
     }
 
-    /// 保存配置（自动创建父目录）。
+    /// 保存配置（自动创建父目录；永久密码使用 DPAPI 加密后落盘，不写明文）。
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        let mut disk = self.clone();
+        disk.fixed_password_protected = if self.fixed_password.is_empty() {
+            String::new()
+        } else {
+            protect_secret(&self.fixed_password)
+        };
+        let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
         fs::write(path, text)
     }
 
@@ -149,7 +204,7 @@ impl AppConfig {
     /// - 设备码为空或格式非法：由种子稳定派生（或随机）
     /// - 端口为 0：恢复默认端口
     /// - 帧率、质量越界：夹紧到合法范围
-    /// - 固定密码长度不合法（非空但不在 4..=64）：清空（回退为随机密码）
+    /// - 永久密码长度不合法（非空但不在 6..=64）：清空
     pub fn sanitize(&mut self, seed: &str) -> bool {
         let mut changed = false;
         if device::normalize_device_id(&self.device_id).is_err() {
@@ -180,13 +235,40 @@ impl AppConfig {
         }
         if !self.fixed_password.is_empty() {
             let p = self.fixed_password.trim();
-            if p.len() < 4 || p.len() > 64 {
+            // 永久密码最短 6 位（与 RustDesk 一致）
+            if p.len() < 6 || p.len() > 64 {
                 self.fixed_password.clear();
                 changed = true;
             } else if p != self.fixed_password {
                 self.fixed_password = p.to_string();
                 changed = true;
             }
+        }
+        // 一次性密码长度仅允许 6/8/10
+        let len = match self.one_time_password_len {
+            6 | 8 | 10 => self.one_time_password_len,
+            _ => 6,
+        };
+        if len != self.one_time_password_len {
+            self.one_time_password_len = len;
+            changed = true;
+        }
+        // IP 规则：去空白、去重并丢弃非法项，避免坏规则让配置难以维护
+        let normalized_white: Vec<String> = normalize_ip_rules(&self.ip_whitelist)
+            .into_iter()
+            .filter(|r| parse_ip_rule(r).is_ok())
+            .collect();
+        if normalized_white != self.ip_whitelist {
+            self.ip_whitelist = normalized_white;
+            changed = true;
+        }
+        let normalized_black: Vec<String> = normalize_ip_rules(&self.ip_blacklist)
+            .into_iter()
+            .filter(|r| parse_ip_rule(r).is_ok())
+            .collect();
+        if normalized_black != self.ip_blacklist {
+            self.ip_blacklist = normalized_black;
+            changed = true;
         }
         // 收藏与最近连接：去掉空白项并截断到上限，避免配置文件被异常数据撑大
         let before_fav = self.favorites.len();
@@ -205,9 +287,14 @@ impl AppConfig {
     /// 加载配置并修复不合法字段；文件不存在或发生修复时写回磁盘。
     pub fn load_or_init(path: &Path, seed: &str) -> Self {
         let existed = path.exists();
+        // 旧版配置文件曾以明文字段 `fixed_password` 保存，加载后需强制重写为密文格式
+        let had_legacy_plaintext = existed
+            && fs::read_to_string(path)
+                .map(|t| t.contains("\"fixed_password\""))
+                .unwrap_or(false);
         let mut cfg = Self::load(path);
         let changed = cfg.sanitize(seed);
-        if changed || !existed {
+        if changed || !existed || had_legacy_plaintext {
             if let Err(e) = cfg.save(path) {
                 log::warn!("保存配置 {} 失败: {e}", path.display());
             }
@@ -287,9 +374,39 @@ mod tests {
         cfg.fixed_password = "abcd1234".into();
         cfg.fps = 24;
         cfg.quality = 85;
+        cfg.one_time_password_len = 8;
+        cfg.verification_method = VerificationMethod::Permanent;
+        cfg.approval_mode = ApprovalMode::Both;
+        cfg.host_permissions
+            .set(restdesk_protocol::PermissionKind::Clipboard, false);
+        cfg.ip_whitelist = vec!["192.168.1.0/24".into()];
+        cfg.ip_blacklist = vec!["192.168.1.99".into()];
         cfg.save(&path).unwrap();
+        // 落盘文件不得出现明文永久密码
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("abcd1234"), "配置文件不应包含明文密码");
+        assert!(disk.contains("fixed_password_protected"));
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded, cfg);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 旧版明文永久密码可加载并在初始化时迁移为密文() {
+        let path = temp_path("legacy-password");
+        fs::write(
+            &path,
+            r#"{"device_id":"123456789","fixed_password":"legacy123","fps":15,"quality":70}"#,
+        )
+        .unwrap();
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded.fixed_password, "legacy123");
+        // load_or_init 检测到旧明文字段后重写为密文
+        let _ = AppConfig::load_or_init(&path, "seed");
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("legacy123"));
+        assert!(disk.contains("fixed_password_protected"));
+        assert_eq!(AppConfig::load(&path).fixed_password, "legacy123");
         let _ = fs::remove_file(&path);
     }
 
@@ -334,6 +451,14 @@ mod tests {
     #[test]
     fn 固定密码去除首尾空白并校验长度() {
         let mut cfg = AppConfig {
+            fixed_password: "12345".into(),
+            ..Default::default()
+        };
+        // 永久密码最短 6 位，5 位会被清空
+        assert!(cfg.sanitize("seed"));
+        assert!(cfg.fixed_password.is_empty());
+
+        let mut cfg = AppConfig {
             fixed_password: "  secret123  ".into(),
             ..Default::default()
         };
@@ -346,6 +471,37 @@ mod tests {
         };
         assert!(cfg.sanitize("seed"));
         assert!(cfg.fixed_password.is_empty());
+    }
+
+    #[test]
+    fn 新增审批权限与_ip_规则字段规范化() {
+        let mut cfg = AppConfig {
+            one_time_password_len: 7,
+            ip_whitelist: vec![
+                " 192.168.1.0/24 ".into(),
+                "192.168.1.0/24".into(),
+                "bad-rule".into(),
+                "".into(),
+            ],
+            ip_blacklist: vec!["10.0.0.5".into(), "not-an-ip".into()],
+            ..Default::default()
+        };
+        assert!(cfg.sanitize("seed"));
+        assert_eq!(cfg.one_time_password_len, 6);
+        assert_eq!(cfg.ip_whitelist, vec!["192.168.1.0/24"]);
+        assert_eq!(cfg.ip_blacklist, vec!["10.0.0.5"]);
+        assert_eq!(cfg.approval_mode, ApprovalMode::Password);
+        assert_eq!(cfg.verification_method, VerificationMethod::Both);
+        assert_eq!(cfg.host_permissions, Permissions::all());
+        // 合法值保持不变
+        let mut ok = AppConfig {
+            device_id: "123456789".into(),
+            one_time_password_len: 10,
+            ip_whitelist: vec!["192.168.2.*".into()],
+            ..Default::default()
+        };
+        assert!(!ok.sanitize("seed"));
+        assert_eq!(ok.one_time_password_len, 10);
     }
 
     #[test]
@@ -376,6 +532,13 @@ mod tests {
         assert!(!cfg.start_minimized);
         assert!(cfg.favorites.is_empty());
         assert!(cfg.recent.is_empty());
+        // 新增的审批/权限/IP 规则字段使用安全默认值
+        assert_eq!(cfg.one_time_password_len, 6);
+        assert_eq!(cfg.verification_method, VerificationMethod::Both);
+        assert_eq!(cfg.approval_mode, ApprovalMode::Password);
+        assert_eq!(cfg.host_permissions, Permissions::all());
+        assert!(cfg.ip_whitelist.is_empty());
+        assert!(cfg.ip_blacklist.is_empty());
     }
 
     #[test]

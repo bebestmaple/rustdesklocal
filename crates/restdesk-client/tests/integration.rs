@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState};
 use restdesk_platform::ClipboardAccess;
 use restdesk_protocol::{
-    AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode, MouseButton, OwnedVideoFrame,
-    PrivacyMode,
+    ApprovalMode, AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode, MouseButton,
+    OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -1110,6 +1110,199 @@ fn unicode文本与修饰键事件原样送达被控端() {
             meta: true,
         }
     );
+    session.close();
+    host.stop();
+}
+
+/// 在后台线程发起连接，便于主线程在被控端上处理点击审批。
+fn connect_in_background(
+    addr: std::net::SocketAddr,
+    password: &str,
+) -> mpsc::Receiver<Result<ClientSession, ConnectError>> {
+    let (tx, rx) = mpsc::channel();
+    let pwd = password.to_string();
+    std::thread::spawn(move || {
+        let result = ClientSession::connect(ConnectOptions::new(addr, pwd, "测试主控端"));
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+#[test]
+fn 点击同意模式需本机接受且支持加密会话() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    state.set_approval_mode(ApprovalMode::Click);
+    // 点击同意模式无需密码，客户端留空
+    let rx = connect_in_background(addr, "");
+    assert!(
+        wait_until(Duration::from_secs(3), || state.pending_approval().is_some()),
+        "被控端应出现待审批请求"
+    );
+    let req = state.pending_approval().unwrap();
+    assert_eq!(req.addr.ip().to_string(), "127.0.0.1");
+    assert!(req.client_name.contains("测试主控端"));
+    // 被控端操作者接受
+    assert!(state.respond_approval(req.token, true));
+    let mut session = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("应收到连接结果")
+        .expect("接受后应连接成功");
+    assert!(session.is_encrypted(), "双方默认优先加密应协商启用");
+    assert_eq!(session.permissions(), Permissions::all());
+    // 等待审批占位已清理，且加密会话心跳正常
+    assert!(state.pending_approval().is_none());
+    let got = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Latency(_))
+    });
+    assert!(got.is_some(), "审批通过后的加密会话应正常收发");
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 点击同意模式被拒绝返回明确原因() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    state.set_approval_mode(ApprovalMode::Click);
+    let rx = connect_in_background(addr, "");
+    assert!(wait_until(Duration::from_secs(3), || state.pending_approval().is_some()));
+    let token = state.pending_approval().unwrap().token;
+    assert!(state.respond_approval(token, false));
+    let err = match rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("应收到连接结果")
+    {
+        Ok(_) => panic!("拒绝后不应连接成功"),
+        Err(e) => e,
+    };
+    assert_eq!(err, ConnectError::Auth(AuthFail::ApprovalDenied));
+    assert!(err.zh_message().contains("拒绝"));
+    assert!(!state.is_busy());
+    host.stop();
+}
+
+#[test]
+fn 密码加点击同意模式先验密码再等待审批() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    state.set_approval_mode(ApprovalMode::Both);
+    // 密码错误时不弹出审批请求，直接拒绝
+    let err = expect_connect_error(addr, "111111");
+    assert_eq!(err, ConnectError::Auth(AuthFail::BadPassword));
+    assert!(state.pending_approval().is_none());
+    // 密码正确后进入待审批，接受后连接成功
+    let rx = connect_in_background(addr, "880012");
+    assert!(wait_until(Duration::from_secs(3), || state.pending_approval().is_some()));
+    let token = state.pending_approval().unwrap().token;
+    assert!(state.respond_approval(token, true));
+    let mut session = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("应收到连接结果")
+        .expect("密码与审批都通过后应连接成功");
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 一次性密码成功使用后轮换且旧密码失效() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    // 仅允许一次性密码，避免永久密码干扰
+    state.set_verification(VerificationMethod::OneTime);
+    let first = state.one_time_password();
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, first.clone(), "主控端"))
+        .expect("使用一次性密码应连接成功");
+    let rotated = state.one_time_password();
+    assert_ne!(rotated, first, "一次性密码使用后应自动轮换");
+    assert_eq!(rotated.len(), 6);
+    // 当前已建立的会话不受轮换影响
+    let got = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Latency(_))
+    });
+    assert!(got.is_some());
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    // 旧密码失效，新密码可连接
+    let err = expect_connect_error(addr, &first);
+    assert_eq!(err, ConnectError::Auth(AuthFail::BadPassword));
+    let mut second = ClientSession::connect(ConnectOptions::new(addr, rotated, "主控端"))
+        .expect("轮换后的新一次性密码应可连接");
+    second.close();
+    host.stop();
+}
+
+#[test]
+fn 会话权限限制键鼠与剪贴板并可实时恢复() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::KeyboardMouse, false);
+    perms.set(PermissionKind::Clipboard, false);
+    state.set_default_permissions(perms);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    assert!(!session.permissions().keyboard_mouse);
+    assert!(!session.permissions().clipboard);
+
+    // 禁用键鼠：输入事件被被控端丢弃
+    session
+        .send_input(&InputEvent::MouseMove { x: 9, y: 9 })
+        .unwrap();
+    sleep(Duration::from_millis(250));
+    assert!(backend.input_events().is_empty(), "未授权时不应注入输入");
+
+    // 禁用剪贴板：主控端写入被忽略
+    session.send_clipboard("blocked").unwrap();
+    sleep(Duration::from_millis(250));
+    assert_eq!(
+        backend.clipboard().lock().unwrap().get_text().as_deref(),
+        None,
+        "未授权时不应写入剪贴板"
+    );
+
+    // 被控端实时开启权限后立即生效
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, true));
+    assert!(state.set_active_permission(PermissionKind::Clipboard, true));
+    session
+        .send_input(&InputEvent::MouseMove { x: 7, y: 8 })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        backend
+            .input_events()
+            .contains(&InputEvent::MouseMove { x: 7, y: 8 })
+    }));
+    session.send_clipboard("allowed").unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        backend.clipboard().lock().unwrap().get_text().as_deref() == Some("allowed")
+    }));
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn ip黑名单拒绝连接且不进入密码校验() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    state.set_ip_rules(Vec::new(), vec!["127.0.0.0/8".to_string()]);
+    let err = expect_connect_error(addr, "880012");
+    assert_eq!(err, ConnectError::Auth(AuthFail::NotAllowed));
+    assert!(err.zh_message().contains("IP"));
+    host.stop();
+}
+
+#[test]
+fn 永久密码模式仅接受永久密码() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    state.set_verification(VerificationMethod::Permanent);
+    let one = state.one_time_password();
+    let err = expect_connect_error(addr, &one);
+    assert_eq!(err, ConnectError::Auth(AuthFail::BadPassword));
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端"))
+        .expect("永久密码应可连接");
     session.close();
     host.stop();
 }

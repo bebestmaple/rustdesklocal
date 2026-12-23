@@ -5,7 +5,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,11 @@ use restdesk_platform::{
     create_input_sink, create_privacy_shield, create_screen_source, create_screen_source_for,
     list_displays,
 };
-use restdesk_protocol::{DisplayInfo, EncryptionMode};
+use restdesk_protocol::auth::verify_hmac;
+use restdesk_protocol::{
+    ApprovalMode, AuthFail, DisplayInfo, EncryptionMode, PermissionKind, Permissions,
+    VerificationMethod, is_ip_allowed,
+};
 
 use crate::session::handle_connection;
 
@@ -82,11 +86,38 @@ impl HostBackend for SystemBackend {
     }
 }
 
+/// 允许的一次性密码长度（参照 RustDesk 的 6/8/10 位选项）。
+pub fn normalize_one_time_password_len(len: u8) -> u8 {
+    match len {
+        6 | 8 | 10 => len,
+        _ => 6,
+    }
+}
+
+/// 生成指定长度的数字随机访问密码（允许前导 0）。
+pub fn random_password_with_len(len: u8) -> String {
+    use rand::Rng;
+    let len = normalize_one_time_password_len(len) as usize;
+    let modulus = 10u64.pow(len as u32);
+    let mut rng = rand::thread_rng();
+    let n: u64 = rng.gen_range(0..modulus);
+    format!("{n:0len$}")
+}
+
 /// 生成 6 位数字随机访问密码（允许前导 0）。
 pub fn random_password() -> String {
-    use rand::Rng;
-    let n: u32 = rand::thread_rng().gen_range(0..1_000_000);
-    format!("{n:06}")
+    random_password_with_len(6)
+}
+
+/// 命中密码的类型（决定会话密钥派生所用口令与是否轮换一次性密码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordKind {
+    /// 一次性密码
+    OneTime,
+    /// 永久密码
+    Permanent,
+    /// 点击同意模式（无密码，使用空口令派生会话密钥）
+    Click,
 }
 
 /// 被控端启动配置。
@@ -102,8 +133,20 @@ pub struct HostConfig {
     pub fps: u8,
     /// 默认 JPEG 质量（10..=95）
     pub quality: u8,
-    /// 初始访问密码（为空时自动生成随机密码）
+    /// 初始访问密码（沿用旧字段名：作为永久密码；为空表示未设置永久密码）
     pub password: String,
+    /// 一次性密码长度（6/8/10）
+    pub one_time_password_len: u8,
+    /// 密码验证方式
+    pub verification: VerificationMethod,
+    /// 连接审批方式
+    pub approval_mode: ApprovalMode,
+    /// 新会话默认授予的权限
+    pub permissions: Permissions,
+    /// IP 白名单（为空表示不限制）
+    pub ip_whitelist: Vec<String>,
+    /// IP 黑名单（优先于白名单）
+    pub ip_blacklist: Vec<String>,
     /// 接收主控端发送文件的保存目录（默认 `下载/RustDeskLocal`）
     pub receive_dir: PathBuf,
     /// 传输加密设置（默认优先加密）
@@ -123,7 +166,13 @@ impl HostConfig {
             hostname: hostname.into(),
             fps: DEFAULT_FPS,
             quality: DEFAULT_QUALITY,
-            password: random_password(),
+            password: String::new(),
+            one_time_password_len: 6,
+            verification: VerificationMethod::Both,
+            approval_mode: ApprovalMode::Password,
+            permissions: Permissions::all(),
+            ip_whitelist: Vec::new(),
+            ip_blacklist: Vec::new(),
             receive_dir: default_receive_dir(),
             encryption: EncryptionMode::Preferred,
         }
@@ -219,10 +268,12 @@ pub struct ActiveClient {
     privacy_locked: Arc<AtomicBool>,
     /// 当前会话是否启用了帧级加密传输
     encrypted: Arc<AtomicBool>,
+    /// 当前会话的实时权限（被控端本机页可随会话切换）
+    permissions: Arc<RwLock<Permissions>>,
 }
 
 impl ActiveClient {
-    fn new(name: String, addr: SocketAddr) -> Self {
+    fn new(name: String, addr: SocketAddr, permissions: Permissions) -> Self {
         Self {
             name,
             addr,
@@ -233,7 +284,27 @@ impl ActiveClient {
             privacy: Arc::new(AtomicBool::new(false)),
             privacy_locked: Arc::new(AtomicBool::new(false)),
             encrypted: Arc::new(AtomicBool::new(false)),
+            permissions: Arc::new(RwLock::new(permissions)),
         }
+    }
+
+    /// 当前会话权限的共享句柄（会话线程读取，本机界面修改）。
+    pub fn permissions_handle(&self) -> Arc<RwLock<Permissions>> {
+        Arc::clone(&self.permissions)
+    }
+
+    /// 当前权限快照。
+    pub fn permissions(&self) -> Permissions {
+        *self.permissions.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 修改某一项会话权限。
+    pub fn set_permission(&self, kind: PermissionKind, enabled: bool) {
+        let mut p = self
+            .permissions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        p.set(kind, enabled);
     }
 
     /// 实时帧率（帧/秒）。
@@ -272,16 +343,83 @@ impl ActiveClient {
     }
 }
 
+/// 等待被控端点击同意的请求信息（界面轮询展示）。
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    /// 请求标识（接受/拒绝时回传）
+    pub token: u64,
+    /// 主控端名称
+    pub client_name: String,
+    /// 主控端地址
+    pub addr: SocketAddr,
+    /// 发起时间
+    pub requested_at: Instant,
+}
+
+struct PendingApproval {
+    info: ApprovalRequest,
+    decision: Arc<(Mutex<Option<bool>>, Condvar)>,
+}
+
+/// 一次审批等待句柄：等待被控端操作者点击接受/拒绝或超时。
+pub struct ApprovalWait {
+    state: Arc<HostState>,
+    token: u64,
+    decision: Arc<(Mutex<Option<bool>>, Condvar)>,
+}
+
+impl ApprovalWait {
+    /// 请求标识。
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// 阻塞等待审批结果；超时或连接被取消时返回 `None`。
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<bool> {
+        let (lock, cv) = &*self.decision;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |v| v.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        let result = *guard;
+        drop(guard);
+        self.state.finish_approval(self.token);
+        result
+    }
+}
+
+impl Drop for ApprovalWait {
+    fn drop(&mut self) {
+        self.state.finish_approval(self.token);
+    }
+}
+
 /// 被控端对外状态（线程安全、可跨线程共享）。
 pub struct HostState {
     pub device_id: String,
     pub hostname: String,
     control_port: AtomicU16,
-    password: RwLock<String>,
+    /// 一次性密码（会话成功使用后自动轮换，也可手动刷新）
+    one_time_password: RwLock<String>,
+    /// 永久密码（可为空；为空时不允许通过永久密码验证）
+    permanent_password: RwLock<String>,
+    /// 一次性密码长度（6/8/10）
+    one_time_len: AtomicU8,
+    /// 访问密码验证方式
+    verification: RwLock<VerificationMethod>,
+    /// 连接审批方式
+    approval_mode: RwLock<ApprovalMode>,
+    /// 新会话默认权限
+    default_permissions: RwLock<Permissions>,
+    /// IP 白名单 / 黑名单
+    ip_whitelist: RwLock<Vec<String>>,
+    ip_blacklist: RwLock<Vec<String>>,
     paused: AtomicBool,
     fps: AtomicU8,
     quality: AtomicU8,
     active: Mutex<Option<ActiveClient>>,
+    pending_approval: Mutex<Option<PendingApproval>>,
+    next_approval_token: AtomicU64,
     auth_guard: AuthGuard,
     listening: AtomicBool,
     sessions_total: AtomicU64,
@@ -309,11 +447,20 @@ impl HostState {
             device_id: device_id.to_string(),
             hostname: hostname.to_string(),
             control_port: AtomicU16::new(control_port),
-            password: RwLock::new(pwd),
+            one_time_password: RwLock::new(pwd),
+            permanent_password: RwLock::new(String::new()),
+            one_time_len: AtomicU8::new(6),
+            verification: RwLock::new(VerificationMethod::Both),
+            approval_mode: RwLock::new(ApprovalMode::Password),
+            default_permissions: RwLock::new(Permissions::all()),
+            ip_whitelist: RwLock::new(Vec::new()),
+            ip_blacklist: RwLock::new(Vec::new()),
             paused: AtomicBool::new(false),
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
             active: Mutex::new(None),
+            pending_approval: Mutex::new(None),
+            next_approval_token: AtomicU64::new(1),
             auth_guard: AuthGuard::new(),
             listening: AtomicBool::new(false),
             sessions_total: AtomicU64::new(0),
@@ -351,29 +498,215 @@ impl HostState {
             .clone()
     }
 
-    /// 当前访问密码。
-    pub fn password(&self) -> String {
-        self.password
+    /// 当前一次性密码。
+    pub fn one_time_password(&self) -> String {
+        self.one_time_password
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// 设置固定访问密码（去首尾空白后长度需在 4..=64 之间），成功返回 `true`。
-    pub fn set_password(&self, pwd: &str) -> bool {
+    /// 当前永久密码（未设置时为空串）。
+    pub fn permanent_password(&self) -> String {
+        self.permanent_password
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 兼容旧接口：返回当前一次性密码。
+    pub fn password(&self) -> String {
+        self.one_time_password()
+    }
+
+    /// 一次性密码长度。
+    pub fn one_time_password_len(&self) -> u8 {
+        self.one_time_len.load(Ordering::Relaxed)
+    }
+
+    /// 设置一次性密码长度（仅接受 6/8/10，其它值回退 6），并按新长度轮换密码。
+    pub fn set_one_time_password_len(&self, len: u8) -> String {
+        let len = normalize_one_time_password_len(len);
+        self.one_time_len.store(len, Ordering::Relaxed);
+        self.refresh_password()
+    }
+
+    /// 设置永久密码（去首尾空白后长度需在 6..=64 之间；空串表示清除），成功返回 `true`。
+    pub fn set_permanent_password(&self, pwd: &str) -> bool {
         let p = pwd.trim();
-        if p.len() < 4 || p.len() > 64 {
+        if p.is_empty() {
+            *self
+                .permanent_password
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = String::new();
+            return true;
+        }
+        if p.len() < 6 || p.len() > 64 {
             return false;
         }
-        *self.password.write().unwrap_or_else(|e| e.into_inner()) = p.to_string();
+        *self
+            .permanent_password
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = p.to_string();
         true
     }
 
-    /// 生成并应用新的随机访问密码，返回新密码。
+    /// 兼容旧接口：设置永久密码。
+    pub fn set_password(&self, pwd: &str) -> bool {
+        self.set_permanent_password(pwd)
+    }
+
+    /// 生成并应用新的一次性密码（按配置长度），返回新密码。
     pub fn refresh_password(&self) -> String {
-        let p = random_password();
-        *self.password.write().unwrap_or_else(|e| e.into_inner()) = p.clone();
+        let p = random_password_with_len(self.one_time_password_len());
+        *self
+            .one_time_password
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = p.clone();
         p
+    }
+
+    /// 当前密码验证方式。
+    pub fn verification(&self) -> VerificationMethod {
+        *self.verification.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 设置密码验证方式。
+    pub fn set_verification(&self, method: VerificationMethod) {
+        *self.verification.write().unwrap_or_else(|e| e.into_inner()) = method;
+    }
+
+    /// 当前连接审批方式。
+    pub fn approval_mode(&self) -> ApprovalMode {
+        *self.approval_mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 设置连接审批方式。
+    pub fn set_approval_mode(&self, mode: ApprovalMode) {
+        *self.approval_mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// 新会话默认权限。
+    pub fn default_permissions(&self) -> Permissions {
+        *self
+            .default_permissions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 设置新会话默认权限。
+    pub fn set_default_permissions(&self, permissions: Permissions) {
+        *self
+            .default_permissions
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = permissions;
+    }
+
+    /// 设置 IP 白名单/黑名单（自动去除首尾空白）。
+    pub fn set_ip_rules(&self, whitelist: Vec<String>, blacklist: Vec<String>) {
+        *self.ip_whitelist.write().unwrap_or_else(|e| e.into_inner()) = whitelist;
+        *self.ip_blacklist.write().unwrap_or_else(|e| e.into_inner()) = blacklist;
+    }
+
+    /// 判断来源 IP 是否允许连接（黑名单优先，白名单为空表示不限制）。
+    pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
+        let white = self.ip_whitelist.read().unwrap_or_else(|e| e.into_inner());
+        let black = self.ip_blacklist.read().unwrap_or_else(|e| e.into_inner());
+        is_ip_allowed(ip, &white, &black)
+    }
+
+    /// 校验客户端提交的挑战响应，返回命中的密码类型及用于会话密钥派生的实际口令。
+    ///
+    /// 一次性密码与永久密码均可接受时依次校验，且仅当命中一次性密码时才返回 [`PasswordKind::OneTime`]。
+    pub fn verify_password_hmac(
+        &self,
+        hmac_hex: &str,
+        nonce: &str,
+    ) -> Option<(PasswordKind, String)> {
+        let method = self.verification();
+        if method.allows_one_time() {
+            let p = self.one_time_password();
+            if verify_hmac(&p, nonce, hmac_hex) {
+                return Some((PasswordKind::OneTime, p));
+            }
+        }
+        if method.allows_permanent() {
+            let p = self.permanent_password();
+            if !p.is_empty() && verify_hmac(&p, nonce, hmac_hex) {
+                return Some((PasswordKind::Permanent, p));
+            }
+        }
+        None
+    }
+
+    /// 发起一次点击同意等待（同一时间只允许一个待审批请求）。
+    pub fn begin_approval(
+        self: &Arc<Self>,
+        client_name: String,
+        addr: SocketAddr,
+    ) -> Result<ApprovalWait, AuthFail> {
+        let mut pending = self
+            .pending_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() {
+            return Err(AuthFail::Busy);
+        }
+        let token = self.next_approval_token.fetch_add(1, Ordering::Relaxed);
+        let decision = Arc::new((Mutex::new(None), Condvar::new()));
+        *pending = Some(PendingApproval {
+            info: ApprovalRequest {
+                token,
+                client_name,
+                addr,
+                requested_at: Instant::now(),
+            },
+            decision: Arc::clone(&decision),
+        });
+        Ok(ApprovalWait {
+            state: Arc::clone(self),
+            token,
+            decision,
+        })
+    }
+
+    /// 当前待审批请求（界面轮询展示）。
+    pub fn pending_approval(&self) -> Option<ApprovalRequest> {
+        self.pending_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.info.clone())
+    }
+
+    /// 被控端操作者点击接受/拒绝；成功匹配 token 返回 `true`。
+    pub fn respond_approval(&self, token: u64, accept: bool) -> bool {
+        let pending = self
+            .pending_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(p) = pending.as_ref().filter(|p| p.info.token == token) else {
+            return false;
+        };
+        let (lock, cv) = &*p.decision;
+        let mut v = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if v.is_some() {
+            return false;
+        }
+        *v = Some(accept);
+        cv.notify_all();
+        true
+    }
+
+    /// 清理指定 token 的待审批占位（等待结束或连接断开时调用）。
+    pub fn finish_approval(&self, token: u64) {
+        let mut pending = self
+            .pending_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.as_ref().is_some_and(|p| p.info.token == token) {
+            *pending = None;
+        }
     }
 
     /// 是否已暂停接受远程控制。
@@ -423,6 +756,18 @@ impl HostState {
             .clone()
     }
 
+    /// 实时切换当前会话的某一项权限；返回是否成功（无活跃会话时失败）。
+    pub fn set_active_permission(&self, kind: PermissionKind, enabled: bool) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some(client) => {
+                client.set_permission(kind, enabled);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 是否已有主控端在线控制。
     pub fn is_busy(&self) -> bool {
         self.active
@@ -458,19 +803,18 @@ impl HostState {
         name: String,
         addr: SocketAddr,
     ) -> Option<SessionGuard> {
+        let permissions = self.default_permissions();
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if active.is_some() {
             return None;
         }
-        *active = Some(ActiveClient::new(name, addr));
+        let client = ActiveClient::new(name, addr, permissions);
+        *active = Some(client.clone());
         drop(active);
         self.sessions_total.fetch_add(1, Ordering::Relaxed);
         Some(SessionGuard {
             state: Arc::clone(self),
-            active_snapshot: {
-                let a = self.active.lock().unwrap_or_else(|e| e.into_inner());
-                a.clone()
-            },
+            active_snapshot: Some(client),
         })
     }
 
@@ -491,6 +835,11 @@ impl SessionGuard {
         self.active_snapshot
             .clone()
             .expect("SessionGuard 创建时必然有活跃客户端")
+    }
+
+    /// 本会话权限的共享句柄（会话线程实时读取，被控端界面可修改）。
+    pub fn permissions(&self) -> Arc<RwLock<Permissions>> {
+        self.client().permissions_handle()
     }
 }
 
@@ -519,13 +868,20 @@ impl HostService {
             &config.device_id,
             &config.hostname,
             local_addr.port(),
-            &config.password,
+            "",
             config.fps,
             config.quality,
             config.receive_dir.clone(),
         ));
         state.set_control_port(local_addr.port());
         state.set_encryption(config.encryption);
+        // 一次性密码按配置长度生成；永久密码来自兼容字段 `password`
+        state.set_one_time_password_len(config.one_time_password_len);
+        state.set_permanent_password(&config.password);
+        state.set_verification(config.verification);
+        state.set_approval_mode(config.approval_mode);
+        state.set_default_permissions(config.permissions);
+        state.set_ip_rules(config.ip_whitelist.clone(), config.ip_blacklist.clone());
         state.set_listening(true);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -715,19 +1071,33 @@ mod tests {
     #[test]
     fn 状态密码与帧率画质设置() {
         let state = HostState::new("123456789", "PC", 21118, "", 15, 70, PathBuf::from("."));
-        assert_eq!(state.password().len(), 6);
-
+        assert_eq!(state.one_time_password().len(), 6);
+        assert_eq!(state.permanent_password(), "");
+        // 一次性密码与永久密码独立；旧接口 set_password 指向永久密码
         assert!(state.set_password("  abcd1234  "));
-        assert_eq!(state.password(), "abcd1234");
+        assert_eq!(state.permanent_password(), "abcd1234");
+        assert_ne!(state.one_time_password(), "abcd1234");
         // 非法长度被拒绝且不改变原密码
         assert!(!state.set_password("abc"));
-        assert!(!state.set_password("   "));
+        assert!(!state.set_password("12345"));
         assert!(!state.set_password(&"x".repeat(65)));
-        assert_eq!(state.password(), "abcd1234");
+        assert_eq!(state.permanent_password(), "abcd1234");
+        // 空白永久密码表示清除
+        assert!(state.set_password("   "));
+        assert_eq!(state.permanent_password(), "");
 
         let new_pwd = state.refresh_password();
         assert_eq!(new_pwd.len(), 6);
-        assert_eq!(state.password(), new_pwd);
+        assert_eq!(state.one_time_password(), new_pwd);
+        // 一次性密码长度 6/8/10 与非法值回退
+        for len in [6u8, 8, 10] {
+            let p = state.set_one_time_password_len(len);
+            assert_eq!(p.len(), len as usize);
+            assert!(p.bytes().all(|b| b.is_ascii_digit()));
+            assert_eq!(state.one_time_password_len(), len);
+        }
+        assert_eq!(state.set_one_time_password_len(7).len(), 6);
+        assert_eq!(state.one_time_password_len(), 6);
 
         state.set_paused(true);
         assert!(state.is_paused());
@@ -753,6 +1123,127 @@ mod tests {
         assert_eq!(state.sessions_total(), 0);
         assert!(state.active().is_none());
         assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn 密码验证方式控制一次性与永久密码() {
+        use restdesk_protocol::auth::compute_hmac_hex;
+        let state = HostState::new("123456789", "PC", 21118, "654321", 15, 70, PathBuf::from("."));
+        assert!(state.set_password("perm-secret"));
+        let nonce = "aabbcc";
+        let one_hmac = compute_hmac_hex("654321", nonce);
+        let perm_hmac = compute_hmac_hex("perm-secret", nonce);
+        // 默认 Both：两者均可，且能区分类型并返回对应明文口令
+        assert_eq!(
+            state.verify_password_hmac(&one_hmac, nonce),
+            Some((PasswordKind::OneTime, "654321".to_string()))
+        );
+        assert_eq!(
+            state.verify_password_hmac(&perm_hmac, nonce),
+            Some((PasswordKind::Permanent, "perm-secret".to_string()))
+        );
+        // 仅一次性
+        state.set_verification(VerificationMethod::OneTime);
+        assert!(state.verify_password_hmac(&one_hmac, nonce).is_some());
+        assert!(state.verify_password_hmac(&perm_hmac, nonce).is_none());
+        // 仅永久
+        state.set_verification(VerificationMethod::Permanent);
+        assert!(state.verify_password_hmac(&one_hmac, nonce).is_none());
+        assert!(state.verify_password_hmac(&perm_hmac, nonce).is_some());
+        // 未设置永久密码时仅永久模式全部拒绝
+        assert!(state.set_password(""));
+        assert!(state.verify_password_hmac(&perm_hmac, nonce).is_none());
+        // 错误密码始终拒绝
+        state.set_verification(VerificationMethod::Both);
+        let bad = compute_hmac_hex("wrong", nonce);
+        assert!(state.verify_password_hmac(&bad, nonce).is_none());
+    }
+
+    #[test]
+    fn 审批等待可由操作者接受拒绝或超时() {
+        let state = Arc::new(HostState::new(
+            "123456789",
+            "PC",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
+        ));
+        let addr: SocketAddr = "192.168.1.8:5000".parse().unwrap();
+        let wait = state.begin_approval("Alice".into(), addr).unwrap();
+        let token = wait.token();
+        let pending = state.pending_approval().expect("应有待审批请求");
+        assert_eq!(pending.token, token);
+        assert_eq!(pending.client_name, "Alice");
+        assert_eq!(pending.addr, addr);
+        // 等待期间不允许第二个审批请求
+        assert!(state.begin_approval("Bob".into(), addr).is_err());
+        assert!(state.respond_approval(token, true));
+        assert_eq!(wait.wait_timeout(Duration::from_secs(1)), Some(true));
+        assert!(state.pending_approval().is_none());
+
+        // 拒绝
+        let wait2 = state.begin_approval("Bob".into(), addr).unwrap();
+        assert!(state.respond_approval(wait2.token(), false));
+        assert_eq!(wait2.wait_timeout(Duration::from_secs(1)), Some(false));
+        assert!(state.pending_approval().is_none());
+
+        // 超时
+        let wait3 = state.begin_approval("Carol".into(), addr).unwrap();
+        assert_eq!(wait3.wait_timeout(Duration::from_millis(10)), None);
+        assert!(state.pending_approval().is_none());
+
+        // 过期 token 与不存在的 token 应答失败
+        assert!(!state.respond_approval(9999, true));
+        let wait4 = state.begin_approval("Dave".into(), addr).unwrap();
+        drop(wait4);
+        assert!(state.pending_approval().is_none());
+    }
+
+    #[test]
+    fn 会话权限默认值与实时切换() {
+        let state = Arc::new(HostState::new(
+            "123456789",
+            "PC",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
+        ));
+        let mut perms = Permissions::all();
+        perms.set(PermissionKind::Clipboard, false);
+        state.set_default_permissions(perms);
+        let guard = state
+            .try_begin_session("主控端".into(), "192.168.1.9:1".parse().unwrap())
+            .unwrap();
+        assert!(!guard.client().permissions().clipboard);
+        assert!(guard.client().permissions().file_transfer);
+        let handle = guard.permissions();
+        // 被控端本机实时切换权限，会话共享句柄立即生效
+        assert!(state.set_active_permission(PermissionKind::FileTransfer, false));
+        assert!(!handle.read().unwrap().file_transfer);
+        assert!(state.set_active_permission(PermissionKind::Clipboard, true));
+        assert!(handle.read().unwrap().clipboard);
+        drop(guard);
+        assert!(!state.set_active_permission(PermissionKind::Clipboard, true));
+    }
+
+    #[test]
+    fn ip_黑白名单过滤() {
+        let state = HostState::new("123456789", "PC", 21118, "123456", 15, 70, PathBuf::from("."));
+        assert!(state.is_ip_allowed(ip(10)));
+        state.set_ip_rules(
+            vec!["192.168.1.0/24".into()],
+            vec!["192.168.1.99".into()],
+        );
+        assert!(state.is_ip_allowed(ip(10)));
+        assert!(!state.is_ip_allowed(ip(99)));
+        assert!(!state.is_ip_allowed("10.0.0.1".parse().unwrap()));
+        state.set_ip_rules(Vec::new(), vec!["192.168.1.*".into()]);
+        assert!(!state.is_ip_allowed(ip(10)));
+        assert!(state.is_ip_allowed("10.0.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -789,7 +1280,11 @@ mod tests {
 
     #[test]
     fn 活跃客户端帧率换算() {
-        let c = ActiveClient::new("x".into(), "127.0.0.1:1".parse().unwrap());
+        let c = ActiveClient::new(
+            "x".into(),
+            "127.0.0.1:1".parse().unwrap(),
+            Permissions::all(),
+        );
         assert_eq!(c.frames.load(Ordering::Relaxed), 0);
         assert_eq!(c.bytes.load(Ordering::Relaxed), 0);
         assert_eq!(c.fps(), 0.0);
@@ -803,7 +1298,11 @@ mod tests {
         assert_eq!(cfg.control_port, 21118);
         assert_eq!(cfg.fps, DEFAULT_FPS);
         assert_eq!(cfg.quality, DEFAULT_QUALITY);
-        assert_eq!(cfg.password.len(), 6);
+        // 默认不设置永久密码，一次性密码由被控端启动时随机生成
+        assert!(cfg.password.is_empty());
+        assert_eq!(cfg.one_time_password_len, 6);
+        assert_eq!(cfg.approval_mode, ApprovalMode::Password);
+        assert_eq!(cfg.permissions, Permissions::all());
         assert_eq!(
             cfg.receive_dir.file_name().and_then(|s| s.to_str()),
             Some("RustDeskLocal")
@@ -812,7 +1311,11 @@ mod tests {
 
     #[test]
     fn 活跃客户端的隐私屏标志与最近接收文件() {
-        let c = ActiveClient::new("x".into(), "127.0.0.1:1".parse().unwrap());
+        let c = ActiveClient::new(
+            "x".into(),
+            "127.0.0.1:1".parse().unwrap(),
+            Permissions::all(),
+        );
         assert!(!c.is_privacy_on());
         c.set_privacy(true);
         assert!(c.is_privacy_on());
