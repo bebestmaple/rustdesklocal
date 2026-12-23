@@ -1,0 +1,13 @@
+[package]
+name = "restdesk-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RestDesk 平台能力抽象：屏幕采集、键鼠注入、剪贴板、设备标识（Windows 完整实现）"
+
+[dependencies]
+restdesk-protocol.workspace = true
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

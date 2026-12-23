@@ -1,0 +1,17 @@
+[package]
+name = "restdesk-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RestDesk 主控端：连接被控设备、认证、接收屏幕帧、发送键鼠与剪贴板"
+
+[dependencies]
+restdesk-protocol.workspace = true
+restdesk-transport.workspace = true
+restdesk-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+restdesk-host.workspace = true

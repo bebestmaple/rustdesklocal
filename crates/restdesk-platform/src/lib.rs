@@ -1,0 +1,58 @@
+//! RestDesk 平台能力抽象 crate。
+//!
+//! 通过 trait 把操作系统相关能力与业务逻辑解耦：
+//! - [`screen`]：屏幕采集（Windows 使用 GDI `BitBlt` 到 DIB 内存）
+//! - [`input`]：键鼠输入注入（Windows 使用 `SendInput`）
+//! - [`clipboard`]：剪贴板文本读写（Windows 使用 `CF_UNICODETEXT`）
+//! - [`keymap`]：平台无关键码到 Windows 虚拟键码的映射
+//! - [`system`]：主机名、DPI 感知等系统辅助
+//!
+//! 非 Windows 平台提供占位实现（返回“不支持”错误或测试替身），
+//! 以便代码在其它系统上也能编译、测试核心逻辑。
+
+pub mod clipboard;
+pub mod input;
+pub mod keymap;
+pub mod screen;
+pub mod system;
+
+#[cfg(windows)]
+mod windows;
+
+use std::fmt;
+
+pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
+pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
+pub use screen::{ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source};
+
+/// 平台能力错误。
+#[derive(Debug)]
+pub enum PlatformError {
+    /// 当前平台不支持该能力
+    Unsupported(&'static str),
+    /// 没有可用的显示输出
+    NoDisplay,
+    /// 系统 API 调用失败
+    Api(String),
+    /// IO 错误
+    Io(std::io::Error),
+}
+
+impl fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(what) => write!(f, "当前平台不支持: {what}"),
+            Self::NoDisplay => write!(f, "未检测到可用的显示输出"),
+            Self::Api(msg) => write!(f, "系统调用失败: {msg}"),
+            Self::Io(e) => write!(f, "IO 错误: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PlatformError {}
+
+impl From<std::io::Error> for PlatformError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}

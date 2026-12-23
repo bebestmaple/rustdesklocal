@@ -1,0 +1,19 @@
+[package]
+name = "restdesk-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RestDesk 被控端：TCP 会话监听、挑战响应认证、屏幕推流、输入执行、剪贴板同步"
+
+[dependencies]
+restdesk-protocol.workspace = true
+restdesk-transport.workspace = true
+restdesk-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+jpeg-encoder.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+jpeg-encoder.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "restdesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RestDesk 桌面程序：本机被控 + 局域网设备发现 + 远程控制会话"
+
+[[bin]]
+name = "restdesk"
+path = "src/main.rs"
+
+[dependencies]
+restdesk-protocol.workspace = true
+restdesk-transport.workspace = true
+restdesk-platform.workspace = true
+restdesk-host.workspace = true
+restdesk-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+rand.workspace = true
+jpeg-encoder.workspace = true
+image.workspace = true
+eframe.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/restdesk-protocol",
+    "crates/restdesk-transport",
+    "crates/restdesk-platform",
+    "crates/restdesk-host",
+    "crates/restdesk-client",
+    "crates/restdesk-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["restdesk-local"]
+description = "RestDesk：仅供本地局域网使用的远程桌面工具"
+
+[workspace.dependencies]
+# 内部 crate（公共逻辑统一抽取，禁止在各处重复实现）
+restdesk-protocol = { path = "crates/restdesk-protocol" }
+restdesk-transport = { path = "crates/restdesk-transport" }
+restdesk-platform = { path = "crates/restdesk-platform" }
+restdesk-host = { path = "crates/restdesk-host" }
+restdesk-client = { path = "crates/restdesk-client" }
+
+# 通用依赖
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+jpeg-encoder = "0.7"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+if-addrs = "0.13"
+
+# 桌面 GUI（只启用 glow 渲染后端，避免引入 wgpu 以缩短编译时间）
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+
+# Windows 平台 API（仅 Windows 目标启用）
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 4
+
+# 自检/集成测试时 JPEG 编码仍需较快速度，dev 模式对依赖做轻度优化
+[profile.dev.package."*"]
+opt-level = 2

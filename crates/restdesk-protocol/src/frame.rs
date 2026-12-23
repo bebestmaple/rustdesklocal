@@ -1,0 +1,344 @@
+//! 线上分帧格式与帧类型定义。
+//!
+//! 每一帧的线上格式为：
+//!
+//! ```text
+//! +----------------------+------------+---------------------+
+//! | u32 大端 长度(=1+N)  | u8 帧类型  | N 字节负载 (payload) |
+//! +----------------------+------------+---------------------+
+//! ```
+//!
+//! 长度字段包含 1 字节的帧类型字节，不包含长度字段自身（4 字节）。
+//! 视频帧的负载是二进制结构，其余控制消息的负载均为 UTF-8 JSON。
+
+use std::fmt;
+
+/// 协议版本号（主控端与被控端必须一致）。
+pub const PROTOCOL_VERSION: u32 = 1;
+/// 默认控制端口（TCP）。
+pub const DEFAULT_CONTROL_PORT: u16 = 21118;
+/// 默认局域网发现端口（UDP）。
+pub const DEFAULT_DISCOVERY_PORT: u16 = 21117;
+/// 单帧最大长度（含 1 字节帧类型），防止恶意超长帧耗尽内存（16 MiB）。
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// 帧头长度：4 字节长度 + 1 字节帧类型。
+pub const FRAME_HEADER_LEN: usize = 5;
+
+/// 帧类型枚举（线上以 u8 表示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FrameKind {
+    /// 服务端 -> 客户端：认证挑战（含随机数）
+    Challenge = 1,
+    /// 客户端 -> 服务端：认证请求（含 HMAC 响应）
+    Auth = 2,
+    /// 服务端 -> 客户端：认证结果
+    AuthResult = 3,
+    /// 服务端 -> 客户端：屏幕视频帧（JPEG）
+    VideoFrame = 4,
+    /// 客户端 -> 服务端：键鼠输入事件
+    Input = 5,
+    /// 双向：剪贴板文本
+    Clipboard = 6,
+    /// 客户端 -> 服务端：心跳探测
+    Ping = 7,
+    /// 服务端 -> 客户端：心跳应答
+    Pong = 8,
+    /// 双向：主动断开
+    Bye = 9,
+    /// 客户端 -> 服务端：画质/帧率调整
+    Quality = 10,
+}
+
+impl FrameKind {
+    /// 从线上字节还原帧类型，未知值返回 `None`。
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Challenge),
+            2 => Some(Self::Auth),
+            3 => Some(Self::AuthResult),
+            4 => Some(Self::VideoFrame),
+            5 => Some(Self::Input),
+            6 => Some(Self::Clipboard),
+            7 => Some(Self::Ping),
+            8 => Some(Self::Pong),
+            9 => Some(Self::Bye),
+            10 => Some(Self::Quality),
+            _ => None,
+        }
+    }
+
+    /// 转为线上字节。
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// 协议层错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// 未知的帧类型字节
+    UnknownFrameKind(u8),
+    /// 帧长度超过上限
+    FrameTooLarge(usize),
+    /// 帧长度为 0（非法）
+    EmptyFrame,
+    /// 数据不完整
+    Truncated,
+    /// JSON 编解码失败
+    Json(String),
+    /// 十六进制字符串非法
+    InvalidHex,
+    /// 视频帧负载格式不正确
+    InvalidVideoPayload,
+    /// 设备码格式不正确
+    InvalidDeviceId(String),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFrameKind(v) => write!(f, "未知的帧类型: {v}"),
+            Self::FrameTooLarge(n) => write!(f, "帧长度超出上限: {n} 字节"),
+            Self::EmptyFrame => write!(f, "帧长度为 0"),
+            Self::Truncated => write!(f, "帧数据不完整"),
+            Self::Json(msg) => write!(f, "JSON 编解码失败: {msg}"),
+            Self::InvalidHex => write!(f, "非法的小写十六进制字符串"),
+            Self::InvalidVideoPayload => write!(f, "视频帧负载不完整或格式错误"),
+            Self::InvalidDeviceId(s) => write!(f, "设备码格式不正确: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+impl From<serde_json::Error> for ProtocolError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e.to_string())
+    }
+}
+
+/// 将一帧编码为线上字节（长度前缀 + 类型 + 负载）。
+pub fn encode_frame(kind: FrameKind, payload: &[u8]) -> Vec<u8> {
+    let total = payload.len() + 1;
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.push(kind.as_u8());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// 解析一段“恰好是一帧”的完整字节，返回 `(帧类型, 负载)`。
+pub fn decode_frame(bytes: &[u8]) -> Result<(FrameKind, Vec<u8>), ProtocolError> {
+    let mut decoder = FrameDecoder::new();
+    decoder.feed(bytes);
+    match decoder.next_frame()? {
+        Some(frame) => Ok(frame),
+        None => Err(ProtocolError::Truncated),
+    }
+}
+
+/// 增量帧解码器：可把任意切分的字节流喂入，逐帧取出。
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buf: Vec<u8>,
+    max_len: usize,
+}
+
+impl FrameDecoder {
+    /// 使用默认最大帧长度创建解码器。
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            max_len: MAX_FRAME_LEN,
+        }
+    }
+
+    /// 使用自定义最大帧长度创建解码器（便于测试超长帧拒绝逻辑）。
+    pub fn with_max_len(max_len: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_len,
+        }
+    }
+
+    /// 追加新到达的字节。
+    pub fn feed(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// 当前缓冲区中尚未消费的字节数。
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// 尝试取出一帧。
+    ///
+    /// - 数据不足时返回 `Ok(None)`，等待更多字节；
+    /// - 遇到非法帧类型或超长帧时返回错误（调用方应断开连接）。
+    pub fn next_frame(&mut self) -> Result<Option<(FrameKind, Vec<u8>)>, ProtocolError> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let total = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if total == 0 {
+            return Err(ProtocolError::EmptyFrame);
+        }
+        if total > self.max_len {
+            return Err(ProtocolError::FrameTooLarge(total));
+        }
+        if self.buf.len() < 4 + total {
+            return Ok(None);
+        }
+        let kind = FrameKind::from_u8(self.buf[4]).ok_or(ProtocolError::UnknownFrameKind(self.buf[4]))?;
+        let payload = self.buf[5..4 + total].to_vec();
+        self.buf.drain(..4 + total);
+        Ok(Some((kind, payload)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 帧类型字节往返转换() {
+        for kind in [
+            FrameKind::Challenge,
+            FrameKind::Auth,
+            FrameKind::AuthResult,
+            FrameKind::VideoFrame,
+            FrameKind::Input,
+            FrameKind::Clipboard,
+            FrameKind::Ping,
+            FrameKind::Pong,
+            FrameKind::Bye,
+            FrameKind::Quality,
+        ] {
+            assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
+        }
+        assert_eq!(FrameKind::from_u8(0), None);
+        assert_eq!(FrameKind::from_u8(11), None);
+        assert_eq!(FrameKind::from_u8(255), None);
+    }
+
+    #[test]
+    fn 编码后的线上布局符合约定() {
+        let bytes = encode_frame(FrameKind::Ping, b"abc");
+        // 长度字段 = 1(类型) + 3(负载) = 4
+        assert_eq!(&bytes[..4], &[0, 0, 0, 4]);
+        assert_eq!(bytes[4], FrameKind::Ping.as_u8());
+        assert_eq!(&bytes[5..], b"abc");
+        assert_eq!(bytes.len(), FRAME_HEADER_LEN + 3);
+    }
+
+    #[test]
+    fn 空负载帧往返() {
+        let bytes = encode_frame(FrameKind::Bye, b"");
+        assert_eq!(&bytes[..4], &[0, 0, 0, 1]);
+        let (kind, payload) = decode_frame(&bytes).unwrap();
+        assert_eq!(kind, FrameKind::Bye);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn 二进制负载完整保留() {
+        let payload: Vec<u8> = (0..=255u8).collect();
+        let bytes = encode_frame(FrameKind::VideoFrame, &payload);
+        let (kind, decoded) = decode_frame(&bytes).unwrap();
+        assert_eq!(kind, FrameKind::VideoFrame);
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn 增量解码一字节一字节喂入() {
+        let bytes = encode_frame(FrameKind::Input, b"{\"x\":1}");
+        let mut decoder = FrameDecoder::new();
+        let mut got = None;
+        for b in &bytes {
+            decoder.feed(std::slice::from_ref(b));
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                got = Some(frame);
+            }
+        }
+        assert_eq!(got, Some((FrameKind::Input, b"{\"x\":1}".to_vec())));
+        assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    #[test]
+    fn 粘包时逐帧取出() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&encode_frame(FrameKind::Ping, b"1"));
+        stream.extend_from_slice(&encode_frame(FrameKind::Pong, b"22"));
+        stream.extend_from_slice(&encode_frame(FrameKind::Bye, b""));
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&stream);
+        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Ping, b"1".to_vec())));
+        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Pong, b"22".to_vec())));
+        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Bye, Vec::new())));
+        assert_eq!(decoder.next_frame().unwrap(), None);
+        assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    #[test]
+    fn 数据不足时返回未就绪() {
+        let bytes = encode_frame(FrameKind::Ping, b"hello");
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&bytes[..4]);
+        assert_eq!(decoder.next_frame().unwrap(), None);
+        decoder.feed(&bytes[4..7]);
+        assert_eq!(decoder.next_frame().unwrap(), None);
+        decoder.feed(&bytes[7..]);
+        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Ping, b"hello".to_vec())));
+    }
+
+    #[test]
+    fn 未知帧类型被拒绝() {
+        let mut bytes = encode_frame(FrameKind::Ping, b"");
+        bytes[4] = 99;
+        assert_eq!(decode_frame(&bytes), Err(ProtocolError::UnknownFrameKind(99)));
+    }
+
+    #[test]
+    fn 超长帧被拒绝() {
+        let mut decoder = FrameDecoder::with_max_len(16);
+        // 声明长度 17，超过 max_len=16
+        decoder.feed(&17u32.to_be_bytes());
+        assert_eq!(decoder.next_frame(), Err(ProtocolError::FrameTooLarge(17)));
+    }
+
+    #[test]
+    fn 零长度帧被拒绝() {
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&0u32.to_be_bytes());
+        assert_eq!(decoder.next_frame(), Err(ProtocolError::EmptyFrame));
+    }
+
+    #[test]
+    fn 恰好等于上限的帧被接受() {
+        let payload = vec![7u8; 15];
+        let bytes = encode_frame(FrameKind::Ping, &payload); // total = 16
+        let mut decoder = FrameDecoder::with_max_len(16);
+        decoder.feed(&bytes);
+        assert_eq!(decoder.next_frame().unwrap(), Some((FrameKind::Ping, payload)));
+    }
+
+    #[test]
+    fn 错误类型显示文本非空() {
+        let errs = [
+            ProtocolError::UnknownFrameKind(9),
+            ProtocolError::FrameTooLarge(10),
+            ProtocolError::EmptyFrame,
+            ProtocolError::Truncated,
+            ProtocolError::Json("x".into()),
+            ProtocolError::InvalidHex,
+            ProtocolError::InvalidVideoPayload,
+            ProtocolError::InvalidDeviceId("x".into()),
+        ];
+        for e in errs {
+            assert!(!e.to_string().is_empty());
+            // 验证实现了 std::error::Error
+            let _: &dyn std::error::Error = &e;
+        }
+    }
+}
