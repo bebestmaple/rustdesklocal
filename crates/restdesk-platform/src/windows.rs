@@ -11,7 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
 
-use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, MouseButton};
+use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton};
 use windows_sys::Win32::Foundation::{GlobalFree, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC,
@@ -31,10 +31,10 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
 };
 use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -465,7 +465,7 @@ impl WindowsInputSink {
         Self::send(&input);
     }
 
-    /// 键盘按下/抬起（虚拟键码）。
+    /// 键盘按下/抬起（虚拟键码，传统模式与翻译模式特殊键使用）。
     fn key(code: KeyCode, pressed: bool) {
         let vk: VirtualKey = keymap::vk_for(code);
         if vk == 0 {
@@ -484,6 +484,42 @@ impl WindowsInputSink {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECT_EXTRA_INFO,
+                },
+            },
+        };
+        Self::send(&input);
+    }
+
+    /// 键盘按下/抬起（扫描码注入，1:1 传输模式：由被控端键盘布局映射物理键位）。
+    fn key_scancode(code: KeyCode, pressed: bool) {
+        let vk: VirtualKey = keymap::vk_for(code);
+        if vk == 0 {
+            return;
+        }
+        // SAFETY: MapVirtualKeyW 为纯查询函数，vk 为合法虚拟键码。
+        let mapped = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+        let scan = (mapped & 0xff) as u16;
+        if scan == 0 {
+            Self::key(code, pressed);
+            return;
+        }
+        let mut flags: u32 = KEYEVENTF_SCANCODE;
+        let extended_scan = ((mapped >> 8) & 0xff) == 0xe0 || ((mapped >> 8) & 0xff) == 0xe1;
+        if extended_scan || keymap::is_extended_key(code) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: INJECT_EXTRA_INFO,
@@ -591,9 +627,14 @@ impl InputSink for WindowsInputSink {
                 self.mouse_abs(*x, *y, 0, 0);
                 Self::mouse_raw(*delta as u32, MOUSEEVENTF_WHEEL);
             }
-            InputEvent::Key { code, pressed } => {
-                Self::key(*code, *pressed);
-            }
+            InputEvent::Key {
+                code,
+                pressed,
+                mode,
+            } => match mode {
+                KeyboardMode::Map => Self::key_scancode(*code, *pressed),
+                KeyboardMode::Translate | KeyboardMode::Legacy => Self::key(*code, *pressed),
+            },
             InputEvent::Text { text } => {
                 Self::text(text);
             }

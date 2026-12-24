@@ -11,8 +11,8 @@ use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Str
 use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
 use restdesk_host::{ChatLogEntry, HostConfig, HostService, SystemBackend};
 use restdesk_protocol::{
-    ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, PermissionKind, Permissions,
-    VerificationMethod, normalize_ip_rules, parse_ip_rule,
+    ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, KeyboardMode, PermissionKind,
+    Permissions, VerificationMethod, normalize_ip_rules, parse_ip_rule,
 };
 use restdesk_transport::discovery::{
     self, DeviceBook, DeviceEntry, DiscoveryConfig, DiscoveryHandle, start_discovery,
@@ -242,7 +242,7 @@ pub struct RustDeskLocalApp {
     settings_ip_blacklist: String,
     settings_encryption: EncryptionMode,
     settings_privacy_lock: bool,
-    settings_text_input: bool,
+    settings_keyboard_mode: KeyboardMode,
     /// 设置页：传出会话期间保持屏幕常亮
     settings_keep_awake_outgoing: bool,
     /// 设置页：传入会话期间保持屏幕常亮
@@ -309,7 +309,7 @@ impl RustDeskLocalApp {
             settings_ip_blacklist: cfg.ip_blacklist.join("\n"),
             settings_encryption: cfg.encryption_mode,
             settings_privacy_lock: cfg.privacy_lock_input,
-            settings_text_input: cfg.text_input_mode,
+            settings_keyboard_mode: cfg.keyboard_mode,
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
             settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,
@@ -705,7 +705,7 @@ impl RustDeskLocalApp {
                 self.session = Some(SessionView::new(
                     session,
                     ctx,
-                    self.cfg.text_input_mode,
+                    self.cfg.keyboard_mode,
                     self.cfg.privacy_lock_input,
                 ));
             }
@@ -1627,7 +1627,25 @@ impl RustDeskLocalApp {
                         ui.label("远程会话默认选项");
                         ui.vertical(|ui| {
                             ui.checkbox(&mut self.settings_privacy_lock, "开启隐私屏时锁定被控端本机键鼠（Ctrl+P 解除）");
-                            ui.checkbox(&mut self.settings_text_input, "启用 Unicode / 输入法文本直传");
+                            ui.horizontal(|ui| {
+                                ui.label("键盘模式");
+                                egui::ComboBox::from_id_salt("restdesk-settings-kb-mode")
+                                    .selected_text(self.settings_keyboard_mode.zh_name())
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for mode in KeyboardMode::ALL {
+                                            ui.selectable_value(
+                                                &mut self.settings_keyboard_mode,
+                                                mode,
+                                                mode.zh_name(),
+                                            );
+                                        }
+                                    });
+                                theme::help_icon(
+                                    ui,
+                                    "1:1 传输：按被控端键盘布局映射物理键位；翻译模式：主控端直接发送 Unicode 字符；传统模式：发送虚拟键码。",
+                                );
+                            });
                             ui.checkbox(&mut self.settings_keep_awake_outgoing, "传出会话期间保持屏幕常亮");
                             ui.checkbox(&mut self.settings_keep_awake_incoming, "传入会话期间保持屏幕常亮");
                         });
@@ -2092,7 +2110,8 @@ impl RustDeskLocalApp {
         new_cfg.quality = self.settings_quality.clamp(10, 95);
         new_cfg.encryption_mode = self.settings_encryption;
         new_cfg.privacy_lock_input = self.settings_privacy_lock;
-        new_cfg.text_input_mode = self.settings_text_input;
+        new_cfg.keyboard_mode = self.settings_keyboard_mode;
+        new_cfg.text_input_mode = self.settings_keyboard_mode == KeyboardMode::Translate;
         new_cfg.keep_awake_outgoing = self.settings_keep_awake_outgoing;
         new_cfg.keep_awake_incoming = self.settings_keep_awake_incoming;
         new_cfg.auto_update_check = self.settings_auto_update;

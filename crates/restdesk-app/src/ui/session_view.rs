@@ -15,8 +15,8 @@ use eframe::egui::{
 use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDirection};
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
-    DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, MouseButton, PrivacyMode,
-    RemoteFileEntry, SessionInfo, merged_display_info,
+    DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton,
+    PrivacyMode, RemoteFileEntry, SessionInfo, merged_display_info,
 };
 
 use crate::file_dialog;
@@ -578,8 +578,8 @@ pub struct SessionView {
     modifiers: ModState,
     /// Win 键粘滞开关（开启后在修饰键事件里始终带 meta=true）
     meta_sticky: bool,
-    /// Unicode/输入法文本直传开关
-    text_input_mode: bool,
+    /// 键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
+    keyboard_mode: KeyboardMode,
     /// 最近一次发送给远端的鼠标坐标（远端像素）
     last_mouse: Option<(i32, i32)>,
     /// 是否处于全屏显示
@@ -650,7 +650,7 @@ impl SessionView {
     pub fn new(
         session: ClientSession,
         ctx: &egui::Context,
-        text_input_mode: bool,
+        keyboard_mode: KeyboardMode,
         privacy_lock_input: bool,
     ) -> Self {
         let info = session.info().clone();
@@ -696,7 +696,7 @@ impl SessionView {
             pressed_keys: HashMap::new(),
             modifiers: ModState::default(),
             meta_sticky: false,
-            text_input_mode,
+            keyboard_mode,
             last_mouse: None,
             fullscreen: false,
             privacy_requested: false,
@@ -2387,9 +2387,11 @@ impl SessionView {
         }
         let keys: Vec<KeyCode> = self.pressed_keys.drain().map(|(_, code)| code).collect();
         for code in keys {
+            // 释放按键时沿用当前键盘模式（避免切换模式后远端卡键，切换时也会先释放）
             self.send_raw(InputEvent::Key {
                 code,
                 pressed: false,
+                mode: self.keyboard_mode,
             });
         }
         if self.modifiers != ModState::default() {
@@ -2586,7 +2588,28 @@ impl SessionView {
                     }
                     ui.separator();
                     ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
-                    ui.checkbox(&mut self.text_input_mode, "文本直传");
+                    let mut mode_changed = false;
+                    egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
+                        .selected_text(self.keyboard_mode.zh_name())
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for mode in KeyboardMode::ALL {
+                                if ui
+                                    .selectable_value(&mut self.keyboard_mode, mode, mode.zh_name())
+                                    .changed()
+                                {
+                                    mode_changed = true;
+                                }
+                            }
+                        });
+                    theme::help_icon(
+                        ui,
+                        "键盘模式：1:1 传输按被控端布局映射物理键位；翻译模式直接发送本机生成的 Unicode 字符；传统模式发送虚拟键码。",
+                    );
+                    if mode_changed {
+                        self.release_all();
+                        self.last_mouse = None;
+                    }
                     if ui
                         .selectable_label(self.meta_sticky, "Win 键")
                         .on_hover_text(
@@ -2884,8 +2907,10 @@ impl SessionView {
 
                 // 鼠标按键 / 滚轮 / 键盘 / 文本事件
                 let (events, mods) = ui.ctx().input(|i| (i.events.clone(), i.modifiers));
-                let text_passthrough =
-                    self.text_input_mode && !mods.ctrl && !mods.alt && !self.meta_sticky;
+                let text_passthrough = self.keyboard_mode == KeyboardMode::Translate
+                    && !mods.ctrl
+                    && !mods.alt
+                    && !self.meta_sticky;
                 for event in events {
                     match event {
                         egui::Event::PointerButton {
@@ -2942,7 +2967,7 @@ impl SessionView {
                         egui::Event::Text(text) => {
                             // Unicode / 输入法文本直传：绕开主控端键盘布局与输入法，直接注入字符
                             if has_focus
-                                && self.text_input_mode
+                                && self.keyboard_mode == KeyboardMode::Translate
                                 && !text.is_empty()
                                 && !mods.ctrl
                                 && !mods.alt
@@ -2980,12 +3005,14 @@ impl SessionView {
                                     self.send(InputEvent::Key {
                                         code,
                                         pressed: true,
+                                        mode: self.keyboard_mode,
                                     });
                                 }
                             } else if let Some(code) = self.pressed_keys.remove(&key) {
                                 self.send(InputEvent::Key {
                                     code,
                                     pressed: false,
+                                    mode: self.keyboard_mode,
                                 });
                             }
                         }
@@ -3005,8 +3032,8 @@ impl SessionView {
                         "只读模式：仅观看画面，不发送键鼠输入 · F11 全屏".to_string()
                     } else {
                         format!(
-                            "已接管键鼠 · 文本直传: {} · Win 键: {} · F11 全屏",
-                            if self.text_input_mode { "开" } else { "关" },
+                            "已接管键鼠 · 键盘模式: {} · Win 键: {} · F11 全屏",
+                            self.keyboard_mode.zh_name(),
                             if self.meta_sticky { "粘滞" } else { "关" }
                         )
                     };

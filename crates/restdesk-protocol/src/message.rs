@@ -587,6 +587,33 @@ pub enum MouseButton {
     Middle,
 }
 
+/// 键盘输入模式（参照 RustDesk 的键盘模式：1:1 传输 / 翻译模式 / 传统模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardMode {
+    /// 1:1 传输：发送物理键位，由被控端按自身键盘布局映射（扫描码注入）
+    Map,
+    /// 翻译模式：主控端按本地布局生成字符并以 Unicode 直传
+    #[default]
+    Translate,
+    /// 传统模式：直接发送虚拟键码，由被控端按传统方式注入
+    Legacy,
+}
+
+impl KeyboardMode {
+    /// 界面显示名称。
+    pub fn zh_name(self) -> &'static str {
+        match self {
+            Self::Map => "1:1 传输",
+            Self::Translate => "翻译模式",
+            Self::Legacy => "传统模式",
+        }
+    }
+
+    /// 全部模式（用于下拉选择）。
+    pub const ALL: [KeyboardMode; 3] = [Self::Map, Self::Translate, Self::Legacy];
+}
+
 /// 主控端 -> 被控端：键鼠输入事件。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -603,7 +630,13 @@ pub enum InputEvent {
     /// 滚轮滚动（delta 为 Windows WHEEL_DELTA 的倍数，通常 ±120）
     MouseWheel { delta: i32, x: i32, y: i32 },
     /// 键盘按键按下/抬起
-    Key { code: KeyCode, pressed: bool },
+    Key {
+        code: KeyCode,
+        pressed: bool,
+        /// 键盘输入模式；旧版本报文缺省时为翻译模式
+        #[serde(default)]
+        mode: KeyboardMode,
+    },
     /// Unicode 文本直传（绕过键盘布局与输入法，按 UTF-16 码元注入；用于中文/表情等）
     Text { text: String },
     /// 修饰键同步（主控端硬件键盘状态变化时发送，保证组合键与 Win/Meta 键可靠转发）
@@ -1354,14 +1387,17 @@ mod tests {
             InputEvent::Key {
                 code: KeyCode::A,
                 pressed: true,
+                mode: KeyboardMode::Map,
             },
             InputEvent::Key {
                 code: KeyCode::F11,
                 pressed: false,
+                mode: KeyboardMode::Translate,
             },
             InputEvent::Key {
                 code: KeyCode::ArrowLeft,
                 pressed: true,
+                mode: KeyboardMode::Legacy,
             },
             InputEvent::Text {
                 text: "你好，RustDeskLocal 😀".into(),
@@ -1378,6 +1414,17 @@ mod tests {
             let back: InputEvent = decode_json(&bytes).unwrap();
             assert_eq!(back, ev);
         }
+        // 旧版本报文缺少 mode 字段时按翻译模式兼容
+        let legacy: InputEvent =
+            decode_json(br#"{"kind":"key","code":"A","pressed":true}"#).unwrap();
+        assert_eq!(
+            legacy,
+            InputEvent::Key {
+                code: KeyCode::A,
+                pressed: true,
+                mode: KeyboardMode::Translate,
+            }
+        );
         // 校验 kind 标签命名
         let json =
             String::from_utf8(encode_json(&InputEvent::MouseMove { x: 1, y: 2 }).unwrap()).unwrap();

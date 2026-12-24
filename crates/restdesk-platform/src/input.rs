@@ -114,6 +114,7 @@ mod tests {
         sink.dispatch(&InputEvent::Key {
             code: restdesk_protocol::KeyCode::Enter,
             pressed: true,
+            mode: restdesk_protocol::KeyboardMode::Translate,
         });
         sink.dispatch(&InputEvent::MouseButton {
             button: MouseButton::Left,

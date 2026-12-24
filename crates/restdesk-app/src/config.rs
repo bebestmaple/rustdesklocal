@@ -8,8 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use restdesk_protocol::{
-    ApprovalMode, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, Permissions,
-    VerificationMethod, device, normalize_ip_rules, parse_ip_rule,
+    ApprovalMode, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, KeyboardMode,
+    Permissions, VerificationMethod, device, normalize_ip_rules, parse_ip_rule,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +73,9 @@ pub struct AppConfig {
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
     pub privacy_lock_input: bool,
+    /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
+    #[serde(default)]
+    pub keyboard_mode: KeyboardMode,
     /// 远程会话默认开启 Unicode/输入法文本直传
     pub text_input_mode: bool,
     /// 传出会话（本机控制其它电脑）期间保持本机屏幕常亮（参照 RustDesk）
@@ -119,6 +122,7 @@ impl Default for AppConfig {
             quality: 70,
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
+            keyboard_mode: KeyboardMode::Translate,
             text_input_mode: true,
             keep_awake_outgoing: true,
             keep_awake_incoming: true,

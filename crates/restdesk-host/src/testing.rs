@@ -295,6 +295,7 @@ mod tests {
         sink.dispatch(&InputEvent::Key {
             code: KeyCode::B,
             pressed: true,
+            mode: restdesk_protocol::KeyboardMode::Translate,
         });
         let recorded = backend.input_events();
         assert_eq!(recorded.len(), 2);

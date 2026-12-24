@@ -196,6 +196,7 @@ fn 正确密码连接并完成完整会话流程() {
         .send_input(&InputEvent::Key {
             code: KeyCode::Enter,
             pressed: true,
+            mode: restdesk_protocol::KeyboardMode::Translate,
         })
         .unwrap();
     assert!(
@@ -217,7 +218,8 @@ fn 正确密码连接并完成完整会话流程() {
         events[2],
         InputEvent::Key {
             code: KeyCode::Enter,
-            pressed: true
+            pressed: true,
+            mode: restdesk_protocol::KeyboardMode::Translate,
         }
     );
 
