@@ -19,10 +19,10 @@ use restdesk_transport::discovery::{
 };
 
 use crate::config::AppConfig;
-use crate::system_integration::{self, Tray, TrayCommand};
+use crate::infra::system_integration::{self, Tray, TrayCommand};
+use crate::infra::updater::{self, UpdateInfo};
 use crate::ui::session_view::{SessionAction, SessionView};
 use crate::ui::theme::{self, colors};
-use crate::updater::{self, UpdateInfo};
 
 /// 自动更新后台线程发回的结果。
 enum UpdateMessage {

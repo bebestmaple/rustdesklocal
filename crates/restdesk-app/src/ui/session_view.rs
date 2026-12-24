@@ -19,10 +19,11 @@ use restdesk_protocol::{
     PrivacyMode, RemoteFileEntry, SessionInfo, merged_display_info,
 };
 
-use crate::file_dialog;
-use crate::keymap_egui::{map_key, map_pointer_button};
-use crate::port_forward::PortForwardBinding;
-use crate::session_mgr::FramePipeline;
+use crate::infra::file_dialog;
+use crate::infra::keymap_egui::{map_key, map_pointer_button};
+use crate::infra::logger;
+use crate::session::manager::{self, FramePipeline};
+use crate::session::port_forward::PortForwardBinding;
 use crate::ui::theme::{self, colors};
 
 /// 会话界面的操作结果（返回给主应用处理）。
@@ -1855,7 +1856,7 @@ impl SessionView {
                                                 entry.path.display(),
                                                 entry
                                                     .modified_ms
-                                                    .map(crate::logger::format_file_time_ms)
+                                                    .map(logger::format_file_time_ms)
                                                     .unwrap_or_else(|| "--".to_string())
                                             ));
                                         if resp.clicked() {
@@ -1932,7 +1933,7 @@ impl SessionView {
                                             actions.push(FmAction::Go(entry.path.clone()));
                                         }
                                         let modified =
-                                            crate::logger::format_file_time_ms(entry.modified_ms);
+                                            logger::format_file_time_ms(entry.modified_ms);
                                         ui.label(RichText::new(modified).small());
                                         let size = if entry.is_dir {
                                             "--".to_string()
@@ -2412,7 +2413,7 @@ impl SessionView {
         let Some(path) = file_dialog::pick_save_png(&default_name) else {
             return;
         };
-        match crate::session_mgr::save_jpeg_as_png(&jpeg, &path) {
+        match manager::save_jpeg_as_png(&jpeg, &path) {
             Ok(()) => self.set_notice(format!("截图已保存：{}", path.display())),
             Err(e) => self.set_notice(format!("保存截图失败：{e}")),
         }

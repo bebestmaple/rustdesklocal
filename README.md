@@ -178,14 +178,32 @@ RustDeskLocal --help / -h                  打印帮助
 ## 项目结构
 
 ```text
-crates/
-  restdesk-protocol/   线上协议：帧格式、消息定义、加密协商与密钥派生、文件名/相对路径清洗
-  restdesk-transport/  可靠 UDP 传输（分片/重组/重传/拥塞控制）、帧级 ChaCha20-Poly1305 加密、UDP 发现
-  restdesk-platform/   Windows 屏幕采集（GDI）、键鼠注入（SendInput/Unicode）、剪贴板（文本/图片/文件）、隐私屏（多屏遮罩+键鼠锁定钩子）
-  restdesk-host/       被控端：并发连接管理、挑战响应认证、会话推流/输入/剪贴板/隐私屏/双向文件
-  restdesk-client/     主控端：连接认证、加密协商、帧接收、上传/下载/取消/目录/续传、事件分发
-  restdesk-app/        桌面 GUI（eframe/egui）：侧边栏界面、会话工具条、系统托盘、开机自启、防火墙、自检
-docs/架构设计.md       架构设计文档
+.
+├── .github/workflows/ci.yml   CI 与发布（Windows 构建、测试、打包、Release）
+├── crates/
+│   ├── restdesk-protocol/     线上协议：帧格式、消息定义、加密协商与密钥派生、文件名/相对路径清洗
+│   ├── restdesk-transport/    可靠 UDP 传输（分片/重组/重传/拥塞控制）、帧级 ChaCha20-Poly1305 加密、UDP 发现
+│   ├── restdesk-platform/     Windows 屏幕采集（GDI）、键鼠注入（SendInput/Unicode）、剪贴板（文本/图片/文件）、隐私屏（多屏遮罩+键鼠锁定钩子）
+│   ├── restdesk-host/         被控端：并发连接管理、挑战响应认证、会话推流/输入/剪贴板/隐私屏/双向文件
+│   ├── restdesk-client/       主控端：连接认证、加密协商、帧接收、上传/下载/取消/目录/续传、事件分发
+│   └── restdesk-app/          桌面 GUI（eframe/egui）
+│       └── src/
+│           ├── main.rs        程序入口与命令行解析
+│           ├── app.rs         主应用状态与页面
+│           ├── config.rs      应用配置
+│           ├── selftest.rs    程序自检
+│           ├── infra/         基础设施（日志、密钥保护、系统集成、自动更新、原生对话框、按键映射）
+│           ├── session/       会话帧解码管线与端口转发
+│           └── ui/            主题与会话视图
+├── docs/architecture.md       架构设计文档
+├── scripts/                   本地/CI 打包与 Release 发布脚本
+├── .editorconfig              编辑器编码与缩进规范
+├── .gitignore
+├── Cargo.toml                 Cargo workspace 配置
+├── Cargo.lock
+├── LICENSE                    MIT 许可证
+├── README.md
+└── rustfmt.toml               rustfmt 配置
 ```
 
 ---

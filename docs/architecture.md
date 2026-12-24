@@ -212,12 +212,12 @@
 | 模块 | 职责 |
 | --- | --- |
 | `main.rs` | 命令行解析（`Cli::{Gui, SelfTest, Version, Help, Error}`）、DPI 感知、日志初始化、`eframe::run_native` 启动 1120×760（最小 960×640）窗口；发布版通过 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` 使用 GUI 子系统不弹控制台，`attach_parent_console()` 在命令行启动时附加父控制台并绑定 `CONOUT$/CONIN$` 标准句柄，自检报告同时写入 `<输出目录>\selftest-report.txt` |
-| `config.rs` | `AppConfig{device_id, control_port, discovery_port, discovery_enabled, fixed_password_protected, one_time_password_len, verification_method, approval_mode, host_permissions, ip_whitelist, ip_blacklist, fps, quality, ...}`，`%APPDATA%\restdesk-local\config.json` 读写、字段修复（`sanitize`）与首次生成；永久密码经 `secret.rs` DPAPI 加密为 `dpapi:<hex>`，旧版明文 `fixed_password` 兼容读取并自动迁移重写；旧配置缺少 `discovery_enabled` 时为 `true`，缺少权限字段时默认全部允许 |
-| `secret.rs` | Windows DPAPI（`CryptProtectData`/`CryptUnprotectData`，当前用户作用域，`CRYPTPROTECT_UI_FORBIDDEN`）加解密永久密码，落盘格式 `dpapi:<hex>`；非 Windows 平台提供可逆的占位编码仅供测试，不提供真实保护 |
-| `logger.rs` | 自实现 `log::Log` 的文件日志器：UTC 时间戳、模块路径、2 MiB 轮转、最多 2 份历史备份 |
-| `session_mgr.rs` | `DecodedFrame`、`decode_jpeg_frame`、`FramePipeline`：有界通道（容量 2）+ 独立解码线程，解码「最新帧覆盖旧帧」语义，解码完成请求重绘 |
-| `keymap_egui.rs` | egui 按键/鼠标按键 → 协议 `KeyCode` / `MouseButton` 映射 |
-| `file_dialog.rs` | Windows 多选文件对话框 `pick_files()`（`GetOpenFileNameW` + `OFN_ALLOWMULTISELECT|OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_HIDEREADONLY`，32K 宽字符缓冲）；解析逻辑为纯函数 `parse_open_file_buffer`，非 Windows 返回空 |
+| `config.rs` | `AppConfig{device_id, control_port, discovery_port, discovery_enabled, fixed_password_protected, one_time_password_len, verification_method, approval_mode, host_permissions, ip_whitelist, ip_blacklist, fps, quality, ...}`，`%APPDATA%\restdesk-local\config.json` 读写、字段修复（`sanitize`）与首次生成；永久密码经 `infra/secret.rs` DPAPI 加密为 `dpapi:<hex>`，旧版明文 `fixed_password` 兼容读取并自动迁移重写；旧配置缺少 `discovery_enabled` 时为 `true`，缺少权限字段时默认全部允许 |
+| `infra/secret.rs` | Windows DPAPI（`CryptProtectData`/`CryptUnprotectData`，当前用户作用域，`CRYPTPROTECT_UI_FORBIDDEN`）加解密永久密码，落盘格式 `dpapi:<hex>`；非 Windows 平台提供可逆的占位编码仅供测试，不提供真实保护 |
+| `infra/logger.rs` | 自实现 `log::Log` 的文件日志器：UTC 时间戳、模块路径、2 MiB 轮转、最多 2 份历史备份 |
+| `session/manager.rs` | `DecodedFrame`、`decode_jpeg_frame`、`FramePipeline`：有界通道（容量 2）+ 独立解码线程，解码「最新帧覆盖旧帧」语义，解码完成请求重绘 |
+| `infra/keymap_egui.rs` | egui 按键/鼠标按键 → 协议 `KeyCode` / `MouseButton` 映射 |
+| `infra/file_dialog.rs` | Windows 多选文件对话框 `pick_files()`（`GetOpenFileNameW` + `OFN_ALLOWMULTISELECT|OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_HIDEREADONLY`，32K 宽字符缓冲）；解析逻辑为纯函数 `parse_open_file_buffer`，非 Windows 返回空 |
 | `selftest.rs` | 自检：`SystemBackend` + 端口 0 的 `HostService` + `127.0.0.1` 回环 `ClientSession`，收帧解码并保存前 3 帧，不注入输入、不发剪贴板 |
 | `ui/theme.rs` | 深色主题配色、中文字体加载（msyh/simhei/simsun/Noto/文泉驿/PingFang 依次探测，找不到时仍可运行）、卡片/按钮等公共样式函数 |
 | `ui/session_view.rs` | 远程会话视图：坐标映射、倍率适配、输入转发、修饰键同步、剪贴板同步（文本 + 文件列表 + 富文本/SVG/Excel XML）、文件发送（按钮/拖入）、传输进度、隐私屏开关、统计（fps/kbps/延迟）、全屏切换、远端截图另存为 PNG |
@@ -252,7 +252,7 @@ GUI 主线程（eframe/egui 事件循环）
 - **剪贴板（双向三类型）**：默认开启，优先级「文件 > 图片 > 文本」。本机剪贴板序列号变化时：文件列表经 `send_files(files, true)` 上传并登记 `last_synced_files` 签名；否则读取图片（PNG）发送 `send_clipboard_image` 并登记签名；最后是文本。收到远端 `Clipboard`/`ClipboardImage` 时写入本机并记录序列号与签名抑制回环；收到 `ClipboardRemoteFiles` 保存批次列表，用户可单个下载或全部下载到接收目录，全部完成后调用本机剪贴板 `set_files` 写入剪贴板。
 - **文件传输与展示**：工具栏「发送文件 / 发送目录」分别调用 `pick_files`/`pick_folder`，也支持把文件与目录拖入窗口；`transfers` 按编号合并上传/下载进度，显示方向箭头、进度条、「取消」按钮与最终保存路径/失败原因，结束 8 秒后移除；支持远端绝对路径下载与断点续传。
 - **隐私屏与提示**：勾选「隐私屏」与「锁定被控端键鼠」发送 `send_privacy(enabled, lock_input, PrivacyMode::Auto)`；以 `ClientEvent::PrivacyState`（含 `input_locked` 与 `message`）为准确认状态并提示，`ClientEvent::Privacy(bool)` 作为兼容回退。`notice` 在工具条显示 4 秒短暂提示。
-- **界面与系统集成**：左侧边栏导航（本机 / 局域网设备 / 收藏 / 最近连接 / 设置）；收藏与最近连接持久化到配置；`system_integration.rs` 通过 `tray-icon` 提供托盘图标与菜单回调（回调写通道并 `request_repaint` 唤醒隐藏窗口），通过 `winreg` 写当前用户 Run 项实现开机自启，通过隐藏窗口方式调用 `netsh` 一键添加防火墙规则。
+- **界面与系统集成**：左侧边栏导航（本机 / 局域网设备 / 收藏 / 最近连接 / 设置）；收藏与最近连接持久化到配置；`infra/system_integration.rs` 通过 `tray-icon` 提供托盘图标与菜单回调（回调写通道并 `request_repaint` 唤醒隐藏窗口），通过 `winreg` 写当前用户 Run 项实现开机自启，通过隐藏窗口方式调用 `netsh` 一键添加防火墙规则。
 - **统计与重绘**：`SessionStats` 每满 1 秒结算一次 fps 与 kbps；延迟来自 `ClientEvent::Latency`；会话期间 `request_repaint_after(200ms)`，主界面 `request_repaint_after(300ms)` 以便隐藏到托盘时仍能同步后台状态与托盘事件。
 
 ### 6.4 自检（`--selftest`）
@@ -282,7 +282,7 @@ GUI 主线程（eframe/egui 事件循环）
 ## 8. 已知限制与后续规划
 
 - **P0 尚未完成项（对照 RustDesk 清单）**：真正的 Windows Service 后台运行与锁屏/登录界面控制（RustDesk 通过系统服务 + 独立桌面进程实现）、2FA 已实现 TOTP 动态验证码（`restdesk_protocol::totp`，RFC 6238，Base32 密钥 DPAPI 加密保存；主控端缺少验证码时返回 `TotpRequired` 并在连接对话框追加输入框）与受信任设备（通过 2FA 且勾选「记住此设备（30 天）」后颁发 `TrustGrant`，被控端仅保存令牌 SHA-256 摘要，主控端令牌表经 DPAPI 加密保存；设置页支持查看与移除受信任设备）；当前仅实现 UAC 提权重启按钮。待办见 README 与任务清单。
-- **P1 / P2 尚未开始**：DXGI 采集与硬件编解码/视频 QoS、每显示器独立窗口、隐私屏放大镜/虚拟显示降级、键盘模式已实现（`KeyboardMode`：`Map` 1:1 传输/扫描码注入、`Translate` 翻译模式/Unicode 字符直传、`Legacy` 传统模式/虚拟键码注入）、阻止本机输入已由隐私屏锁定键鼠实现。P1 已完成「全部显示器合并视图」「剪贴板 HTML/RTF/SVG/Excel XML」「独立远程文件管理器（本地/远端双栏）」，并参照 RustDesk 实现了「流内文字聊天」（`Chat=27` 帧、`ChatMsg` 去空白与 4000 字符上限、双向消息窗口）、「只读模式」（主控端停止发送键鼠/文本并释放已按键，仍保留画面/剪贴板/文件/聊天）、「会话期间保持屏幕常亮」、「自动更新」（`updater.rs`：GitHub Releases API 解析、版本比较、WinHTTP 下载、SHA256 校验、替换当前 exe 并重启，CI release 额外附带 `RustDeskLocal.exe` 与 `.exe.sha256`）与「本地端口转发」（`PortForwardOpen/Result/Data/Close` 帧、客户端 `PortForwardClient` 与本地监听桥接、被控端仅允许连接私有/回环目标、会话内端口转发窗口）。剩余未实现见 README 与任务清单。
+- **P1 / P2 尚未开始**：DXGI 采集与硬件编解码/视频 QoS、每显示器独立窗口、隐私屏放大镜/虚拟显示降级、键盘模式已实现（`KeyboardMode`：`Map` 1:1 传输/扫描码注入、`Translate` 翻译模式/Unicode 字符直传、`Legacy` 传统模式/虚拟键码注入）、阻止本机输入已由隐私屏锁定键鼠实现。P1 已完成「全部显示器合并视图」「剪贴板 HTML/RTF/SVG/Excel XML」「独立远程文件管理器（本地/远端双栏）」，并参照 RustDesk 实现了「流内文字聊天」（`Chat=27` 帧、`ChatMsg` 去空白与 4000 字符上限、双向消息窗口）、「只读模式」（主控端停止发送键鼠/文本并释放已按键，仍保留画面/剪贴板/文件/聊天）、「会话期间保持屏幕常亮」、「自动更新」（`infra/updater.rs`：GitHub Releases API 解析、版本比较、WinHTTP 下载、SHA256 校验、替换当前 exe 并重启，CI release 额外附带 `RustDeskLocal.exe` 与 `.exe.sha256`）与「本地端口转发」（`PortForwardOpen/Result/Data/Close` 帧、客户端 `PortForwardClient` 与本地监听桥接、被控端仅允许连接私有/回环目标、会话内端口转发窗口）。剩余未实现见 README 与任务清单。
 - **隐私屏实现深度**：当前为 `WDA_EXCLUDEFROMCAPTURE` 多屏置顶遮罩 + 可选低级键鼠钩子；未实现 RustDesk 的 Windows Magnifier 方案或虚拟显示驱动降级方案；锁屏/安全桌面等系统限制场景无法完全遮蔽；键鼠锁定无法拦截 `Ctrl+Alt+Del`，且自动化测试不适合开启 `lock_input=true`。
 - **传输加密边界**：帧级加密已覆盖全部业务帧，但握手阶段 `Challenge`/`Auth`/`AuthResult` 为明文（密码仍走挑战-响应，不泄露密码）；未做前向保密（会话密钥由密码 + 双方随机数派生，固定密码泄露可解密历史抓包）；未做证书/身份固定，无法防御同网段中间人主动篡改握手（会表现为密钥不一致而断线）。
 - **文件传输**：已支持目录递归、断点续传（文件级 `.part` 指纹）、取消、双向与剪贴板文件拉取；未做分块级哈希校验与多文件并发压缩；远端目录条目在剪贴板批次中会跳过（仅文件条目可下载）。独立远程文件管理器已实现本地/远端双栏窗口（`DirRequest`/`DirResponse` 帧，支持主目录/列目录/新建目录/删除/重命名、隐藏文件过滤、下载选中文件或目录到左栏当前本地目录并保留结构、上传选中本地条目/文件对话框/文件夹对话框到当前远端目录；`FileOffer.dest_dir` 指定上传目标目录，受文件传输权限约束，被控端要求绝对路径并拒绝覆盖已有目标与删除根目录）。

@@ -11,16 +11,10 @@
 
 mod app;
 mod config;
-mod file_dialog;
-mod keymap_egui;
-mod logger;
-mod port_forward;
-mod secret;
+mod infra;
 mod selftest;
-mod session_mgr;
-mod system_integration;
+mod session;
 mod ui;
-mod updater;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -257,7 +251,7 @@ fn run_selftest_cli(out_dir: &Path) -> ExitCode {
 /// 启动图形界面。
 fn run_gui() -> ExitCode {
     // 清理上次自动更新留下的旧程序备份
-    updater::cleanup_old_exe();
+    infra::updater::cleanup_old_exe();
     let cfg_path = config::config_path();
     let hostname = restdesk_platform::system::hostname();
     let username = std::env::var("USERNAME")
@@ -266,7 +260,7 @@ fn run_gui() -> ExitCode {
     // 设备码种子：主机名 + 用户名，保证同一台机器重装后仍能得到相同设备码
     let seed = format!("{hostname}|{username}|restdesk-local");
 
-    let _ = logger::FileLogger::init(
+    let _ = infra::logger::FileLogger::init(
         config::log_dir().join("restdesk.log"),
         log::LevelFilter::Info,
     );

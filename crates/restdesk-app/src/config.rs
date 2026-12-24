@@ -15,7 +15,7 @@ use restdesk_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::secret::{is_protected, protect_secret, unprotect_secret};
+use crate::infra::secret::{is_protected, protect_secret, unprotect_secret};
 
 /// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

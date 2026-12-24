@@ -15,7 +15,7 @@ use restdesk_client::{ClientEvent, ClientSession, ConnectOptions};
 use restdesk_host::{HostBackend, HostConfig, HostService, SystemBackend};
 use restdesk_protocol::OwnedVideoFrame;
 
-use crate::session_mgr::decode_jpeg_frame;
+use crate::session::manager::decode_jpeg_frame;
 
 /// 自检使用的被控端设备码。
 pub const SELFTEST_DEVICE_ID: &str = "900000001";
