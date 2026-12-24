@@ -774,7 +774,7 @@ impl SessionView {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.chat_log.is_empty() {
-                            ui.label(theme::muted("暂无聊天消息，输入内容与被控端操作者交流"));
+                            ui.label(theme::muted("暂无消息"));
                         }
                         for line in &self.chat_log {
                             let (who, color) = if line.mine {
@@ -792,7 +792,7 @@ impl SessionView {
                 ui.horizontal(|ui| {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.chat_input)
-                            .hint_text("输入聊天消息，按 Enter 发送")
+                            .hint_text("输入消息，Enter 发送")
                             .desired_width((ui.available_width() - 70.0).max(160.0)),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1130,7 +1130,7 @@ impl SessionView {
                     ui.label(theme::muted("路径"));
                     let path_edit = ui.add(
                         egui::TextEdit::singleline(&mut fm.path_input)
-                            .hint_text("输入被控端绝对路径")
+                            .hint_text("被控端绝对路径")
                             .desired_width(360.0),
                     );
                     let enter =
@@ -1190,8 +1190,7 @@ impl SessionView {
                         actions.push(FmAction::SendLocal);
                     }
                     ui.separator();
-                    ui.checkbox(&mut fm.show_hidden, "显示隐藏文件")
-                        .on_hover_text("参照 RustDesk 文件管理器的“Show Hidden Files”");
+                    ui.checkbox(&mut fm.show_hidden, "显示隐藏文件");
                 });
 
                 // 删除二次确认提示
@@ -1939,9 +1938,9 @@ impl SessionView {
                         toggle_sticky_meta = true;
                     }
                     ui.separator();
-                    let ro = ui.checkbox(&mut self.read_only, "只读").on_hover_text(
-                        "参照 RustDesk 只读模式：仅观看画面，不向被控端发送键鼠与文本输入",
-                    );
+                    let ro = ui
+                        .checkbox(&mut self.read_only, "只读")
+                        .on_hover_text("仅观看，不发送键鼠与文本输入");
                     if ro.changed() {
                         // 切换模式时释放远端可能残留的按键状态，避免卡键
                         self.release_all();
@@ -1971,7 +1970,7 @@ impl SessionView {
                     }
                     if ui
                         .button("文件管理器")
-                        .on_hover_text("打开独立远程文件管理器：浏览、新建、删除、下载")
+                        .on_hover_text("文件管理器")
                         .clicked()
                     {
                         open_file_manager = true;
@@ -2012,9 +2011,6 @@ impl SessionView {
                         if ui.add(theme::primary_button("应用画质")).clicked() {
                             quality_changed = true;
                         }
-                        ui.label(
-                            theme::muted("缩放由被控端采集后降采样，分辨率越低越省带宽").small(),
-                        );
                     });
                 }
 
@@ -2023,7 +2019,7 @@ impl SessionView {
                     ui.add_space(4.0);
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(theme::muted("远端文件绝对路径："));
+                        ui.label(theme::muted("远端文件路径："));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.download_path)
                                 .hint_text("例如 C:\\Users\\Public\\报告.pdf")

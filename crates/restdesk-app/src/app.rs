@@ -505,7 +505,7 @@ impl RustDeskLocalApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.host_chat_log.is_empty() {
-                            ui.label(theme::muted("暂无聊天消息"));
+                            ui.label(theme::muted("暂无消息"));
                         }
                         for entry in &self.host_chat_log {
                             let (who, color) = if entry.from_controller {
@@ -524,7 +524,7 @@ impl RustDeskLocalApp {
                     let edit = ui.add_enabled(
                         connected,
                         egui::TextEdit::singleline(&mut self.host_chat_input)
-                            .hint_text("输入聊天消息，按 Enter 发送")
+                            .hint_text("输入消息，Enter 发送")
                             .desired_width((ui.available_width() - 70.0).max(160.0)),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -918,9 +918,6 @@ impl RustDeskLocalApp {
                                 .strong()
                                 .color(Color32::WHITE),
                         );
-                        ui.label(
-                            theme::muted("其它电脑在“局域网设备”列表中按主机名找到本机，设备码用于核对身份").small(),
-                        );
                     });
                     ui.add_space(40.0);
                     // 右：一次性密码与永久密码
@@ -948,13 +945,17 @@ impl RustDeskLocalApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("一次性密码").color(colors::MUTED).size(13.0));
                             ui.label(
-                                RichText::new(format!(
-                                    "{} 位 · 使用后自动轮换 · 验证方式：{}",
-                                    one_time.len(),
-                                    verification.zh_name()
-                                ))
-                                .color(colors::MUTED)
-                                .size(12.0),
+                                RichText::new(format!("{} 位", one_time.len()))
+                                    .color(colors::MUTED)
+                                    .size(12.0),
+                            );
+                            theme::help_icon(
+                                ui,
+                                format!(
+                                    "一次性密码使用后自动轮换，可在本页手动刷新。当前验证方式：{}；当前审批方式：{}。",
+                                    verification.zh_name(),
+                                    approval.zh_name()
+                                ),
                             );
                         });
                         let masked = "●".repeat(one_time.len().clamp(6, 10));
@@ -995,7 +996,7 @@ impl RustDeskLocalApp {
                         });
                         ui.add_space(2.0);
                         if permanent.is_empty() {
-                            ui.label(theme::muted("永久密码：未设置（可在“设置”页设置）").small());
+                            ui.label(theme::muted("永久密码：未设置").small());
                         } else {
                             let perm_shown = if self.password_visible {
                                 permanent.clone()
@@ -1013,14 +1014,7 @@ impl RustDeskLocalApp {
                                 }
                             });
                         }
-                        ui.label(
-                            theme::muted(format!(
-                                "连接审批：{}。主控端按验证方式输入一次性或永久密码；选择“点击同意”时无需密码，需在本页确认。永久密码已通过 Windows DPAPI 加密保存。",
-                                approval.zh_name()
-                            ))
-                            .small(),
-                        );
-                    });
+                        });
                 });
 
                 ui.add_space(6.0);
@@ -1089,10 +1083,6 @@ impl RustDeskLocalApp {
                                     .color(colors::TEXT),
                             );
                         }
-                        ui.add_space(4.0);
-                        ui.label(
-                            theme::muted("同一局域网内的 RustDeskLocal 会自动发现本机，通常无需手动输入地址").small(),
-                        );
                     });
                 });
                 ui.add_space(14.0);
@@ -1122,23 +1112,15 @@ impl RustDeskLocalApp {
                                 )));
                                 ui.label(theme::muted(format!(
                                     "隐私屏：{}",
-                                    if client.is_privacy_on() {
-                                        "已开启（本机屏幕显示遮罩，主控端仍可正常操作）"
-                                    } else {
-                                        "未开启"
-                                    }
+                                    if client.is_privacy_on() { "已开启" } else { "未开启" }
                                 )));
                                 ui.label(theme::muted(format!(
                                     "传输加密：{} · 本机键鼠锁定：{}",
-                                    if client.is_encrypted() {
-                                        "帧级加密（ChaCha20-Poly1305）"
-                                    } else {
-                                        "关闭（明文传输）"
-                                    },
+                                    if client.is_encrypted() { "加密" } else { "明文" },
                                     if client.is_privacy_locked() { "已锁定" } else { "未锁定" }
                                 )));
                                 ui.add_space(4.0);
-                                ui.label(RichText::new("本次会话权限（可随时切换，立即生效）").size(13.0));
+                                ui.label(RichText::new("本次会话权限").size(13.0));
                                 let mut perms = client.permissions();
                                 for kind in PermissionKind::ALL {
                                     let mut enabled = perms.get(kind);
@@ -1171,7 +1153,13 @@ impl RustDeskLocalApp {
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("文件传输与隐私屏").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("文件传输与隐私屏").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "主控端可发送文件或复制文件到本机剪贴板，文件保存到本机接收目录；隐私屏开启后本机屏幕显示遮罩且不会被主控端截到，可同时锁定本机键鼠（按 Ctrl+P 解除锁定）。",
+                    );
+                });
                 ui.add_space(4.0);
                 let receive_dir = self
                     .host
@@ -1196,35 +1184,6 @@ impl RustDeskLocalApp {
                     None => {
                         ui.label(theme::muted("最近接收的文件：暂无"));
                     }
-                }
-                ui.label(
-                    theme::muted(
-                        "主控端在远程会话中点击“发送文件”，或直接在本机复制文件（资源管理器 Ctrl+C），文件会自动传到本机接收目录；复制方式还会写入本机剪贴板，可在资源管理器中直接 Ctrl+V 粘贴。",
-                    )
-                    .small(),
-                );
-                ui.label(
-                    theme::muted(
-                        "隐私屏由主控端在远程会话中开启：开启后本机所有显示器都会显示置顶遮罩（遮罩不会被主控端截到），并可选择同时锁定本机键盘鼠标防止他人操作；被控端按 Ctrl+P 可强制解除锁定。",
-                    )
-                    .small(),
-                );
-            });
-
-            // ---- 使用提示 ----
-            ui.add_space(14.0);
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("如何被远程控制").strong().size(15.0));
-                ui.add_space(4.0);
-                for line in [
-                    "1. 在另一台同一局域网的电脑上运行 RustDeskLocal，打开“局域网设备”页即可看到本机；",
-                    "2. 点击“连接”，输入本机上方显示的访问密码（一次性密码或永久密码；若审批方式为“点击同意”则留空并等待本机确认），即可看到并控制本机屏幕；",
-                    "3. 若对方列表为空：请确认两台电脑在同一网段、对方已开启“局域网自动发现”，并在对方电脑的“设置”页按提示放行防火墙（UDP 21117 / TCP 21118）；也可以直接输入本机“连接地址”中的 IP:端口 连接；",
-                    "4. 同一时间只允许一个主控端连接；本机正在被控时其它主控端会收到“被控端忙”的提示；",
-                    "5. 为避免自己控制自己，RustDeskLocal 禁止连接本机（本机 IP 与 127.0.0.1 均会被拒绝），请从另一台电脑连接。",
-                ] {
-                    ui.label(theme::muted(line).size(13.0));
                 }
             });
         });
@@ -1270,14 +1229,14 @@ impl RustDeskLocalApp {
         // 手动添加发现目标（单播）；关闭自动发现时禁用
         ui.add_enabled_ui(self.cfg.discovery_enabled, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::muted("找不到设备？输入对方 IP 添加单播发现目标："));
+                ui.label(theme::muted("单播发现目标"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.manual_addr)
                         .hint_text(format!(
-                            "例如 192.168.1.20（默认 UDP {}）",
+                            "IP，如 192.168.1.20（UDP {}）",
                             self.cfg.discovery_port
                         ))
-                        .desired_width(300.0),
+                        .desired_width(260.0),
                 );
                 if ui.button("添加").clicked() {
                     let text = self.manual_addr.trim().to_string();
@@ -1320,46 +1279,29 @@ impl RustDeskLocalApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if !self.cfg.discovery_enabled {
-                Frame::NONE
-                    .fill(Color32::from_rgb(30, 41, 59))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(
-                                "局域网自动发现已关闭：本机不会广播，也不会接收其它设备的公告。可点击上方“手动输入地址连接”，直接输入对方 IP 与访问密码连接。",
-                            )
-                            .color(colors::TEXT),
-                        );
-                    });
-                ui.add_space(10.0);
+                ui.label(theme::muted("自动发现已关闭，可直接输入地址连接。"));
+                ui.add_space(6.0);
             } else if !discovery_running {
-                error_banner(
-                    ui,
-                    "局域网发现服务未启动（UDP 端口可能被占用），暂无法自动发现设备；仍可通过“手动输入地址连接”直接连接。",
-                );
+                error_banner(ui, "局域网发现服务未启动（UDP 端口可能被占用）。");
                 ui.add_space(10.0);
             }
             if devices.is_empty() {
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if !self.cfg.discovery_enabled {
-                        ui.label(RichText::new("局域网自动发现已关闭").strong());
-                        ui.add_space(4.0);
-                        ui.label(theme::muted(
-                            "点击上方“手动输入地址连接”，输入对方电脑“本机”页显示的 IP（默认端口 21118）与访问密码即可连接。",
-                        ));
-                    } else {
-                        ui.label(RichText::new("暂未发现局域网内其它运行 RustDeskLocal 的设备").strong());
-                        ui.add_space(4.0);
-                        ui.label(theme::muted(
-                            "请确认：两台电脑连接到同一个局域网（同一路由器或交换机）；对方已运行 RustDeskLocal 且已开启“启用局域网自动发现”；Windows 防火墙已放行 UDP 21117 与 TCP 21118。",
-                        ));
-                        ui.label(theme::muted(
-                            "设备默认每 2 秒广播一次公告，也可点击上方“刷新”立即探测，或输入对方 IP 添加单播发现目标。",
-                        ));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if !self.cfg.discovery_enabled {
+                                "局域网自动发现已关闭"
+                            } else {
+                                "未发现设备"
+                            })
+                            .strong(),
+                        );
+                        theme::help_icon(
+                            ui,
+                            "请确认两台电脑在同一局域网、对方已运行 RustDeskLocal 并开启自动发现，且 Windows 防火墙已放行 UDP 21117 与 TCP 21118；也可以手动输入对方 IP 连接。",
+                        );
+                    });
                 });
             } else {
                 for dev in &devices {
@@ -1431,10 +1373,6 @@ impl RustDeskLocalApp {
         let mut favorite_toggle: Option<String> = None;
         ui.horizontal(|ui| {
             ui.heading("收藏");
-            ui.add_space(8.0);
-            ui.label(theme::muted(
-                "在“局域网设备”列表中点击“☆ 收藏”即可把常用电脑固定到这里",
-            ));
         });
         ui.add_space(10.0);
         let favorites = self.cfg.favorites.clone();
@@ -1443,25 +1381,39 @@ impl RustDeskLocalApp {
             if favorites.is_empty() {
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("还没有收藏的设备").strong());
-                    ui.add_space(4.0);
-                    ui.label(theme::muted("打开“局域网设备”页，在设备右侧点击“☆ 收藏”；也可在“最近连接”页把历史地址加入收藏。"));
+                    ui.label(RichText::new("暂无收藏").strong());
+                    theme::help_icon(ui, "在“局域网设备”或“最近连接”页点击“☆ 收藏”即可添加。");
                 });
             }
             for addr in &favorites {
-                let dev = devices.iter().find(|d| d.socket_addr().to_string() == *addr);
+                let dev = devices
+                    .iter()
+                    .find(|d| d.socket_addr().to_string() == *addr);
                 let online = dev.is_some();
-                let hostname = dev.map(|d| d.hostname.clone()).unwrap_or_else(|| addr.clone());
+                let hostname = dev
+                    .map(|d| d.hostname.clone())
+                    .unwrap_or_else(|| addr.clone());
                 theme::card_tight().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&hostname).size(16.0).strong().color(Color32::WHITE));
+                                ui.label(
+                                    RichText::new(&hostname)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
                                 if online {
-                                    ui.label(RichText::new("● 在线").color(colors::SUCCESS).size(13.0));
+                                    ui.label(
+                                        RichText::new("● 在线").color(colors::SUCCESS).size(13.0),
+                                    );
                                 } else {
-                                    ui.label(RichText::new("● 未发现（仍可直接按地址连接）").color(colors::MUTED).size(12.0));
+                                    ui.label(
+                                        RichText::new("● 未发现（仍可直接按地址连接）")
+                                            .color(colors::MUTED)
+                                            .size(12.0),
+                                    );
                                 }
                             });
                             ui.label(theme::muted(addr.clone()));
@@ -1506,11 +1458,7 @@ impl RustDeskLocalApp {
             if recent.is_empty() {
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("暂无最近连接记录").strong());
-                    ui.add_space(4.0);
-                    ui.label(theme::muted(
-                        "成功连接过一台电脑后，会自动记录在这里，方便下次一键重连。",
-                    ));
+                    ui.label(RichText::new("暂无最近连接").strong());
                 });
             }
             for entry in &recent {
@@ -1567,7 +1515,13 @@ impl RustDeskLocalApp {
 
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("服务与画质").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("服务与画质").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "一次性密码为 6/8/10 位数字，使用后自动轮换；永久密码为 6-64 个字符，使用 Windows DPAPI 加密保存。优先加密：双方支持时启用 ChaCha20-Poly1305；一方强制、另一方关闭时拒绝连接。控制端口需重启后生效。",
+                    );
+                });
                 ui.add_space(6.0);
                 egui::Grid::new("restdesk-settings-grid")
                     .num_columns(2)
@@ -1600,11 +1554,6 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
                     });
-                ui.add_space(4.0);
-                ui.label(
-                    theme::muted("一次性密码为 6/8/10 位数字，启动时自动生成并在成功用于连接后轮换，也可在“本机”页手动刷新；永久密码为 6-64 个字符，经 Windows DPAPI 加密保存。传输加密默认“优先加密”：双方支持时启用 ChaCha20-Poly1305 帧级加密；一方强制、另一方关闭时连接会被拒绝。控制端口需重启 RustDeskLocal 后生效。")
-                        .small(),
-                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(theme::primary_button("保存并应用")).clicked() {
@@ -1626,7 +1575,13 @@ impl RustDeskLocalApp {
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("安全与访问控制").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("安全与访问控制").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "一次性密码在成功建立会话后自动轮换；永久密码以 DPAPI 密文保存。IP 规则支持 IPv4/IPv6 单地址、CIDR 网段与 IPv4 通配符（如 192.168.1.*），黑名单优先于白名单。",
+                    );
+                });
                 ui.add_space(6.0);
                 egui::Grid::new("restdesk-security-grid")
                     .num_columns(2)
@@ -1669,10 +1624,9 @@ impl RustDeskLocalApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.settings_fixed_pwd)
                                     .password(true)
-                                    .hint_text("留空表示不设置；设置时 6-64 个字符")
+                                    .hint_text("留空表示不设置；6-64 个字符")
                                     .desired_width(260.0),
                             );
-                            ui.label(theme::muted("保存后以 DPAPI 密文落盘").small());
                         });
                         ui.end_row();
 
@@ -1729,11 +1683,6 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
                     });
-                ui.add_space(4.0);
-                ui.label(
-                    theme::muted("参照 RustDesk：一次性密码在成功建立会话后自动轮换；永久密码不会自动变化，且不会以明文写入配置文件；IP 规则支持 IPv4/IPv6 单地址、CIDR 网段与 IPv4 通配符（如 192.168.1.*），黑名单优先于白名单。")
-                        .small(),
-                );
                 ui.add_space(8.0);
                 if ui.add(theme::primary_button("保存并应用安全设置")).clicked() {
                     self.apply_settings();
@@ -1762,15 +1711,14 @@ impl RustDeskLocalApp {
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("系统集成与后台运行").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("系统集成与后台运行").strong().size(15.0));
+                    theme::help_icon(ui, "托盘右键可显示主界面或退出；修改后点击上方“保存并应用”。");
+                });
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘（后台继续提供被控服务）");
-                ui.checkbox(&mut self.settings_start_minimized, "启动后直接隐藏到系统托盘");
-                ui.checkbox(&mut self.settings_autostart, "开机自动启动 RustDeskLocal（当前用户注册表 Run 项）");
-                ui.label(
-                    theme::muted("托盘中右键图标可选择“显示主界面 / 退出 RustDeskLocal”；若托盘创建失败，关闭窗口将直接退出。修改后请点击上方“保存并应用”。")
-                        .small(),
-                );
+                ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘");
+                ui.checkbox(&mut self.settings_start_minimized, "启动后隐藏到系统托盘");
+                ui.checkbox(&mut self.settings_autostart, "开机自动启动");
             });
 
             ui.add_space(14.0);
@@ -1778,6 +1726,10 @@ impl RustDeskLocalApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Windows 防火墙放行").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "其它电脑无法发现本机或连接超时时，需放行 UDP 21117（发现）与 TCP 21118（控制）；一键放行需要管理员权限。",
+                    );
                     if ui.button("以管理员身份重启（UAC 提权）").clicked() {
                         match system_integration::restart_elevated() {
                             Ok(()) => {
@@ -1803,8 +1755,6 @@ impl RustDeskLocalApp {
                         }
                     }
                 });
-                ui.add_space(2.0);
-                ui.label(theme::muted("如果其它电脑发现不了本机或连接超时，请以管理员身份运行命令提示符，执行以下命令放行端口：").small());
                 ui.add_space(4.0);
                 for cmd in firewall_commands(self.cfg.discovery_port, self.cfg.control_port) {
                     ui.horizontal(|ui| {
@@ -1813,28 +1763,6 @@ impl RustDeskLocalApp {
                             self.copy_text(&cmd, "命令已复制到剪贴板");
                         }
                     });
-                }
-            });
-
-            ui.add_space(14.0);
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("安全说明与已知限制").strong().size(15.0));
-                ui.add_space(4.0);
-                for line in [
-                    "• 仅接受来自私有网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、127.0.0.0/8）的主控端连接，公网地址一律拒绝；不依赖任何中转节点或打洞服务器。",
-                    "• 连接验证参照 RustDesk：支持一次性密码（6/8/10 位，使用后自动轮换）与永久密码（6-64 字符），验证方式可选仅一次性/仅永久/两者；审批方式可选密码验证、点击同意（本机页确认）或密码+点击同意；支持 IP 白名单/黑名单（CIDR 与 IPv4 通配符）。",
-                    "• 密码经挑战-响应 HMAC-SHA256 验证，不在网络上明文传输；永久密码通过 Windows DPAPI（当前用户作用域）加密保存，不写明文；旧版明文配置会在首次加载后自动迁移为密文。",
-                    "• 会话权限可按连接细粒度授予：键盘/鼠标、剪贴板、文件传输、隐私屏；被控端本机页可在会话中随时切换并立即生效。",
-                    "• 传输加密可设置：关闭（明文）、优先加密（默认）、强制加密；开启后所有帧（画面、输入、剪贴板、文件）均使用 ChaCha20-Poly1305 加密与完整性校验，密钥由密码与双方随机数经 HKDF-SHA256 派生。",
-                    "• 同一来源 IP 在 2 分钟内连续 5 次密码错误将被锁定 60 秒；同一时间只允许一个主控端会话；禁止主控端连接本机自身。",
-                    "• 隐私屏：覆盖全部显示器且遮罩不会被主控端截到（需要 Windows 10 2004 及以上）；可同时锁定被控端本机键鼠，被控端按 Ctrl+P 强制解除。",
-                    "• 剪贴板：支持双向文本、图片与文件；主控端复制文件/目录后自动上传并可写入被控端剪贴板，被控端复制文件后主控端可下载并写入本机剪贴板。",
-                    "• 文件传输：支持多文件、整个目录（保留目录结构与空目录）、断点续传（.part 临时文件）与取消；支持上传到被控端、按绝对路径下载远端文件与下载远端剪贴板文件。",
-                    "• 多显示器：可在会话工具条中切换被控端的任意显示器；画质支持预设、帧率/质量/缩放微调与自适应调整；支持 Unicode/输入法文本直传与 Win 键粘滞转发。",
-                    "• 仅限局域网使用：本软件不提供公网中转、打洞或中继功能；请勿将控制端口直接暴露到公网。",
-                ] {
-                    ui.label(theme::muted(line).size(13.0));
                 }
             });
         });
@@ -1974,36 +1902,50 @@ impl RustDeskLocalApp {
             ui.label(theme::muted(format!("目标：{}", dialog.title)));
             ui.add_space(6.0);
 
-            ui.label(RichText::new("设备地址（IP 或 IP:端口）").size(13.0));
+            ui.label(RichText::new("设备地址").size(13.0));
             ui.add(
                 egui::TextEdit::singleline(&mut dialog.addr)
-                    .hint_text("例如 192.168.1.20:21118")
+                    .hint_text("IP:端口")
                     .desired_width(f32::INFINITY)
                     .interactive(!dialog.busy),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new("访问密码（一次性密码或永久密码；被控端设为“点击同意”时可留空）").size(13.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("访问密码").size(13.0));
+                theme::help_icon(
+                    ui,
+                    "输入被控端的一次性密码或永久密码；被控端设为“点击同意”时可留空。",
+                );
+            });
             let pwd_edit = ui.add(
                 egui::TextEdit::singleline(&mut dialog.password)
                     .password(true)
-                    .hint_text("请输入访问密码；点击同意模式可留空")
+                    .hint_text("密码")
                     .desired_width(f32::INFINITY)
                     .interactive(!dialog.busy),
             );
-            let enter_pressed = !dialog.busy && pwd_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_pressed = !dialog.busy
+                && pwd_edit.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
             ui.add_space(6.0);
-            ui.label(RichText::new("传输加密").size(13.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("传输加密").size(13.0));
+                theme::help_icon(
+                    ui,
+                    "任一方“强制”且另一方“关闭”时拒绝连接，其余情况按优先加密处理。",
+                );
+            });
             ui.add_enabled_ui(!dialog.busy, |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Off, "关闭（明文）");
-                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Preferred, "优先加密（推荐）");
+                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Off, "关闭");
+                    ui.radio_value(
+                        &mut dialog.encryption,
+                        EncryptionMode::Preferred,
+                        "优先加密",
+                    );
                     ui.radio_value(&mut dialog.encryption, EncryptionMode::Required, "强制加密");
                 });
-                ui.label(
-                    theme::muted("与被控端协商：任一方“强制”且另一方“关闭”时拒绝连接；其余情况按优先加密处理")
-                        .small(),
-                );
             });
 
             if let Some(err) = &dialog.error {
@@ -2014,7 +1956,7 @@ impl RustDeskLocalApp {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if dialog.busy {
-                        ui.label(theme::muted("正在连接…（若被控端开启“点击同意”，请等待对方在本机页确认）"));
+                        ui.label(theme::muted("正在连接…"));
                         ui.add(egui::Spinner::new());
                     } else {
                         if ui.add(theme::primary_button("连接")).clicked() || enter_pressed {

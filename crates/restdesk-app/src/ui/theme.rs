@@ -168,6 +168,28 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
+/// 圆圈问号帮助图标：平时只显示一个小问号，鼠标悬停时再展示说明，避免界面堆满提示文字。
+pub fn help_icon(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let color = if response.hovered() {
+            colors::TEXT
+        } else {
+            colors::MUTED
+        };
+        ui.painter()
+            .circle_stroke(rect.center(), 7.0, Stroke::new(1.0, color));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "?",
+            egui::FontId::proportional(11.0),
+            color,
+        );
+    }
+    response.on_hover_text(text)
+}
+
 /// 标准卡片样式：圆角深色面板 + 细边框 + 内边距。
 pub fn card() -> Frame {
     Frame::NONE
