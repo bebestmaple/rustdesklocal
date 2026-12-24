@@ -209,6 +209,9 @@ pub struct AuthRequest {
     /// 主控端的传输加密设置
     #[serde(default)]
     pub encryption: EncryptionMode,
+    /// 双重认证（2FA）动态验证码；未启用的被控端可忽略
+    #[serde(default)]
+    pub totp_code: String,
 }
 
 /// 认证失败原因。
@@ -235,6 +238,10 @@ pub enum AuthFail {
     ApprovalDenied,
     /// 等待被控端操作者点击接受超时
     ApprovalTimeout,
+    /// 被控端启用了双重认证，需要提供动态验证码
+    TotpRequired,
+    /// 双重认证验证码错误
+    BadTotp,
 }
 
 impl AuthFail {
@@ -251,6 +258,8 @@ impl AuthFail {
             Self::NotAllowed => "本机 IP 不在被控端允许范围内（被黑名单拦截或不在白名单中）",
             Self::ApprovalDenied => "被控端拒绝了本次连接请求",
             Self::ApprovalTimeout => "等待被控端点击接受超时",
+            Self::TotpRequired => "被控端已启用双重认证，请输入动态验证码",
+            Self::BadTotp => "双重认证验证码错误",
         }
     }
 }
@@ -1144,6 +1153,7 @@ mod tests {
             want_control: true,
             client_nonce: "0f1e".into(),
             encryption: EncryptionMode::Required,
+            totp_code: "123456".into(),
         };
         let json = String::from_utf8(encode_json(&req).unwrap()).unwrap();
         assert!(json.contains("\"client_name\""));

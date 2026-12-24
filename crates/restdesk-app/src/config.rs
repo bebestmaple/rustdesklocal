@@ -81,6 +81,12 @@ pub struct AppConfig {
     /// 传入会话（本机被控）期间保持本机屏幕常亮（参照 RustDesk）
     #[serde(default = "default_true")]
     pub keep_awake_incoming: bool,
+    /// 双重认证（2FA）Base32 密钥（内存明文，落盘经 DPAPI 加密）
+    #[serde(skip_serializing)]
+    pub totp_secret: String,
+    /// DPAPI 保护后的双重认证密钥（仅用于落盘）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub totp_secret_protected: String,
     /// 启动时自动检查更新（参照 RustDesk 的自动更新）
     #[serde(default)]
     pub auto_update_check: bool,
@@ -116,6 +122,8 @@ impl Default for AppConfig {
             text_input_mode: true,
             keep_awake_outgoing: true,
             keep_awake_incoming: true,
+            totp_secret: String::new(),
+            totp_secret_protected: String::new(),
             auto_update_check: false,
             minimize_to_tray: true,
             start_minimized: false,
@@ -190,6 +198,21 @@ impl AppConfig {
                         }
                         cfg.fixed_password_protected.clear();
                     }
+                    if !cfg.totp_secret_protected.is_empty() {
+                        if is_protected(&cfg.totp_secret_protected) {
+                            match unprotect_secret(&cfg.totp_secret_protected) {
+                                Some(s) => cfg.totp_secret = s,
+                                None => {
+                                    log::warn!("配置文件中的双重认证密钥无法解密，已清空");
+                                    cfg.totp_secret.clear();
+                                }
+                            }
+                        } else {
+                            log::warn!("配置文件中的双重认证密钥保护格式非法，已清空");
+                            cfg.totp_secret.clear();
+                        }
+                        cfg.totp_secret_protected.clear();
+                    }
                     cfg
                 }
                 Err(e) => {
@@ -211,6 +234,11 @@ impl AppConfig {
             String::new()
         } else {
             protect_secret(&self.fixed_password)
+        };
+        disk.totp_secret_protected = if self.totp_secret.is_empty() {
+            String::new()
+        } else {
+            protect_secret(&self.totp_secret)
         };
         let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
         fs::write(path, text)
@@ -260,6 +288,19 @@ impl AppConfig {
                 self.fixed_password = p.to_string();
                 changed = true;
             }
+        }
+        // 双重认证密钥必须是合法 Base32 且解码后非空
+        let totp = self.totp_secret.trim().to_string();
+        if !totp.is_empty()
+            && restdesk_protocol::totp::base32_decode(&totp)
+                .map(|k| k.is_empty())
+                .unwrap_or(true)
+        {
+            self.totp_secret.clear();
+            changed = true;
+        } else if totp != self.totp_secret {
+            self.totp_secret = totp;
+            changed = true;
         }
         // 一次性密码长度仅允许 6/8/10
         let len = match self.one_time_password_len {

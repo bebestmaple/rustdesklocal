@@ -13,6 +13,7 @@ pub mod key;
 pub mod message;
 pub mod netaddr;
 pub mod netfilter;
+pub mod totp;
 
 pub use crypto::{
     EncryptionMismatch, EncryptionMode, SESSION_KEY_LEN, SESSION_KEYS_LEN, derive_session_keys,

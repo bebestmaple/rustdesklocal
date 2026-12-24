@@ -114,6 +114,8 @@ pub struct ConnectOptions {
     pub connect_timeout: Duration,
     /// 本端传输加密设置（与被控端协商）
     pub encryption: EncryptionMode,
+    /// 双重认证（2FA）动态验证码；被控端未启用时留空
+    pub totp_code: String,
 }
 
 impl ConnectOptions {
@@ -129,6 +131,7 @@ impl ConnectOptions {
             client_name: client_name.into(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             encryption: EncryptionMode::Preferred,
+            totp_code: String::new(),
         }
     }
 }
@@ -440,6 +443,7 @@ impl ClientSession {
             want_control: true,
             client_nonce: client_nonce.clone(),
             encryption: options.encryption,
+            totp_code: options.totp_code.trim().to_string(),
         };
         if challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;

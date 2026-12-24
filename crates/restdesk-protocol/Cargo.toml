@@ -9,6 +9,7 @@ description = "RustDeskLocal 公共协议：分帧、消息结构、挑战响应
 serde.workspace = true
 serde_json.workspace = true
 hmac.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 rand.workspace = true
 hkdf = "0.12"

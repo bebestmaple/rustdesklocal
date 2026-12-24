@@ -209,6 +209,26 @@ pub fn handle_connection(
         None
     };
 
+    // ---- 3.4 双重认证（2FA）：启用后要求主控端提交 TOTP 动态验证码 ----
+    let totp_secret = state.totp_secret();
+    if !totp_secret.is_empty() {
+        if req.totp_code.trim().is_empty() {
+            log::info!("来自 {peer} 的连接需要双重认证验证码");
+            reject(&mut conn, AuthFail::TotpRequired);
+            return;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if !restdesk_protocol::totp::verify_totp_code(&totp_secret, &req.totp_code, now_secs) {
+            auth_guard.record_failure(ip, Instant::now());
+            log::warn!("来自 {peer} 的双重认证验证码错误");
+            reject(&mut conn, AuthFail::BadTotp);
+            return;
+        }
+    }
+
     // ---- 3.5 传输加密协商（密码校验通过后才处理，避免向暴力破解者泄露策略差异） ----
     let encrypted = match negotiate_encryption(host_encryption, req.encryption) {
         Ok(v) => v,

@@ -165,6 +165,8 @@ pub struct HostConfig {
     pub receive_dir: PathBuf,
     /// 传输加密设置（默认优先加密）
     pub encryption: EncryptionMode,
+    /// 双重认证（2FA）Base32 密钥；为空表示未启用
+    pub totp_secret: String,
 }
 
 impl HostConfig {
@@ -189,6 +191,7 @@ impl HostConfig {
             ip_blacklist: Vec::new(),
             receive_dir: default_receive_dir(),
             encryption: EncryptionMode::Preferred,
+            totp_secret: String::new(),
         }
     }
 }
@@ -447,6 +450,8 @@ pub struct HostState {
     receive_dir: PathBuf,
     last_received: Mutex<Option<String>>,
     encryption: RwLock<EncryptionMode>,
+    /// 双重认证（2FA）Base32 密钥；为空表示未启用
+    totp_secret: RwLock<String>,
     /// 当前会话的本机 -> 主控端聊天发送端（会话建立后注册，结束时清空）
     chat_tx: Mutex<Option<Sender<String>>>,
     /// 待本机界面消费的聊天记录（有界队列）
@@ -492,6 +497,7 @@ impl HostState {
             receive_dir,
             last_received: Mutex::new(None),
             encryption: RwLock::new(EncryptionMode::Preferred),
+            totp_secret: RwLock::new(String::new()),
             chat_tx: Mutex::new(None),
             chat_log: Mutex::new(VecDeque::new()),
         }
@@ -554,6 +560,19 @@ impl HostState {
     /// 更新传输加密设置（对后续新连接生效）。
     pub fn set_encryption(&self, mode: EncryptionMode) {
         *self.encryption.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// 当前双重认证（2FA）密钥；为空表示未启用。
+    pub fn totp_secret(&self) -> String {
+        self.totp_secret
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 更新双重认证密钥（对后续新连接生效；空白表示关闭）。
+    pub fn set_totp_secret(&self, secret: &str) {
+        *self.totp_secret.write().unwrap_or_else(|e| e.into_inner()) = secret.trim().to_string();
     }
 
     /// 接收主控端发送文件的保存目录。
@@ -955,6 +974,7 @@ impl HostService {
         ));
         state.set_control_port(local_addr.port());
         state.set_encryption(config.encryption);
+        state.set_totp_secret(&config.totp_secret);
         // 一次性密码按配置长度生成；永久密码来自兼容字段 `password`
         state.set_one_time_password_len(config.one_time_password_len);
         state.set_permanent_password(&config.password);

@@ -405,6 +405,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         want_control: true,
         client_nonce: String::new(),
         encryption: EncryptionMode::Off,
+        totp_code: String::new(),
     };
     conn.write_frame(FrameKind::Auth, &encode_json(&req).unwrap())
         .unwrap();
@@ -1575,6 +1576,40 @@ fn 上传文件到指定远端目录并保存到当前目录() {
     // 相对目标目录在客户端直接拒绝
     assert!(session.send_files_to(&[src], "relative", false).is_err());
 
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 双重认证需要并校验动态验证码() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    state.set_totp_secret(secret);
+
+    // 未提供验证码：提示需要双重认证
+    assert!(matches!(
+        expect_connect_error(addr, "880012"),
+        ConnectError::Auth(AuthFail::TotpRequired)
+    ));
+
+    // 错误验证码
+    let mut wrong = ConnectOptions::new(addr, "880012", "主控端");
+    wrong.totp_code = "000000".to_string();
+    assert!(matches!(
+        ClientSession::connect(wrong),
+        Err(ConnectError::Auth(AuthFail::BadTotp))
+    ));
+
+    // 正确验证码（按当前时间生成）
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = restdesk_protocol::totp::totp_code(secret, now).unwrap();
+    let mut ok = ConnectOptions::new(addr, "880012", "主控端");
+    ok.totp_code = code;
+    let mut session = ClientSession::connect(ok).expect("携带正确验证码应连接成功");
     session.close();
     host.stop();
 }

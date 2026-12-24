@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Str
 use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
 use restdesk_host::{ChatLogEntry, HostConfig, HostService, SystemBackend};
 use restdesk_protocol::{
-    ApprovalMode, DEFAULT_CONTROL_PORT, EncryptionMode, PermissionKind, Permissions,
+    ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, PermissionKind, Permissions,
     VerificationMethod, normalize_ip_rules, parse_ip_rule,
 };
 use restdesk_transport::discovery::{
@@ -55,6 +55,10 @@ struct ConnectDialog {
     addr: String,
     /// 访问密码
     password: String,
+    /// 双重认证（2FA）动态验证码
+    totp_code: String,
+    /// 被控端是否提示需要双重认证
+    totp_required: bool,
     /// 本次连接的加密要求
     encryption: EncryptionMode,
     /// 上次连接失败的原因
@@ -221,6 +225,10 @@ pub struct RustDeskLocalApp {
     settings_fps: u8,
     settings_quality: u8,
     settings_fixed_pwd: String,
+    /// 设置页：是否启用双重认证（2FA）
+    settings_totp_enabled: bool,
+    /// 设置页：双重认证 Base32 密钥
+    settings_totp_secret: String,
     /// 设置页：一次性密码长度（6/8/10）
     settings_one_time_len: u8,
     /// 设置页：密码验证方式
@@ -291,6 +299,8 @@ impl RustDeskLocalApp {
             settings_fps: cfg.fps,
             settings_quality: cfg.quality,
             settings_fixed_pwd: cfg.fixed_password.clone(),
+            settings_totp_enabled: !cfg.totp_secret.is_empty(),
+            settings_totp_secret: cfg.totp_secret.clone(),
             settings_one_time_len: cfg.one_time_password_len,
             settings_verification: cfg.verification_method,
             settings_approval: cfg.approval_mode,
@@ -356,6 +366,7 @@ impl RustDeskLocalApp {
         hc.quality = self.cfg.quality;
         hc.encryption = self.cfg.encryption_mode;
         hc.password = self.cfg.fixed_password.clone();
+        hc.totp_secret = self.cfg.totp_secret.clone();
         hc.one_time_password_len = self.cfg.one_time_password_len;
         hc.verification = self.cfg.verification_method;
         hc.approval_mode = self.cfg.approval_mode;
@@ -704,6 +715,12 @@ impl RustDeskLocalApp {
                 let msg = e.zh_message();
                 if let Some(dialog) = &mut self.connect_dialog {
                     dialog.busy = false;
+                    if matches!(
+                        e,
+                        ConnectError::Auth(AuthFail::TotpRequired | AuthFail::BadTotp)
+                    ) {
+                        dialog.totp_required = true;
+                    }
                     dialog.error = Some(msg);
                 } else {
                     self.push_toast(msg, true);
@@ -741,6 +758,7 @@ impl RustDeskLocalApp {
             return;
         }
         let password = dialog.password.trim().to_string();
+        let totp_code = dialog.totp_code.trim().to_string();
         // 被控端可设置为“点击同意”模式，此时无需输入密码，留空即可
         let client_name = format!("{} (RustDeskLocal)", self.hostname);
         let encryption = dialog.encryption;
@@ -751,6 +769,7 @@ impl RustDeskLocalApp {
             .spawn(move || {
                 let mut opts = ConnectOptions::new(addr, password, client_name);
                 opts.encryption = encryption;
+                opts.totp_code = totp_code;
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -776,6 +795,8 @@ impl RustDeskLocalApp {
             title,
             addr,
             password: String::new(),
+            totp_code: String::new(),
+            totp_required: false,
             encryption: self.cfg.encryption_mode,
             error: None,
             busy: false,
@@ -1740,6 +1761,30 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
 
+                        ui.label("双重认证 (2FA)");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.settings_totp_enabled, "启用");
+                                if ui.button("重新生成密钥").clicked() {
+                                    self.settings_totp_secret =
+                                        restdesk_protocol::totp::generate_secret();
+                                    self.settings_totp_enabled = true;
+                                }
+                                theme::help_icon(
+                                    ui,
+                                    "启用后主控端连接需额外输入身份验证器中的 6 位动态验证码（TOTP）。",
+                                );
+                            });
+                            if self.settings_totp_enabled {
+                                if self.settings_totp_secret.trim().is_empty() {
+                                    self.settings_totp_secret =
+                                        restdesk_protocol::totp::generate_secret();
+                                }
+                                ui.monospace(&self.settings_totp_secret);
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("连接审批方式");
                         ui.vertical(|ui| {
                             ui.radio_value(
@@ -2022,7 +2067,21 @@ impl RustDeskLocalApp {
                 return;
             }
         };
+        let totp_secret = if self.settings_totp_enabled {
+            let s = self.settings_totp_secret.trim().to_uppercase();
+            if restdesk_protocol::totp::base32_decode(&s)
+                .map(|k| k.is_empty())
+                .unwrap_or(true)
+            {
+                self.settings_message = Some(("双重认证密钥格式无效".to_string(), true));
+                return;
+            }
+            s
+        } else {
+            String::new()
+        };
         new_cfg.fixed_password = fixed;
+        new_cfg.totp_secret = totp_secret;
         new_cfg.one_time_password_len = self.settings_one_time_len;
         new_cfg.verification_method = self.settings_verification;
         new_cfg.approval_mode = self.settings_approval;
@@ -2071,6 +2130,7 @@ impl RustDeskLocalApp {
             st.set_fps(new_cfg.fps);
             st.set_quality(new_cfg.quality);
             st.set_encryption(new_cfg.encryption_mode);
+            st.set_totp_secret(&new_cfg.totp_secret);
             if st.one_time_password_len() != new_cfg.one_time_password_len {
                 st.set_one_time_password_len(new_cfg.one_time_password_len);
             }
@@ -2140,6 +2200,20 @@ impl RustDeskLocalApp {
             let enter_pressed = !dialog.busy
                 && pwd_edit.lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if dialog.totp_required {
+                ui.add_space(4.0);
+                ui.label(RichText::new("双重认证验证码").size(13.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.totp_code)
+                        .hint_text("6 位动态验证码")
+                        .desired_width(f32::INFINITY)
+                        .interactive(!dialog.busy),
+                );
+            }
+            let enter_pressed = enter_pressed
+                || (!dialog.busy
+                    && dialog.totp_required
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
