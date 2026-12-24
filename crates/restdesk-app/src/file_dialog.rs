@@ -126,6 +126,69 @@ pub fn pick_folder() -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// 统一把截图保存路径的扩展名规范为 `.png`（用户填写其它扩展名或无扩展名时自动替换）。
+pub fn ensure_png_extension(path: PathBuf) -> PathBuf {
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if is_png {
+        path
+    } else {
+        path.with_extension("png")
+    }
+}
+
+/// 弹出系统“另存为”对话框让用户选择截图保存位置；取消时返回 `None`。
+#[cfg(windows)]
+pub fn pick_save_png(default_name: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    const BUF_LEN: usize = 32 * 1024;
+    let mut buf = vec![0u16; BUF_LEN];
+    let default_wide: Vec<u16> = default_name.encode_utf16().collect();
+    if default_wide.len() < BUF_LEN {
+        buf[..default_wide.len()].copy_from_slice(&default_wide);
+    }
+    let filter: Vec<u16> = "PNG 图片\0*.png\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "保存远程截图\0".encode_utf16().collect();
+    let ext: Vec<u16> = "png\0".encode_utf16().collect();
+
+    // SAFETY: OPENFILENAMEW 全零初始化后按官方字段填充；缓冲、过滤器、标题与扩展名在调用期间保持有效。
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = BUF_LEN as u32;
+    ofn.lpstrDefExt = ext.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(ensure_png_extension(PathBuf::from(
+        String::from_utf16_lossy(&buf[..len]),
+    )))
+}
+
+/// 非 Windows 平台没有系统另存为对话框，直接返回 `None`。
+#[cfg(not(windows))]
+pub fn pick_save_png(_default_name: &str) -> Option<PathBuf> {
+    None
+}
+
 /// 非 Windows 平台没有系统文件对话框，直接返回空列表。
 #[cfg(not(windows))]
 pub fn pick_files() -> Vec<PathBuf> {
@@ -171,5 +234,25 @@ mod tests {
         // 多选场景下空文件名跳过
         let got = parse_open_file_buffer(&strs(&[r"D:\data", "", "x.txt"]));
         assert_eq!(got, vec![PathBuf::from(r"D:\data\x.txt")]);
+    }
+
+    #[test]
+    fn 截图路径自动规范为png扩展名() {
+        assert_eq!(
+            ensure_png_extension(PathBuf::from(r"C:\tmp\shot.png")),
+            PathBuf::from(r"C:\tmp\shot.png")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from(r"C:\tmp\shot.PNG")),
+            PathBuf::from(r"C:\tmp\shot.PNG")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from(r"C:\tmp\shot")),
+            PathBuf::from(r"C:\tmp\shot.png")
+        );
+        assert_eq!(
+            ensure_png_extension(PathBuf::from(r"C:\tmp\shot.jpg")),
+            PathBuf::from(r"C:\tmp\shot.png")
+        );
     }
 }

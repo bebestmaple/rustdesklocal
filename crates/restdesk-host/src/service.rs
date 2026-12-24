@@ -739,7 +739,15 @@ impl HostState {
 
     /// 生成并应用新的一次性密码（按配置长度），返回新密码。
     pub fn refresh_password(&self) -> String {
-        let p = random_password_with_len(self.one_time_password_len());
+        let old = self.one_time_password();
+        let mut p = random_password_with_len(self.one_time_password_len());
+        // 随机结果与旧密码相同会导致主控端用旧密码仍能连上，重试确保真正轮换
+        for _ in 0..8 {
+            if p != old {
+                break;
+            }
+            p = random_password_with_len(self.one_time_password_len());
+        }
         *self
             .one_time_password
             .write()
@@ -1175,6 +1183,26 @@ mod tests {
             let p = random_password();
             assert_eq!(p.len(), 6, "密码 {p} 长度不对");
             assert!(p.bytes().all(|b| b.is_ascii_digit()), "密码 {p} 含非数字");
+        }
+    }
+
+    #[test]
+    fn 轮换一次性密码始终与旧密码不同() {
+        let state = HostState::new(
+            "880012",
+            "测试主机",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
+        );
+        let mut prev = state.one_time_password();
+        for _ in 0..100 {
+            let next = state.refresh_password();
+            assert_ne!(next, prev, "轮换后密码不应与旧密码相同");
+            assert_eq!(next.len(), 6);
+            prev = next;
         }
     }
 

@@ -2398,6 +2398,26 @@ impl SessionView {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
+    /// 保存当前远端画面为 PNG 截图（参照 RustDesk 的截图/另存为）。
+    fn save_screenshot(&mut self) {
+        let Some(jpeg) = self.pipeline.latest_jpeg() else {
+            self.set_notice("暂无远端画面可截图");
+            return;
+        };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let default_name = format!("RustDeskLocal-{secs}.png");
+        let Some(path) = file_dialog::pick_save_png(&default_name) else {
+            return;
+        };
+        match crate::session_mgr::save_jpeg_as_png(&jpeg, &path) {
+            Ok(()) => self.set_notice(format!("截图已保存：{}", path.display())),
+            Err(e) => self.set_notice(format!("保存截图失败：{e}")),
+        }
+    }
+
     /// 把当前修饰键状态同步给远端（只在状态变化时发送，包含 Win 键粘滞状态）。
     fn sync_modifiers(&mut self, ctx: &egui::Context) {
         let m = ctx.input(|i| i.modifiers);
@@ -2592,6 +2612,9 @@ impl SessionView {
                         };
                         if ui.button(full_label).clicked() {
                             self.toggle_fullscreen(ui.ctx());
+                        }
+                        if ui.button("截图").clicked() {
+                            self.save_screenshot();
                         }
                     });
                 });

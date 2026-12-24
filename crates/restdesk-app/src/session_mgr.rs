@@ -33,6 +33,19 @@ pub fn decode_jpeg_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String
     })
 }
 
+/// 把远端 JPEG 帧保存为 PNG 文件（截图功能；按需重新解码，不常驻整帧位图）。
+pub fn save_jpeg_as_png(jpeg: &[u8], path: &std::path::Path) -> Result<(), String> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("JPEG 解码失败: {e}"))?;
+    let mut bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| format!("PNG 编码失败: {e}"))?;
+    std::fs::write(path, bytes).map_err(|e| format!("写入截图失败: {e}"))
+}
+
 /// 帧解码管线：包含有界队列、后台解码线程与最新帧槽。
 ///
 /// - 队列容量很小（2 帧）：网络快于解码时自动丢弃旧帧，避免延迟越积越大；
@@ -40,6 +53,8 @@ pub fn decode_jpeg_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String
 pub struct FramePipeline {
     tx: Option<SyncSender<OwnedVideoFrame>>,
     latest: Arc<Mutex<Option<DecodedFrame>>>,
+    /// 最近一帧成功解码的原始 JPEG（供“截图”按需重新解码保存，避免常驻整帧位图）
+    latest_jpeg: Arc<Mutex<Option<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -49,18 +64,29 @@ impl FramePipeline {
     pub fn start(repaint_ctx: eframe::egui::Context) -> Self {
         let (tx, rx) = mpsc::sync_channel::<OwnedVideoFrame>(2);
         let latest = Arc::new(Mutex::new(None));
+        let latest_jpeg = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
         let thread_latest = Arc::clone(&latest);
+        let thread_latest_jpeg = Arc::clone(&latest_jpeg);
         let thread_stop = Arc::clone(&stop);
         let join = thread::Builder::new()
             .name("restdesk-app-decode".to_string())
-            .spawn(move || decoder_loop(rx, thread_latest, repaint_ctx, thread_stop))
+            .spawn(move || {
+                decoder_loop(
+                    rx,
+                    thread_latest,
+                    thread_latest_jpeg,
+                    repaint_ctx,
+                    thread_stop,
+                )
+            })
             .ok();
 
         Self {
             tx: Some(tx),
             latest,
+            latest_jpeg,
             stop,
             join,
         }
@@ -81,6 +107,14 @@ impl FramePipeline {
     /// 取出最新解码完成的帧（take 语义：取走后为空，直到下一帧解码完成）。
     pub fn take_latest(&self) -> Option<DecodedFrame> {
         self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// 最近一帧成功解码的 JPEG 数据副本（用于保存远端截图）。
+    pub fn latest_jpeg(&self) -> Option<Vec<u8>> {
+        self.latest_jpeg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 停止解码线程并等待其退出（幂等）。
@@ -104,6 +138,7 @@ impl Drop for FramePipeline {
 fn decoder_loop(
     rx: Receiver<OwnedVideoFrame>,
     latest: Arc<Mutex<Option<DecodedFrame>>>,
+    latest_jpeg: Arc<Mutex<Option<Vec<u8>>>>,
     repaint_ctx: eframe::egui::Context,
     stop: Arc<AtomicBool>,
 ) {
@@ -111,6 +146,7 @@ fn decoder_loop(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(frame) => match decode_jpeg_frame(&frame) {
                 Ok(decoded) => {
+                    *latest_jpeg.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.jpeg);
                     *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(decoded);
                     repaint_ctx.request_repaint();
                 }
@@ -210,6 +246,42 @@ mod tests {
         pipeline.submit(make_frame(32, 24, 70, 999));
         assert!(pipeline.take_latest().is_none() || pipeline.take_latest().is_none());
         // 幂等停止
+        pipeline.stop();
+    }
+
+    #[test]
+    fn 截图可把最新帧保存为png() {
+        let frame = make_frame(40, 30, 90, 3);
+        let path = std::env::temp_dir().join(format!(
+            "restdesk-shot-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        save_jpeg_as_png(&frame.jpeg, &path).expect("应保存 PNG 截图");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+        assert_eq!((img.width(), img.height()), (40, 30));
+        let _ = std::fs::remove_file(&path);
+
+        // 损坏数据返回错误且不产生误导性成功
+        let bad = std::env::temp_dir().join("restdesk-shot-bad.png");
+        assert!(save_jpeg_as_png(b"not-a-jpeg", &bad).is_err());
+    }
+
+    #[test]
+    fn 解码管线保留最新jpeg供截图() {
+        let ctx = eframe::egui::Context::default();
+        let mut pipeline = FramePipeline::start(ctx);
+        assert!(pipeline.latest_jpeg().is_none());
+        pipeline.submit(make_frame(32, 24, 80, 1));
+        let _ = wait_take(&pipeline, Duration::from_secs(3)).expect("应解码出一帧");
+        let jpeg = pipeline.latest_jpeg().expect("应保留最新 JPEG");
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((img.width(), img.height()), (32, 24));
         pipeline.stop();
     }
 
