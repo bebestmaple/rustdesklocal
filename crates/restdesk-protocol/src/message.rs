@@ -212,6 +212,38 @@ pub struct AuthRequest {
     /// 双重认证（2FA）动态验证码；未启用的被控端可忽略
     #[serde(default)]
     pub totp_code: String,
+    /// 主控端本机设备码（用于受信任设备识别）
+    #[serde(default)]
+    pub client_device_id: String,
+    /// 受信任设备令牌（此前通过双重认证并勾选记住设备时获得）
+    #[serde(default)]
+    pub trust_token: String,
+    /// 本次通过双重认证后是否请求记住此设备（30 天）
+    #[serde(default)]
+    pub remember_device: bool,
+}
+
+/// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustGrant {
+    /// 随机令牌明文，仅返回给主控端一次
+    pub token: String,
+    /// 过期时间（Unix 秒）
+    pub expires_at: u64,
+}
+
+/// 被控端保存的受信任设备记录（仅保存令牌 SHA-256 摘要，不保存明文令牌）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedClient {
+    /// 主控端设备码
+    pub device_id: String,
+    /// 主控端设备名
+    #[serde(default)]
+    pub name: String,
+    /// 令牌 SHA-256 十六进制摘要
+    pub token_hash: String,
+    /// 过期时间（Unix 秒）
+    pub expires_at: u64,
 }
 
 /// 认证失败原因。
@@ -358,6 +390,9 @@ pub struct AuthResult {
     /// 被控端授予本次会话的权限（旧版报文缺省全部允许）
     #[serde(default)]
     pub permissions: Permissions,
+    /// 通过双重认证后新授予的受信任设备令牌
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_grant: Option<TrustGrant>,
 }
 
 impl AuthResult {
@@ -379,7 +414,14 @@ impl AuthResult {
             info: Some(info),
             encryption,
             permissions,
+            trust_grant: None,
         }
+    }
+
+    /// 附带新授予的受信任设备令牌。
+    pub fn with_trust_grant(mut self, grant: Option<TrustGrant>) -> Self {
+        self.trust_grant = grant;
+        self
     }
 
     /// 构造失败结果。
@@ -390,6 +432,7 @@ impl AuthResult {
             info: None,
             encryption: false,
             permissions: Permissions::all(),
+            trust_grant: None,
         }
     }
 }
@@ -1231,6 +1274,9 @@ mod tests {
             client_nonce: "0f1e".into(),
             encryption: EncryptionMode::Required,
             totp_code: "123456".into(),
+            client_device_id: "dev-1".into(),
+            trust_token: "tok".into(),
+            remember_device: true,
         };
         let json = String::from_utf8(encode_json(&req).unwrap()).unwrap();
         assert!(json.contains("\"client_name\""));
@@ -1243,6 +1289,38 @@ mod tests {
         assert!(!back.want_control);
         assert_eq!(back.client_nonce, "");
         assert_eq!(back.encryption, EncryptionMode::Preferred);
+        assert_eq!(back.client_device_id, "");
+        assert_eq!(back.trust_token, "");
+        assert!(!back.remember_device);
+    }
+
+    #[test]
+    fn 认证结果携带受信任设备授权() {
+        let r = AuthResult::success_with(
+            SessionInfo {
+                device_id: "dev".into(),
+                hostname: "host".into(),
+                screen_width: 1920,
+                screen_height: 1080,
+                fps: 30,
+                quality: 70,
+                display_index: 0,
+                displays: Vec::new(),
+            },
+            false,
+            Permissions::default(),
+        )
+        .with_trust_grant(Some(TrustGrant {
+            token: "abc".into(),
+            expires_at: 123,
+        }));
+        let back: AuthResult = decode_json(&encode_json(&r).unwrap()).unwrap();
+        let g = back.trust_grant.unwrap();
+        assert_eq!(g.token, "abc");
+        assert_eq!(g.expires_at, 123);
+        // 旧报文缺省字段可反序列化
+        let old: AuthResult = decode_json(br#"{"ok":true}"#).unwrap();
+        assert!(old.trust_grant.is_none());
     }
 
     #[test]

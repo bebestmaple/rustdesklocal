@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use restdesk_platform::{
     ClipboardAccess, PrivacyOptions, PrivacyShield, ScreenFrame, ScreenSource,
 };
-use restdesk_protocol::auth::{NONCE_BYTES, random_hex};
+use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
@@ -211,23 +211,48 @@ pub fn handle_connection(
         None
     };
 
-    // ---- 3.4 双重认证（2FA）：启用后要求主控端提交 TOTP 动态验证码 ----
+    // ---- 3.4 双重认证（2FA）：启用后要求 TOTP 动态验证码，受信任设备可跳过 ----
+    let mut trust_grant: Option<restdesk_protocol::TrustGrant> = None;
     let totp_secret = state.totp_secret();
     if !totp_secret.is_empty() {
-        if req.totp_code.trim().is_empty() {
-            log::info!("来自 {peer} 的连接需要双重认证验证码");
-            reject(&mut conn, AuthFail::TotpRequired);
-            return;
-        }
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if !restdesk_protocol::totp::verify_totp_code(&totp_secret, &req.totp_code, now_secs) {
-            auth_guard.record_failure(ip, Instant::now());
-            log::warn!("来自 {peer} 的双重认证验证码错误");
-            reject(&mut conn, AuthFail::BadTotp);
-            return;
+        let client_device_id = req.client_device_id.trim();
+        let trusted = state.is_trusted_client(client_device_id, req.trust_token.trim(), now_secs);
+        if trusted {
+            log::info!("来自 {peer} 的主控端为受信任设备，跳过双重认证");
+        } else {
+            if req.totp_code.trim().is_empty() {
+                log::info!("来自 {peer} 的连接需要双重认证验证码");
+                reject(&mut conn, AuthFail::TotpRequired);
+                return;
+            }
+            if !restdesk_protocol::totp::verify_totp_code(&totp_secret, &req.totp_code, now_secs) {
+                auth_guard.record_failure(ip, Instant::now());
+                log::warn!("来自 {peer} 的双重认证验证码错误");
+                reject(&mut conn, AuthFail::BadTotp);
+                return;
+            }
+            // 通过双重认证且主控端请求记住设备时，签发 30 天有效的受信任设备令牌
+            if req.remember_device && !client_device_id.is_empty() {
+                let token = random_hex(32);
+                let expires_at = now_secs + 30 * 24 * 3600;
+                let record = restdesk_protocol::TrustedClient {
+                    device_id: client_device_id.to_string(),
+                    name: req.client_name.clone(),
+                    token_hash: sha256_hex(&token),
+                    expires_at,
+                };
+                state.add_trusted_client(record);
+                trust_grant = Some(restdesk_protocol::TrustGrant { token, expires_at });
+                log::info!(
+                    "已记住受信任设备 {}（{}）",
+                    req.client_name,
+                    client_device_id
+                );
+            }
         }
     }
 
@@ -381,7 +406,8 @@ pub fn handle_connection(
     if write_json(
         &mut conn,
         FrameKind::AuthResult,
-        &AuthResult::success_with(info, encrypted, client_info.permissions()),
+        &AuthResult::success_with(info, encrypted, client_info.permissions())
+            .with_trust_grant(trust_grant),
     )
     .is_err()
     {

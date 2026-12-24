@@ -32,10 +32,10 @@ pub use message::{
     InputEvent, KeyboardMode, MAX_FILE_CHUNK_DATA, MAX_PORT_FORWARD_CHUNK, MouseButton,
     OwnedClipboardImage, OwnedVideoFrame, PermissionKind, Permissions, PingMsg, PongMsg,
     PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, VerificationMethod, VideoFrameData,
-    decode_file_chunk, decode_image_payload, decode_json, decode_port_forward_data,
-    decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
-    encode_port_forward_data, encode_video_payload, merged_display_info,
+    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, TrustGrant, TrustedClient,
+    VerificationMethod, VideoFrameData, decode_file_chunk, decode_image_payload, decode_json,
+    decode_port_forward_data, decode_video_payload, encode_file_chunk, encode_image_payload,
+    encode_json, encode_port_forward_data, encode_video_payload, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{

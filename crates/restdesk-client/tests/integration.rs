@@ -408,6 +408,9 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         client_nonce: String::new(),
         encryption: EncryptionMode::Off,
         totp_code: String::new(),
+        client_device_id: String::new(),
+        trust_token: String::new(),
+        remember_device: false,
     };
     conn.write_frame(FrameKind::Auth, &encode_json(&req).unwrap())
         .unwrap();
@@ -1613,6 +1616,65 @@ fn 双重认证需要并校验动态验证码() {
     ok.totp_code = code;
     let mut session = ClientSession::connect(ok).expect("携带正确验证码应连接成功");
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 受信任设备可跳过双重认证且错误令牌无效() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    state.set_totp_secret(secret);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = restdesk_protocol::totp::totp_code(secret, now).unwrap();
+
+    // 首次通过验证码并勾选记住设备：应颁发受信任设备令牌
+    let mut first = ConnectOptions::new(addr, "880012", "主控端");
+    first.totp_code = code;
+    first.client_device_id = "111222333".to_string();
+    first.remember_device = true;
+    let mut session = ClientSession::connect(first).expect("验证码正确应连接成功");
+    let grant = session
+        .trust_grant()
+        .cloned()
+        .expect("应颁发受信任设备令牌");
+    assert!(grant.expires_at > now + 29 * 24 * 3600);
+    let host_device_id = session.info().device_id.clone();
+    session.close();
+
+    // 被控端已记录该受信任设备（仅保存令牌摘要）
+    let trusted = state.trusted_clients();
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].device_id, "111222333");
+    assert_ne!(trusted[0].token_hash, grant.token);
+
+    // 携带受信任令牌、不提供验证码即可连接
+    let mut second = ConnectOptions::new(addr, "880012", "主控端");
+    second.client_device_id = "111222333".to_string();
+    second
+        .trust_tokens
+        .insert(host_device_id.clone(), grant.clone());
+    let mut session = ClientSession::connect(second).expect("受信任设备应免验证码连接");
+    assert!(session.trust_grant().is_none());
+    session.close();
+
+    // 错误令牌仍要求验证码
+    let mut bad = ConnectOptions::new(addr, "880012", "主控端");
+    bad.client_device_id = "111222333".to_string();
+    bad.trust_tokens.insert(
+        host_device_id,
+        restdesk_protocol::TrustGrant {
+            token: "deadbeef".to_string(),
+            expires_at: grant.expires_at,
+        },
+    );
+    assert!(matches!(
+        ClientSession::connect(bad),
+        Err(ConnectError::Auth(AuthFail::TotpRequired))
+    ));
     host.stop();
 }
 

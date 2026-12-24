@@ -20,6 +20,14 @@ pub fn random_hex(bytes: usize) -> String {
     to_hex(&buf)
 }
 
+/// 计算字符串 UTF-8 字节的 SHA-256 小写十六进制摘要（用于受信任设备令牌哈希）。
+pub fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    to_hex(&hasher.finalize())
+}
+
 /// 将字节编码为小写十六进制字符串。
 pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

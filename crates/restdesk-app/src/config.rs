@@ -3,13 +3,15 @@
 //! 配置文件以 JSON 保存在 `%APPDATA%\restdesk-local\config.json`，
 //! 首次启动时自动生成设备码并落盘。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use restdesk_protocol::{
     ApprovalMode, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, KeyboardMode,
-    Permissions, VerificationMethod, device, normalize_ip_rules, parse_ip_rule,
+    Permissions, TrustGrant, TrustedClient, VerificationMethod, device, normalize_ip_rules,
+    parse_ip_rule,
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +92,15 @@ pub struct AppConfig {
     /// DPAPI 保护后的双重认证密钥（仅用于落盘）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub totp_secret_protected: String,
+    /// 本机作为被控端时已记住的受信任设备（仅保存令牌摘要）
+    #[serde(default)]
+    pub trusted_clients: Vec<TrustedClient>,
+    /// 本机作为主控端时按被控端设备码保存的受信任设备令牌（内存明文，落盘经 DPAPI 加密）
+    #[serde(skip_serializing)]
+    pub trust_tokens: HashMap<String, TrustGrant>,
+    /// DPAPI 保护后的受信任设备令牌表（仅用于落盘）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trust_tokens_protected: String,
     /// 启动时自动检查更新（参照 RustDesk 的自动更新）
     #[serde(default)]
     pub auto_update_check: bool,
@@ -128,6 +139,9 @@ impl Default for AppConfig {
             keep_awake_incoming: true,
             totp_secret: String::new(),
             totp_secret_protected: String::new(),
+            trusted_clients: Vec::new(),
+            trust_tokens: HashMap::new(),
+            trust_tokens_protected: String::new(),
             auto_update_check: false,
             minimize_to_tray: true,
             start_minimized: false,
@@ -217,6 +231,23 @@ impl AppConfig {
                         }
                         cfg.totp_secret_protected.clear();
                     }
+                    if !cfg.trust_tokens_protected.is_empty() {
+                        if is_protected(&cfg.trust_tokens_protected) {
+                            match unprotect_secret(&cfg.trust_tokens_protected) {
+                                Some(s) => {
+                                    cfg.trust_tokens = serde_json::from_str(&s).unwrap_or_default();
+                                }
+                                None => {
+                                    log::warn!("配置文件中的受信任设备令牌无法解密，已清空");
+                                    cfg.trust_tokens.clear();
+                                }
+                            }
+                        } else {
+                            log::warn!("配置文件中的受信任设备令牌保护格式非法，已清空");
+                            cfg.trust_tokens.clear();
+                        }
+                        cfg.trust_tokens_protected.clear();
+                    }
                     cfg
                 }
                 Err(e) => {
@@ -243,6 +274,13 @@ impl AppConfig {
             String::new()
         } else {
             protect_secret(&self.totp_secret)
+        };
+        disk.trust_tokens_protected = if self.trust_tokens.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&self.trust_tokens)
+                .map(|s| protect_secret(&s))
+                .unwrap_or_default()
         };
         let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
         fs::write(path, text)
@@ -448,6 +486,37 @@ mod tests {
         let disk = fs::read_to_string(&path).unwrap();
         assert!(!disk.contains("abcd1234"), "配置文件不应包含明文密码");
         assert!(disk.contains("fixed_password_protected"));
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded, cfg);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 受信任设备与令牌可持久化且令牌加密落盘() {
+        let path = temp_path("trusted-devices");
+        let mut cfg = AppConfig::default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        cfg.trusted_clients = vec![TrustedClient {
+            device_id: "111222333".into(),
+            name: "主控端".into(),
+            token_hash: "hash".into(),
+            expires_at: now + 3600,
+        }];
+        cfg.trust_tokens.insert(
+            "880012".into(),
+            TrustGrant {
+                token: "secret-token-value".into(),
+                expires_at: now + 3600,
+            },
+        );
+        cfg.save(&path).unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("secret-token-value"), "令牌不应明文落盘");
+        assert!(disk.contains("trusted_clients"));
+        assert!(disk.contains("trust_tokens_protected"));
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded, cfg);
         let _ = fs::remove_file(&path);

@@ -26,8 +26,8 @@ use restdesk_protocol::message::{
     FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
-    SessionInfo, decode_file_chunk, decode_image_payload, decode_json, decode_video_payload,
-    encode_file_chunk, encode_image_payload, encode_json,
+    SessionInfo, TrustGrant, decode_file_chunk, decode_image_payload, decode_json,
+    decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
 };
 use restdesk_transport::Conn;
 
@@ -118,6 +118,12 @@ pub struct ConnectOptions {
     pub encryption: EncryptionMode,
     /// 双重认证（2FA）动态验证码；被控端未启用时留空
     pub totp_code: String,
+    /// 本机设备码（用于被控端受信任设备识别）
+    pub client_device_id: String,
+    /// 按被控端设备码索引的受信任设备令牌
+    pub trust_tokens: HashMap<String, TrustGrant>,
+    /// 本次通过 2FA 后是否请求被控端记住此设备（30 天）
+    pub remember_device: bool,
 }
 
 impl ConnectOptions {
@@ -134,6 +140,9 @@ impl ConnectOptions {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             encryption: EncryptionMode::Preferred,
             totp_code: String::new(),
+            client_device_id: String::new(),
+            trust_tokens: HashMap::new(),
+            remember_device: false,
         }
     }
 }
@@ -378,6 +387,8 @@ pub struct ClientSession {
     info: SessionInfo,
     encrypted: bool,
     permissions: Permissions,
+    /// 本次认证通过后新授予的受信任设备令牌（勾选记住设备且通过 2FA 时存在）
+    trust_grant: Option<TrustGrant>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     /// 下一个文件传输编号（从 1 开始，上传/下载共用）
@@ -445,6 +456,12 @@ impl ClientSession {
         };
         let hmac = compute_hmac_hex(login_secret, &challenge.nonce);
         let client_nonce = random_hex(16);
+        // 若此前记住过该被控端，提交对应的受信任设备令牌以跳过 2FA
+        let trust_token = options
+            .trust_tokens
+            .get(&challenge.device_id)
+            .map(|grant| grant.token.clone())
+            .unwrap_or_default();
         let request = AuthRequest {
             client_name: options.client_name,
             hmac,
@@ -452,6 +469,9 @@ impl ClientSession {
             client_nonce: client_nonce.clone(),
             encryption: options.encryption,
             totp_code: options.totp_code.trim().to_string(),
+            client_device_id: options.client_device_id.trim().to_string(),
+            trust_token,
+            remember_device: options.remember_device,
         };
         if challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
@@ -479,6 +499,7 @@ impl ClientSession {
             .ok_or_else(|| ConnectError::Protocol("认证成功但缺少会话信息".to_string()))?;
         let encrypted = result.encryption;
         let permissions = result.permissions;
+        let trust_grant = result.trust_grant.clone();
         if encrypted && !use_encryption {
             return Err(ConnectError::Protocol(
                 "被控端启用了未协商的传输加密".to_string(),
@@ -539,6 +560,7 @@ impl ClientSession {
             info,
             encrypted,
             permissions,
+            trust_grant,
             stop,
             reader: Some(reader),
             next_file_id: Arc::new(AtomicU32::new(1)),
@@ -561,6 +583,11 @@ impl ClientSession {
     /// 认证通过后由被控端下发的会话信息。
     pub fn info(&self) -> &SessionInfo {
         &self.info
+    }
+
+    /// 本次认证新授予的受信任设备令牌（如通过 2FA 并记住设备）。
+    pub fn trust_grant(&self) -> Option<&TrustGrant> {
+        self.trust_grant.as_ref()
     }
 
     /// 当前会话是否启用了帧级加密传输。

@@ -59,6 +59,8 @@ struct ConnectDialog {
     totp_code: String,
     /// 被控端是否提示需要双重认证
     totp_required: bool,
+    /// 通过双重认证后是否让被控端记住本机（30 天免验证码）
+    remember_device: bool,
     /// 本次连接的加密要求
     encryption: EncryptionMode,
     /// 上次连接失败的原因
@@ -367,6 +369,7 @@ impl RustDeskLocalApp {
         hc.encryption = self.cfg.encryption_mode;
         hc.password = self.cfg.fixed_password.clone();
         hc.totp_secret = self.cfg.totp_secret.clone();
+        hc.trusted_clients = self.cfg.trusted_clients.clone();
         hc.one_time_password_len = self.cfg.one_time_password_len;
         hc.verification = self.cfg.verification_method;
         hc.approval_mode = self.cfg.approval_mode;
@@ -525,6 +528,25 @@ impl RustDeskLocalApp {
                 }
                 ctx.request_repaint();
             }
+            // 保存被控端新授予的受信任设备记录
+            let pending_trusted = host.state().take_pending_trusted_clients();
+            if !pending_trusted.is_empty() {
+                let mut changed = false;
+                for rec in pending_trusted {
+                    self.cfg
+                        .trusted_clients
+                        .retain(|c| c.device_id != rec.device_id);
+                    self.cfg.trusted_clients.push(rec);
+                    changed = true;
+                }
+                if changed {
+                    let now = Self::now_secs();
+                    self.cfg.trusted_clients.retain(|c| c.expires_at > now);
+                    if let Err(e) = self.cfg.save(&self.cfg_path) {
+                        log::warn!("保存受信任设备失败: {e}");
+                    }
+                }
+            }
         }
         self.sync_discovery();
         // 根据当前是否有传入/传出会话同步系统“保持常亮”状态
@@ -676,6 +698,11 @@ impl RustDeskLocalApp {
             .unwrap_or(0)
     }
 
+    /// 当前 Unix 秒时间戳（用于受信任设备有效期判断）。
+    fn now_secs() -> u64 {
+        Self::now_ms() / 1000
+    }
+
     /// 检查后台连接线程的结果。
     fn drain_connect_result(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.connecting else {
@@ -697,6 +724,14 @@ impl RustDeskLocalApp {
                 // 写入最近连接并持久化
                 self.cfg
                     .record_recent(&addr, &info.hostname, Self::now_ms());
+                // 保存本次新授予的受信任设备令牌（30 天免 2FA）
+                if let Some(grant) = session.trust_grant().cloned() {
+                    if !info.device_id.is_empty() {
+                        let now = Self::now_secs();
+                        self.cfg.trust_tokens.retain(|_, g| g.expires_at > now);
+                        self.cfg.trust_tokens.insert(info.device_id.clone(), grant);
+                    }
+                }
                 if let Err(e) = self.cfg.save(&self.cfg_path) {
                     log::warn!("保存最近连接失败: {e}");
                 }
@@ -762,6 +797,16 @@ impl RustDeskLocalApp {
         // 被控端可设置为“点击同意”模式，此时无需输入密码，留空即可
         let client_name = format!("{} (RustDeskLocal)", self.hostname);
         let encryption = dialog.encryption;
+        let client_device_id = self.cfg.device_id.clone();
+        let now = Self::now_secs();
+        let trust_tokens = self
+            .cfg
+            .trust_tokens
+            .iter()
+            .filter(|(_, g)| g.expires_at > now)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let remember_device = dialog.remember_device;
         let addr_text = addr.to_string();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
         let spawned = std::thread::Builder::new()
@@ -770,6 +815,9 @@ impl RustDeskLocalApp {
                 let mut opts = ConnectOptions::new(addr, password, client_name);
                 opts.encryption = encryption;
                 opts.totp_code = totp_code;
+                opts.client_device_id = client_device_id;
+                opts.trust_tokens = trust_tokens;
+                opts.remember_device = remember_device;
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -797,6 +845,7 @@ impl RustDeskLocalApp {
             password: String::new(),
             totp_code: String::new(),
             totp_required: false,
+            remember_device: true,
             encryption: self.cfg.encryption_mode,
             error: None,
             busy: false,
@@ -1732,6 +1781,7 @@ impl RustDeskLocalApp {
                     );
                 });
                 ui.add_space(6.0);
+                let mut remove_trusted: Option<usize> = None;
                 egui::Grid::new("restdesk-security-grid")
                     .num_columns(2)
                     .spacing([18.0, 10.0])
@@ -1803,6 +1853,35 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
 
+                        ui.label("受信任设备");
+                        ui.vertical(|ui| {
+                            if self.cfg.trusted_clients.is_empty() {
+                                ui.label(theme::muted("无"));
+                            } else {
+                                let now = Self::now_secs();
+                                for (i, c) in self.cfg.trusted_clients.iter().enumerate() {
+                                    let name = if c.name.trim().is_empty() {
+                                        c.device_id.as_str()
+                                    } else {
+                                        c.name.as_str()
+                                    };
+                                    let rem = c.expires_at.saturating_sub(now);
+                                    let days = rem.div_ceil(86400);
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{name}（剩余 {days} 天）"));
+                                        if ui.small_button("移除").clicked() {
+                                            remove_trusted = Some(i);
+                                        }
+                                    });
+                                }
+                            }
+                            theme::help_icon(
+                                ui,
+                                "通过双重认证并勾选“记住此设备”的主控端，30 天内连接无需再次输入验证码。",
+                            );
+                        });
+                        ui.end_row();
+
                         ui.label("连接审批方式");
                         ui.vertical(|ui| {
                             ui.radio_value(
@@ -1856,6 +1935,25 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
                     });
+                if let Some(i) = remove_trusted {
+                    if i < self.cfg.trusted_clients.len() {
+                        self.cfg.trusted_clients.remove(i);
+                        self.cfg.trusted_clients.retain(|c| c.expires_at > Self::now_secs());
+                        if let Some(h) = &self.host {
+                            h.state().set_trusted_clients(self.cfg.trusted_clients.clone());
+                        }
+                        match self.cfg.save(&self.cfg_path) {
+                            Ok(()) => {
+                                self.settings_message =
+                                    Some(("已移除受信任设备".to_string(), false))
+                            }
+                            Err(e) => {
+                                self.settings_message =
+                                    Some((format!("保存配置失败: {e}"), true))
+                            }
+                        }
+                    }
+                }
                 ui.add_space(8.0);
                 if ui.add(theme::primary_button("保存并应用安全设置")).clicked() {
                     self.apply_settings();
@@ -2150,6 +2248,7 @@ impl RustDeskLocalApp {
             st.set_quality(new_cfg.quality);
             st.set_encryption(new_cfg.encryption_mode);
             st.set_totp_secret(&new_cfg.totp_secret);
+            st.set_trusted_clients(new_cfg.trusted_clients.clone());
             if st.one_time_password_len() != new_cfg.one_time_password_len {
                 st.set_one_time_password_len(new_cfg.one_time_password_len);
             }
@@ -2227,6 +2326,11 @@ impl RustDeskLocalApp {
                         .hint_text("6 位动态验证码")
                         .desired_width(f32::INFINITY)
                         .interactive(!dialog.busy),
+                );
+                ui.add_space(4.0);
+                ui.add_enabled(
+                    !dialog.busy,
+                    egui::Checkbox::new(&mut dialog.remember_device, "记住此设备（30 天）"),
                 );
             }
             let enter_pressed = enter_pressed

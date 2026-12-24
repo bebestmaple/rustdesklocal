@@ -16,10 +16,10 @@ use restdesk_platform::{
     create_clipboard, create_input_sink, create_privacy_shield, create_screen_source,
     create_screen_source_for, list_displays,
 };
-use restdesk_protocol::auth::verify_hmac;
+use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
     ApprovalMode, AuthFail, ChatMsg, DisplayInfo, EncryptionMode, PermissionKind, Permissions,
-    VerificationMethod, is_ip_allowed,
+    TrustedClient, VerificationMethod, is_ip_allowed,
 };
 
 use crate::session::handle_connection;
@@ -35,6 +35,14 @@ pub const MAX_AUTH_FAILURES: u32 = 5;
 pub const AUTH_LOCK_DURATION: Duration = Duration::from_secs(60);
 /// 超过该时间没有新的失败，失败计数自动清零。
 pub const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(120);
+
+/// 当前 Unix 秒时间戳（用于受信任设备过期判断）。
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// 被控端平台能力后端（生产环境为 [`SystemBackend`]，测试可注入替身）。
 pub trait HostBackend: Send + Sync {
@@ -167,6 +175,8 @@ pub struct HostConfig {
     pub encryption: EncryptionMode,
     /// 双重认证（2FA）Base32 密钥；为空表示未启用
     pub totp_secret: String,
+    /// 已记住的受信任设备列表（保存令牌摘要，不含明文令牌）
+    pub trusted_clients: Vec<TrustedClient>,
 }
 
 impl HostConfig {
@@ -192,6 +202,7 @@ impl HostConfig {
             receive_dir: default_receive_dir(),
             encryption: EncryptionMode::Preferred,
             totp_secret: String::new(),
+            trusted_clients: Vec::new(),
         }
     }
 }
@@ -452,6 +463,10 @@ pub struct HostState {
     encryption: RwLock<EncryptionMode>,
     /// 双重认证（2FA）Base32 密钥；为空表示未启用
     totp_secret: RwLock<String>,
+    /// 受信任设备列表（用于通过双重认证后的免验证码连接）
+    trusted_clients: RwLock<Vec<TrustedClient>>,
+    /// 本次会话中新授予的受信任设备（供桌面端持久化）
+    pending_trusted_clients: Mutex<Vec<TrustedClient>>,
     /// 当前会话的本机 -> 主控端聊天发送端（会话建立后注册，结束时清空）
     chat_tx: Mutex<Option<Sender<String>>>,
     /// 待本机界面消费的聊天记录（有界队列）
@@ -498,6 +513,8 @@ impl HostState {
             last_received: Mutex::new(None),
             encryption: RwLock::new(EncryptionMode::Preferred),
             totp_secret: RwLock::new(String::new()),
+            trusted_clients: RwLock::new(Vec::new()),
+            pending_trusted_clients: Mutex::new(Vec::new()),
             chat_tx: Mutex::new(None),
             chat_log: Mutex::new(VecDeque::new()),
         }
@@ -562,6 +579,11 @@ impl HostState {
         *self.encryption.write().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    /// 更新双重认证密钥（对后续新连接生效；空白表示关闭）。
+    pub fn set_totp_secret(&self, secret: &str) {
+        *self.totp_secret.write().unwrap_or_else(|e| e.into_inner()) = secret.trim().to_string();
+    }
+
     /// 当前双重认证（2FA）密钥；为空表示未启用。
     pub fn totp_secret(&self) -> String {
         self.totp_secret
@@ -570,9 +592,73 @@ impl HostState {
             .clone()
     }
 
-    /// 更新双重认证密钥（对后续新连接生效；空白表示关闭）。
-    pub fn set_totp_secret(&self, secret: &str) {
-        *self.totp_secret.write().unwrap_or_else(|e| e.into_inner()) = secret.trim().to_string();
+    /// 更新受信任设备列表（对后续新连接生效）。
+    pub fn set_trusted_clients(&self, list: Vec<TrustedClient>) {
+        let now = current_unix_secs();
+        let mut valid: Vec<TrustedClient> = list
+            .into_iter()
+            .filter(|c| c.expires_at > now && !c.device_id.is_empty() && !c.token_hash.is_empty())
+            .collect();
+        valid.sort_by(|a, b| a.expires_at.cmp(&b.expires_at));
+        *self
+            .trusted_clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = valid;
+    }
+
+    /// 当前有效的受信任设备列表（自动清理过期记录）。
+    pub fn trusted_clients(&self) -> Vec<TrustedClient> {
+        let now = current_unix_secs();
+        let mut list = self
+            .trusted_clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        list.retain(|c| c.expires_at > now);
+        list.clone()
+    }
+
+    /// 取出本次运行中新授予的受信任设备记录（供桌面端追加保存）。
+    pub fn take_pending_trusted_clients(&self) -> Vec<TrustedClient> {
+        std::mem::take(
+            &mut *self
+                .pending_trusted_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// 校验主控端提交的受信任设备令牌是否有效（常量时间比较令牌摘要）。
+    pub fn is_trusted_client(&self, device_id: &str, token: &str, now_secs: u64) -> bool {
+        if device_id.is_empty() || token.is_empty() {
+            return false;
+        }
+        let digest = sha256_hex(token);
+        let mut list = self
+            .trusted_clients
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        list.retain(|c| c.expires_at > now_secs);
+        list.iter()
+            .any(|c| c.device_id == device_id && constant_time_eq(&c.token_hash, &digest))
+    }
+
+    /// 记录新授予的受信任设备（同设备旧记录会被替换）。
+    pub fn add_trusted_client(&self, client: TrustedClient) {
+        if client.device_id.is_empty() || client.token_hash.is_empty() {
+            return;
+        }
+        {
+            let mut list = self
+                .trusted_clients
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            list.retain(|c| c.device_id != client.device_id);
+            list.push(client.clone());
+        }
+        self.pending_trusted_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(client);
     }
 
     /// 接收主控端发送文件的保存目录。
@@ -975,6 +1061,7 @@ impl HostService {
         state.set_control_port(local_addr.port());
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);
+        state.set_trusted_clients(config.trusted_clients.clone());
         // 一次性密码按配置长度生成；永久密码来自兼容字段 `password`
         state.set_one_time_password_len(config.one_time_password_len);
         state.set_permanent_password(&config.password);
@@ -1089,6 +1176,45 @@ mod tests {
             assert_eq!(p.len(), 6, "密码 {p} 长度不对");
             assert!(p.bytes().all(|b| b.is_ascii_digit()), "密码 {p} 含非数字");
         }
+    }
+
+    #[test]
+    fn 受信任设备令牌校验与过期清理() {
+        let state = HostState::new(
+            "880012",
+            "测试主机",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
+        );
+        let token = "plain-token-123";
+        let now = 1_800_000_000u64;
+        let rec = TrustedClient {
+            device_id: "111222333".into(),
+            name: "主控端".into(),
+            token_hash: sha256_hex(token),
+            expires_at: now + 100,
+        };
+        state.add_trusted_client(rec.clone());
+        assert_eq!(state.take_pending_trusted_clients(), vec![rec.clone()]);
+        assert!(state.is_trusted_client("111222333", token, now));
+        assert!(!state.is_trusted_client("111222333", "wrong", now));
+        assert!(!state.is_trusted_client("999999999", token, now));
+        // 过期后不再受信任并被清理
+        assert!(!state.is_trusted_client("111222333", token, now + 101));
+        assert!(state.trusted_clients().is_empty());
+        // 同设备再次授予会替换旧记录
+        state.add_trusted_client(rec.clone());
+        let newer = TrustedClient {
+            token_hash: sha256_hex("new-token"),
+            expires_at: now + 200,
+            ..rec
+        };
+        state.add_trusted_client(newer);
+        assert_eq!(state.trusted_clients().len(), 1);
+        assert!(state.is_trusted_client("111222333", "new-token", now + 150));
     }
 
     #[test]
