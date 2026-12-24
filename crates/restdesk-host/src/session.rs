@@ -13,8 +13,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
-use std::net::SocketAddr;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -31,10 +31,12 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ChatMsg,
     ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg, DownloadStart, FileAccept,
-    FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, PermissionKind,
-    Permissions, PingMsg, PongMsg, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
-    SessionInfo, decode_file_chunk, decode_image_payload, decode_json, encode_file_chunk,
-    encode_image_payload, encode_json, encode_video_payload,
+    FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
+    MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
+    PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, SessionInfo, decode_file_chunk, decode_image_payload, decode_json,
+    decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
+    encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_transport::Conn;
@@ -537,6 +539,8 @@ pub fn handle_connection(
     let mut current_display = cur_display.clone();
     let mut current_index = display_index;
     let mut bye_reason = String::new();
+    // 当前会话中已建立的端口转发目标连接（编号 -> 写端）
+    let mut port_forward: HashMap<u32, TcpStream> = HashMap::new();
 
     loop {
         match conn.read_frame() {
@@ -613,6 +617,84 @@ pub fn handle_connection(
                                 state.record_chat_from_controller(text);
                             }
                             Err(e) => log::debug!("忽略非法的聊天消息: {e}"),
+                        }
+                    }
+                }
+                FrameKind::PortForwardOpen => {
+                    if let Ok(req) = decode_json::<PortForwardOpen>(&payload) {
+                        if port_forward.contains_key(&req.id) {
+                            send_port_forward_result(
+                                &writer,
+                                req.id,
+                                false,
+                                Some("端口转发连接编号重复"),
+                            );
+                            continue;
+                        }
+                        match connect_port_forward_target(&req.target) {
+                            Ok(stream) => match stream.try_clone() {
+                                Ok(reader) => {
+                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                                    let _ = stream.set_nodelay(true);
+                                    port_forward.insert(req.id, stream);
+                                    send_port_forward_result(&writer, req.id, true, None);
+                                    let thread_writer = Arc::clone(&writer);
+                                    let thread_stop = Arc::clone(&stop);
+                                    let id = req.id;
+                                    let spawned = thread::Builder::new()
+                                        .name(format!("restdesk-host-pf-{id}"))
+                                        .spawn(move || {
+                                            port_forward_reader_loop(
+                                                id,
+                                                reader,
+                                                &thread_writer,
+                                                &thread_stop,
+                                            );
+                                        });
+                                    if let Err(e) = spawned {
+                                        log::warn!("启动端口转发读线程失败: {e}");
+                                        if let Some(s) = port_forward.remove(&id) {
+                                            let _ = s.shutdown(Shutdown::Both);
+                                        }
+                                        send_port_forward_close(&writer, id);
+                                    }
+                                }
+                                Err(e) => {
+                                    send_port_forward_result(
+                                        &writer,
+                                        req.id,
+                                        false,
+                                        Some(&format!("克隆目标连接失败：{e}")),
+                                    );
+                                }
+                            },
+                            Err(e) => {
+                                log::info!("端口转发目标连接失败（{}）：{e}", req.target);
+                                send_port_forward_result(&writer, req.id, false, Some(&e));
+                            }
+                        }
+                    }
+                }
+                FrameKind::PortForwardData => {
+                    if let Some((id, data)) = decode_port_forward_data(&payload) {
+                        let mut failed = false;
+                        if let Some(stream) = port_forward.get_mut(&id) {
+                            if stream.write_all(data).is_err() {
+                                failed = true;
+                            }
+                        }
+                        if failed {
+                            if let Some(s) = port_forward.remove(&id) {
+                                let _ = s.shutdown(Shutdown::Both);
+                            }
+                            send_port_forward_close(&writer, id);
+                        }
+                    }
+                }
+                FrameKind::PortForwardClose => {
+                    if let Ok(msg) = decode_json::<PortForwardClose>(&payload) {
+                        if let Some(s) = port_forward.remove(&msg.id) {
+                            let _ = s.shutdown(Shutdown::Both);
                         }
                     }
                 }
@@ -993,6 +1075,9 @@ pub fn handle_connection(
 
     // ---- 9. 收尾：通知其他线程退出并等待回收 ----
     stop.store(true, Ordering::Relaxed);
+    for (_, stream) in port_forward.drain() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
     writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     conn.shutdown();
     if let Ok(h) = producer {
@@ -1203,6 +1288,86 @@ fn privacy_monitor_loop(
             }
         }
         was_on = on;
+    }
+}
+
+/// 解析并连接端口转发的目标地址：仅允许解析到局域网/回环地址。
+fn connect_port_forward_target(target: &str) -> Result<TcpStream, String> {
+    let text = target.trim();
+    if text.is_empty()
+        || text.len() > 255
+        || text.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("端口转发目标地址无效".to_string());
+    }
+    let addrs: Vec<SocketAddr> = text
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析目标地址：{e}"))?
+        .filter(|addr| is_lan_ip(addr.ip()))
+        .collect();
+    if addrs.is_empty() {
+        return Err("端口转发仅支持局域网目标地址".to_string());
+    }
+    let mut last_err: Option<io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(format!(
+        "连接端口转发目标失败：{}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "未知错误".to_string())
+    ))
+}
+
+/// 端口转发目标读线程：把目标服务发回的数据写入会话，连接结束时通知主控端关闭。
+fn port_forward_reader_loop(
+    id: u32,
+    mut reader: TcpStream,
+    writer: &Mutex<Conn>,
+    stop: &AtomicBool,
+) {
+    let mut buf = vec![0u8; MAX_PORT_FORWARD_CHUNK];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let payload = encode_port_forward_data(id, &buf[..n]);
+                if write_locked(writer, FrameKind::PortForwardData, &payload).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !stop.load(Ordering::Relaxed) {
+        send_port_forward_close(writer, id);
+    }
+}
+
+/// 发送端口转发建立结果。
+fn send_port_forward_result(writer: &Mutex<Conn>, id: u32, ok: bool, error: Option<&str>) {
+    let msg = PortForwardResult {
+        id,
+        ok,
+        error: error.map(str::to_string),
+    };
+    if let Ok(bytes) = encode_json(&msg) {
+        let _ = write_locked(writer, FrameKind::PortForwardResult, &bytes);
+    }
+}
+
+/// 发送端口转发关闭通知。
+fn send_port_forward_close(writer: &Mutex<Conn>, id: u32) {
+    if let Ok(bytes) = encode_json(&PortForwardClose { id }) {
+        let _ = write_locked(writer, FrameKind::PortForwardClose, &bytes);
     }
 }
 

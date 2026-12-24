@@ -82,6 +82,14 @@ pub enum FrameKind {
     DirResponse = 26,
     /// 双向：会话文字聊天消息（参照 RustDesk 文字聊天）
     Chat = 27,
+    /// 客户端 -> 服务端：请求建立一条 TCP 端口转发（参照 RustDesk 端口转发）
+    PortForwardOpen = 28,
+    /// 服务端 -> 客户端：端口转发建立结果
+    PortForwardResult = 29,
+    /// 双向：端口转发数据（二进制：`id(4,BE) + 数据`）
+    PortForwardData = 30,
+    /// 双向：关闭一条端口转发
+    PortForwardClose = 31,
 }
 
 impl FrameKind {
@@ -115,6 +123,10 @@ impl FrameKind {
             25 => Some(Self::DirRequest),
             26 => Some(Self::DirResponse),
             27 => Some(Self::Chat),
+            28 => Some(Self::PortForwardOpen),
+            29 => Some(Self::PortForwardResult),
+            30 => Some(Self::PortForwardData),
+            31 => Some(Self::PortForwardClose),
             _ => None,
         }
     }
@@ -290,11 +302,15 @@ mod tests {
             FrameKind::DirRequest,
             FrameKind::DirResponse,
             FrameKind::Chat,
+            FrameKind::PortForwardOpen,
+            FrameKind::PortForwardResult,
+            FrameKind::PortForwardData,
+            FrameKind::PortForwardClose,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(28), None);
+        assert_eq!(FrameKind::from_u8(32), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

@@ -1613,3 +1613,42 @@ fn 双重认证需要并校验动态验证码() {
     session.close();
     host.stop();
 }
+
+#[test]
+fn 端口转发回环回显并拒绝非局域网目标() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_thread = std::thread::spawn(move || {
+        let (mut stream, _) = echo_listener.accept().unwrap();
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).unwrap();
+        stream.write_all(&buf[..n]).unwrap();
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+    });
+
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let pf = session.port_forward();
+
+    // 非局域网目标由被控端拒绝
+    assert!(pf.open("8.8.8.8:53").is_err());
+
+    // 回环目标经被控端转发，数据双向回显
+    let (id, rx) = pf.open(&echo_addr.to_string()).expect("应建立端口转发");
+    pf.send(id, b"hello port forward").unwrap();
+    let data = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("应收到转发回传的数据");
+    assert_eq!(data, b"hello port forward");
+    pf.close(id);
+
+    echo_thread.join().unwrap();
+    session.close();
+    host.stop();
+}

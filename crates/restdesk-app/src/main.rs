@@ -14,6 +14,7 @@ mod config;
 mod file_dialog;
 mod keymap_egui;
 mod logger;
+mod port_forward;
 mod secret;
 mod selftest;
 mod session_mgr;

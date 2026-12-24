@@ -24,12 +24,14 @@ use restdesk_protocol::message::{
     ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg,
     ClipboardRichMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart,
     FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
-    MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PrivacyMode, PrivacyMsg,
-    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk,
-    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
-    encode_image_payload, encode_json,
+    MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose,
+    PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
+    SessionInfo, decode_file_chunk, decode_image_payload, decode_json, decode_video_payload,
+    encode_file_chunk, encode_image_payload, encode_json,
 };
 use restdesk_transport::Conn;
+
+use crate::port_forward::PortForwardClient;
 
 /// 心跳探测间隔（读取超时即触发一次 Ping）。
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -390,6 +392,12 @@ pub struct ClientSession {
     download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
     /// 已被用户取消的传输编号
     cancelled: Arc<Mutex<HashSet<u32>>>,
+    /// 端口转发等待表（建立结果）
+    pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>>,
+    /// 端口转发数据通道表（编号 -> 远端数据发送端）
+    pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
+    /// 下一个端口转发编号
+    next_pf_id: Arc<AtomicU32>,
 }
 
 impl ClientSession {
@@ -497,11 +505,17 @@ impl ClientSession {
             Arc::new(Mutex::new(HashMap::new()));
         let download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let thread_writer = Arc::clone(&writer);
         let thread_stop = Arc::clone(&stop);
         let thread_waiters = Arc::clone(&file_waiters);
         let thread_dirs = Arc::clone(&dir_waiters);
         let thread_downloads = Arc::clone(&download_waiters);
+        let thread_pf_waiters = Arc::clone(&pf_waiters);
+        let thread_pf_streams = Arc::clone(&pf_streams);
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
             .spawn(move || {
@@ -513,6 +527,8 @@ impl ClientSession {
                     thread_waiters,
                     thread_dirs,
                     thread_downloads,
+                    thread_pf_waiters,
+                    thread_pf_streams,
                 );
             })?;
 
@@ -531,6 +547,9 @@ impl ClientSession {
             file_waiters,
             download_waiters,
             cancelled: Arc::new(Mutex::new(HashSet::new())),
+            pf_waiters,
+            pf_streams,
+            next_pf_id: Arc::new(AtomicU32::new(1)),
         })
     }
 
@@ -552,6 +571,16 @@ impl ClientSession {
     /// 事件接收端（非阻塞 `try_recv` 读取）。
     pub fn events(&self) -> &Receiver<ClientEvent> {
         &self.events
+    }
+
+    /// 返回端口转发客户端（可克隆并移入后台线程，与当前会话共享连接）。
+    pub fn port_forward(&self) -> PortForwardClient {
+        PortForwardClient::new(
+            Arc::clone(&self.writer),
+            Arc::clone(&self.pf_waiters),
+            Arc::clone(&self.pf_streams),
+            Arc::clone(&self.next_pf_id),
+        )
     }
 
     /// 会话是否仍然连接。
@@ -881,6 +910,8 @@ impl ClientSession {
         lock_waiters(&self.file_waiters).clear();
         lock_dir_waiters(&self.dir_waiters).clear();
         lock_download_waiters(&self.download_waiters).clear();
+        lock_pf_waiters(&self.pf_waiters).clear();
+        lock_pf_streams(&self.pf_streams).clear();
         if let Ok(payload) = encode_json(&ByeMsg {
             reason: "主控端主动断开".to_string(),
         }) {
@@ -929,6 +960,18 @@ fn lock_download_waiters(
     waiters: &Mutex<HashMap<u32, Sender<DownloadEvent>>>,
 ) -> MutexGuard<'_, HashMap<u32, Sender<DownloadEvent>>> {
     waiters.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_pf_waiters(
+    waiters: &Mutex<HashMap<u32, Sender<PortForwardResult>>>,
+) -> MutexGuard<'_, HashMap<u32, Sender<PortForwardResult>>> {
+    waiters.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_pf_streams(
+    streams: &Mutex<HashMap<u32, Sender<Vec<u8>>>>,
+) -> MutexGuard<'_, HashMap<u32, Sender<Vec<u8>>>> {
+    streams.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 读线程收到 FileAccept / FileResult 后，把回复转交给正在发送该文件的后台线程。
@@ -1512,6 +1555,8 @@ fn reader_loop(
     waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
     dir_waiters: Arc<Mutex<HashMap<u32, Sender<DirResponse>>>>,
     download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
+    pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>>,
+    pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -1529,6 +1574,19 @@ fn reader_loop(
                         }
                         Err(e) => log::debug!("收到非法的视频帧负载: {e}"),
                     },
+                    FrameKind::PortForwardResult => {
+                        if let Ok(msg) = decode_json::<PortForwardResult>(&payload) {
+                            crate::port_forward::dispatch_result(&pf_waiters, msg);
+                        }
+                    }
+                    FrameKind::PortForwardData => {
+                        crate::port_forward::dispatch_data(&pf_streams, &payload);
+                    }
+                    FrameKind::PortForwardClose => {
+                        if let Ok(msg) = decode_json::<PortForwardClose>(&payload) {
+                            crate::port_forward::dispatch_close(&pf_streams, msg);
+                        }
+                    }
                     FrameKind::Chat => {
                         if let Ok(msg) = decode_json::<ChatMsg>(&payload) {
                             if let Ok(text) = ChatMsg::sanitize(&msg.text) {

@@ -644,6 +644,50 @@ impl ChatMsg {
     }
 }
 
+/// 端口转发单个数据帧的最大负载字节数。
+pub const MAX_PORT_FORWARD_CHUNK: usize = 64 * 1024;
+
+/// 客户端 -> 服务端：请求建立一条 TCP 端口转发（参照 RustDesk 端口转发）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForwardOpen {
+    /// 转发连接编号，由主控端分配
+    pub id: u32,
+    /// 被控端要连接的目标地址（`主机:端口`）
+    pub target: String,
+}
+
+/// 服务端 -> 客户端：端口转发建立结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForwardResult {
+    pub id: u32,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 双向：关闭一条端口转发。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForwardClose {
+    pub id: u32,
+}
+
+/// 编码端口转发数据帧负载：`id(4,BE) + 数据`。
+pub fn encode_port_forward_data(id: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// 解码端口转发数据帧负载；长度不足或数据超过上限返回 `None`。
+pub fn decode_port_forward_data(payload: &[u8]) -> Option<(u32, &[u8])> {
+    if payload.len() < 4 || payload.len() - 4 > MAX_PORT_FORWARD_CHUNK {
+        return None;
+    }
+    let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    Some((id, &payload[4..]))
+}
+
 /// 独立远程文件管理器支持的操作类型（参照 RustDesk 文件传输界面）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1768,5 +1812,28 @@ mod tests {
         assert!(ChatMsg::sanitize("   ").is_err());
         assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS)).is_ok());
         assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn 端口转发报文与数据帧编解码() {
+        let open = PortForwardOpen {
+            id: 7,
+            target: "127.0.0.1:3389".into(),
+        };
+        let back: PortForwardOpen = decode_json(&encode_json(&open).unwrap()).unwrap();
+        assert_eq!(back, open);
+        let result = PortForwardResult {
+            id: 7,
+            ok: false,
+            error: Some("目标不可达".into()),
+        };
+        let back: PortForwardResult = decode_json(&encode_json(&result).unwrap()).unwrap();
+        assert_eq!(back, result);
+        let payload = encode_port_forward_data(7, b"hello");
+        assert_eq!(&payload[..4], &[0, 0, 0, 7]);
+        assert_eq!(decode_port_forward_data(&payload), Some((7, &b"hello"[..])));
+        assert!(decode_port_forward_data(&[0, 1, 2]).is_none());
+        let too_big = vec![0u8; 4 + MAX_PORT_FORWARD_CHUNK + 1];
+        assert!(decode_port_forward_data(&too_big).is_none());
     }
 }
