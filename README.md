@@ -205,4 +205,6 @@ Start-Process .\target\release\RustDeskLocal.exe -ArgumentList '--selftest','--o
 
 ## 许可
 
-本项目为独立实现的局域网远程桌面工具，未复制 RustDesk（AGPL-3.0）源代码，仅参考其交互与功能设计；如需再分发请自行确认第三方依赖许可。
+本项目采用 [MIT License](LICENSE) 开源许可。发行包内随附 `LICENSE` 文件。
+
+本项目为独立实现的局域网远程桌面工具，未复制 RustDesk（AGPL-3.0）源代码，仅参考其交互与功能设计；第三方依赖遵循各自许可。
