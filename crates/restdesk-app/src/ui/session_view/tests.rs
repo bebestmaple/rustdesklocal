@@ -1,0 +1,316 @@
+use super::*;
+use egui::pos2;
+
+fn canvas() -> Rect {
+    Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0))
+}
+
+#[test]
+fn 画面等比适配并居中() {
+    let r = fit_rect(canvas(), 1920, 1080);
+    assert!((r.width() - 800.0).abs() < 0.01);
+    assert!((r.height() - 450.0).abs() < 0.01);
+    assert!((r.center().x - 400.0).abs() < 0.01);
+    assert!((r.center().y - 300.0).abs() < 0.01);
+    let r = fit_rect(canvas(), 600, 1200);
+    assert!((r.height() - 600.0).abs() < 0.01);
+    assert!((r.width() - 300.0).abs() < 0.01);
+    let r = fit_rect(canvas(), 0, 0);
+    assert!(r.width().is_finite() && r.height().is_finite());
+}
+
+#[test]
+fn 坐标映射到远端像素() {
+    let img = fit_rect(canvas(), 1920, 1080);
+    assert_eq!(
+        map_pos_to_remote(pos2(img.min.x, img.min.y), img, 1920, 1080),
+        Some((0, 0))
+    );
+    let p = pos2(img.max.x - 0.01, img.max.y - 0.01);
+    assert_eq!(map_pos_to_remote(p, img, 1920, 1080), Some((1919, 1079)));
+    let c = img.center();
+    assert_eq!(map_pos_to_remote(c, img, 1920, 1080), Some((960, 540)));
+    assert_eq!(map_pos_to_remote(pos2(10.0, 10.0), img, 1920, 1080), None);
+    assert_eq!(map_pos_to_remote(img.center(), img, 0, 1080), None);
+}
+
+#[test]
+fn 画面外位置夹紧到边缘() {
+    let img = fit_rect(canvas(), 1920, 1080);
+    assert_eq!(
+        clamp_remote_pos(pos2(-500.0, -500.0), img, 1920, 1080),
+        (0, 0)
+    );
+    assert_eq!(
+        clamp_remote_pos(pos2(9999.0, 9999.0), img, 1920, 1080),
+        (1919, 1079)
+    );
+    assert_eq!(clamp_remote_pos(pos2(1.0, 1.0), img, 0, 0), (0, 0));
+}
+
+#[test]
+fn 滚轮增量换算为_wheel_delta_倍数() {
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Line, 1.0), 120);
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Line, -1.0), -120);
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Line, 3.0), 360);
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Point, 30.0), 120);
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Point, 15.0), 60);
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Page, -1.0), -360);
+    assert_eq!(wheel_to_delta(egui::MouseWheelUnit::Point, 0.5), 2);
+}
+
+#[test]
+fn 修饰键事件包含四个修饰键状态() {
+    let s = ModState {
+        ctrl: true,
+        shift: true,
+        alt: false,
+        meta: true,
+    };
+    assert_eq!(
+        s.to_event(),
+        InputEvent::Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            meta: true
+        }
+    );
+    assert_eq!(
+        ModState::default().to_event(),
+        InputEvent::Modifiers {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            meta: false
+        }
+    );
+}
+
+#[test]
+fn 画质预设匹配与回退() {
+    assert_eq!(preset_index(15, 55, 50), 0);
+    assert_eq!(preset_index(20, 75, 75), 1);
+    assert_eq!(preset_index(30, 88, 100), 2);
+    assert_eq!(preset_index(30, 95, 100), 3);
+    // 未知组合回退到均衡
+    assert_eq!(preset_index(42, 63, 81), 1);
+}
+
+#[test]
+fn 显示器标签包含尺寸与主屏标记() {
+    let mut d = DisplayInfo {
+        index: 0,
+        name: "\\\\.\\DISPLAY1".into(),
+        width: 1920,
+        height: 1080,
+        origin_x: 0,
+        origin_y: 0,
+        primary: true,
+    };
+    let s = display_label(&d);
+    assert!(s.contains("1920×1080"));
+    assert!(s.contains("主屏"));
+    d.primary = false;
+    d.name.clear();
+    let s = display_label(&d);
+    assert!(s.contains("显示器 1"));
+    assert!(!s.contains("主屏"));
+}
+
+#[test]
+fn 图片签名随内容变化() {
+    assert_eq!(image_signature(b"abc"), image_signature(b"abc"));
+    assert_ne!(image_signature(b"abc"), image_signature(b"abd"));
+    assert_ne!(image_signature(b""), image_signature(b"a"));
+}
+
+#[test]
+fn 显示器标签支持全部显示器且富文本签名敏感() {
+    let merged = DisplayInfo {
+        index: restdesk_protocol::ALL_DISPLAYS_INDEX,
+        name: "全部显示器".into(),
+        width: 4480,
+        height: 1640,
+        origin_x: -1920,
+        origin_y: 0,
+        primary: false,
+    };
+    let s = display_label(&merged);
+    assert!(s.contains("全部显示器"));
+    assert!(s.contains("4480×1640"));
+    assert!(!s.contains("主屏"));
+
+    let base = rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None);
+    assert_eq!(
+        base,
+        rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None)
+    );
+    assert_ne!(
+        base,
+        rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None)
+    );
+    assert_ne!(
+        base,
+        rich_signature(Some("<b>x</b>"), None, Some("x"), None, None)
+    );
+    assert_ne!(
+        base,
+        rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("y"), None, None)
+    );
+    // SVG 与 Excel XML 参与签名
+    assert_ne!(
+        base,
+        rich_signature(
+            Some("<b>x</b>"),
+            Some(r"{\rtf1 x}"),
+            Some("x"),
+            Some("<svg/>"),
+            None
+        )
+    );
+    assert_ne!(
+        base,
+        rich_signature(
+            Some("<b>x</b>"),
+            Some(r"{\rtf1 x}"),
+            Some("x"),
+            None,
+            Some("<Workbook/>")
+        )
+    );
+}
+
+#[test]
+fn 会话统计按秒结算帧率与码率() {
+    let t0 = Instant::now();
+    let mut stats = SessionStats::new(t0);
+    stats.on_frame(10_000);
+    stats.tick(t0 + Duration::from_millis(500));
+    assert_eq!(stats.fps, 0.0);
+    assert_eq!(stats.total_frames, 1);
+
+    stats.on_frame(10_000);
+    stats.tick(t0 + Duration::from_secs(1));
+    assert!((stats.fps - 2.0).abs() < 1e-3);
+    assert!((stats.kbps - 160.0).abs() < 1e-2);
+    assert_eq!(stats.total_frames, 2);
+    assert_eq!(stats.total_bytes, 20_000);
+
+    stats.on_frame(5_000);
+    stats.tick(t0 + Duration::from_secs(3));
+    assert!((stats.fps - 0.5).abs() < 1e-3);
+    assert!((stats.kbps - 20.0).abs() < 1e-2);
+    assert_eq!(stats.total_frames, 3);
+}
+
+#[test]
+fn 文件列表签名稳定且随列表与文件变化() {
+    let dir = std::env::temp_dir().join(format!("restdesk-sig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    std::fs::write(&a, b"hello").unwrap();
+    std::fs::write(&b, b"world").unwrap();
+
+    let s1 = files_signature(&[a.clone(), b.clone()]);
+    assert_eq!(s1, files_signature(&[a.clone(), b.clone()]));
+    assert_ne!(s1, files_signature(&[b.clone(), a.clone()]));
+    assert_ne!(s1, files_signature(&[a.clone()]));
+    assert_ne!(files_signature(&[]), s1);
+    std::fs::write(&a, b"hello world, longer content").unwrap();
+    assert_ne!(s1, files_signature(&[a.clone(), b.clone()]));
+    let ghost = dir.join("不存在.bin");
+    assert!(!is_sendable_file(&ghost));
+    assert!(is_sendable_file(&a));
+    assert!(!is_sendable_file(&dir));
+    // 目录可以整体发送（递归展开），存在的路径均可作为拖拽/发送入口
+    assert!(is_sendable_path(&dir));
+    assert!(is_sendable_path(&a));
+    assert!(!is_sendable_path(&ghost));
+    assert_eq!(files_signature(&[ghost.clone()]), files_signature(&[ghost]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 远程文件管理器状态过滤隐藏项并重置选择() {
+    let resp = DirResponse {
+        id: 1,
+        ok: true,
+        path: r"C:\Users\test".into(),
+        home: r"C:\Users\test".into(),
+        parent: None,
+        entries: vec![
+            DirEntryInfo {
+                name: "docs".into(),
+                path: r"C:\Users\test\docs".into(),
+                is_dir: true,
+                size: 0,
+                modified_ms: 0,
+                hidden: false,
+            },
+            DirEntryInfo {
+                name: ".secret".into(),
+                path: r"C:\Users\test\.secret".into(),
+                is_dir: false,
+                size: 3,
+                modified_ms: 1_709_210_096_000,
+                hidden: true,
+            },
+        ],
+        error: None,
+    };
+    let mut fm = RemoteFileManager::from_listing(resp);
+    assert_eq!(fm.visible_entries().count(), 1);
+    fm.show_hidden = true;
+    assert_eq!(fm.visible_entries().count(), 2);
+    fm.selected = Some(r"C:\Users\test\docs".into());
+    assert!(fm.selected_entry().unwrap().is_dir);
+    fm.confirm_delete = true;
+    fm.new_folder = true;
+    // 重新加载列表后选择、确认删除与新建输入状态被重置
+    fm.apply_listing(DirResponse {
+        id: 2,
+        ok: true,
+        path: r"C:\Users\test\docs".into(),
+        home: r"C:\Users\test".into(),
+        parent: Some(r"C:\Users\test".into()),
+        entries: Vec::new(),
+        error: None,
+    });
+    assert_eq!(fm.path, r"C:\Users\test\docs");
+    assert_eq!(fm.path_input, fm.path);
+    assert_eq!(fm.parent.as_deref(), Some(r"C:\Users\test"));
+    assert!(fm.selected.is_none());
+    assert!(!fm.confirm_delete && !fm.new_folder);
+    assert!(fm.entries.is_empty());
+}
+
+#[test]
+fn 本地目录列表文件夹优先并支持隐藏过滤() {
+    let base = std::env::temp_dir().join(format!(
+        "restdesk-local-list-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(base.join("b_dir")).unwrap();
+    std::fs::create_dir_all(base.join("a_dir")).unwrap();
+    std::fs::write(base.join("z.txt"), b"hello").unwrap();
+    std::fs::write(base.join(".hidden"), b"secret").unwrap();
+
+    let visible = list_local_dir(&base, false).unwrap();
+    let names: Vec<&str> = visible.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["a_dir", "b_dir", "z.txt"]);
+    assert!(visible[0].is_dir && visible[1].is_dir && !visible[2].is_dir);
+    assert_eq!(visible[2].size, 5);
+
+    let all = list_local_dir(&base, true).unwrap();
+    assert!(all.iter().any(|e| e.name == ".hidden"));
+    assert!(list_local_dir(&base.join("not-exist"), false).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+}

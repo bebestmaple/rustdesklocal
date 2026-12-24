@@ -1,0 +1,314 @@
+//! 主应用：本机被控页、局域网设备页、设置页、连接对话框与远程会话切换。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke};
+use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
+use restdesk_host::{ChatLogEntry, HostConfig, HostService, SystemBackend};
+use restdesk_protocol::{
+    ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, KeyboardMode, PermissionKind,
+    Permissions, VerificationMethod,
+};
+use restdesk_transport::discovery::{
+    self, DeviceBook, DeviceEntry, DiscoveryConfig, DiscoveryHandle, start_discovery,
+};
+
+use crate::config::AppConfig;
+use crate::infra::system_integration::{self, Tray, TrayCommand};
+use crate::infra::updater::{self, UpdateInfo};
+use crate::ui::session_view::{SessionAction, SessionView};
+use crate::ui::theme::{self, colors};
+
+mod connect;
+mod lifecycle;
+mod pages_local;
+mod pages_settings;
+mod util;
+
+use util::error_banner;
+pub use util::{
+    firewall_commands, format_ago, parse_rule_text, parse_target, validate_target_not_self,
+};
+
+/// 自动更新后台线程发回的结果。
+enum UpdateMessage {
+    /// 检查更新结果：Some 表示有新版本
+    Checked(Result<Option<UpdateInfo>, String>),
+    /// 下载并校验结果：成功时为新版可执行文件路径
+    Downloaded(Result<PathBuf, String>),
+}
+
+/// 侧边栏导航项（仿 RustDesk 布局）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// 本机：设备码、访问密码、被控开关、连接地址
+    Local,
+    /// 局域网设备：自动发现的设备列表
+    Devices,
+    /// 收藏的设备
+    Favorites,
+    /// 最近连接
+    Recent,
+    /// 设置：端口、帧率、质量、固定密码、加密、系统集成
+    Settings,
+}
+
+/// 连接对话框状态。
+struct ConnectDialog {
+    /// 对话框副标题（目标设备名称或“手动输入”）
+    title: String,
+    /// 目标地址文本（`IP` 或 `IP:端口`）
+    addr: String,
+    /// 访问密码
+    password: String,
+    /// 双重认证（2FA）动态验证码
+    totp_code: String,
+    /// 被控端是否提示需要双重认证
+    totp_required: bool,
+    /// 通过双重认证后是否让被控端记住本机（30 天免验证码）
+    remember_device: bool,
+    /// 本次连接的加密要求
+    encryption: EncryptionMode,
+    /// 上次连接失败的原因
+    error: Option<String>,
+    /// 是否正在后台连接中
+    busy: bool,
+}
+
+/// 后台连接线程的接收端。
+struct PendingConnect {
+    rx: Receiver<Result<ClientSession, ConnectError>>,
+    /// 本次连接的目标地址（成功后写入最近连接）
+    addr: String,
+}
+
+/// 底部短暂提示。
+struct Toast {
+    text: String,
+    is_error: bool,
+    until: Instant,
+}
+
+/// RustDeskLocal 主应用。
+pub struct RustDeskLocalApp {
+    cfg: AppConfig,
+    cfg_path: PathBuf,
+    hostname: String,
+    /// 本机被控端服务
+    host: Option<HostService>,
+    /// 被控端启动失败原因
+    host_error: Option<String>,
+    /// 局域网发现服务
+    discovery: Option<DiscoveryHandle>,
+    /// 发现到的设备簿（与发现服务共享）
+    book: Arc<DeviceBook>,
+    tab: Tab,
+    /// 当前远程控制会话（主控端）
+    session: Option<SessionView>,
+    connect_dialog: Option<ConnectDialog>,
+    connecting: Option<PendingConnect>,
+    /// “添加发现目标”输入框
+    manual_addr: String,
+    /// 本机密码是否明文显示
+    password_visible: bool,
+    /// 用于复制文本到系统剪贴板
+    clipboard: Box<dyn restdesk_platform::ClipboardAccess>,
+    toast: Option<Toast>,
+    // ---- 设置页编辑副本 ----
+    settings_port: String,
+    settings_fps: u8,
+    settings_quality: u8,
+    settings_fixed_pwd: String,
+    /// 设置页：是否启用双重认证（2FA）
+    settings_totp_enabled: bool,
+    /// 设置页：双重认证 Base32 密钥
+    settings_totp_secret: String,
+    /// 设置页：一次性密码长度（6/8/10）
+    settings_one_time_len: u8,
+    /// 设置页：密码验证方式
+    settings_verification: VerificationMethod,
+    /// 设置页：连接审批方式
+    settings_approval: ApprovalMode,
+    /// 设置页：新会话默认权限
+    settings_permissions: Permissions,
+    /// 设置页：IP 白名单/黑名单文本（每行一条）
+    settings_ip_whitelist: String,
+    settings_ip_blacklist: String,
+    settings_encryption: EncryptionMode,
+    settings_privacy_lock: bool,
+    settings_keyboard_mode: KeyboardMode,
+    /// 设置页：传出会话期间保持屏幕常亮
+    settings_keep_awake_outgoing: bool,
+    /// 设置页：传入会话期间保持屏幕常亮
+    settings_keep_awake_incoming: bool,
+    settings_minimize_tray: bool,
+    settings_start_minimized: bool,
+    settings_autostart: bool,
+    /// 当前系统里实际生效的开机自启状态
+    autostart_current: bool,
+    settings_message: Option<(String, bool)>,
+    /// 系统托盘图标（创建失败时为 None，关闭窗口即退出）
+    tray: Option<Tray>,
+    /// 是否已由用户选择“退出 RustDeskLocal”（区分关闭到托盘）
+    quitting: bool,
+    /// 启动隐藏到托盘是否已执行
+    startup_hidden: bool,
+    /// 当前是否已向系统申请会话期间保持常亮
+    keep_awake_active: bool,
+    /// 设置页：启动时自动检查更新
+    settings_auto_update: bool,
+    /// 已发现的新版本
+    available_update: Option<UpdateInfo>,
+    /// 是否正在检查或下载更新
+    update_busy: bool,
+    /// 更新状态栏（文案，是否成功）
+    update_status: Option<(String, bool)>,
+    /// 更新后台线程结果通道
+    update_rx: Option<Receiver<UpdateMessage>>,
+    /// 本次启动是否已执行过自动检查更新
+    startup_update_checked: bool,
+    /// 被控端文字聊天窗口是否打开（参照 RustDesk 文字聊天）
+    host_chat_open: bool,
+    /// 被控端聊天输入框
+    host_chat_input: String,
+    /// 被控端聊天记录
+    host_chat_log: Vec<ChatLogEntry>,
+}
+
+impl RustDeskLocalApp {
+    /// 创建主应用：加载主题、启动被控端、局域网发现服务与系统托盘。
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, cfg_path: PathBuf) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let hostname = restdesk_platform::system::hostname();
+        let autostart_current = system_integration::autostart_enabled();
+        let tray = match Tray::new(cc.egui_ctx.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("系统托盘不可用: {e}");
+                None
+            }
+        };
+        let mut app = Self {
+            settings_port: cfg.control_port.to_string(),
+            settings_fps: cfg.fps,
+            settings_quality: cfg.quality,
+            settings_fixed_pwd: cfg.fixed_password.clone(),
+            settings_totp_enabled: !cfg.totp_secret.is_empty(),
+            settings_totp_secret: cfg.totp_secret.clone(),
+            settings_one_time_len: cfg.one_time_password_len,
+            settings_verification: cfg.verification_method,
+            settings_approval: cfg.approval_mode,
+            settings_permissions: cfg.host_permissions,
+            settings_ip_whitelist: cfg.ip_whitelist.join("\n"),
+            settings_ip_blacklist: cfg.ip_blacklist.join("\n"),
+            settings_encryption: cfg.encryption_mode,
+            settings_privacy_lock: cfg.privacy_lock_input,
+            settings_keyboard_mode: cfg.keyboard_mode,
+            settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
+            settings_keep_awake_incoming: cfg.keep_awake_incoming,
+            settings_minimize_tray: cfg.minimize_to_tray,
+            settings_start_minimized: cfg.start_minimized,
+            settings_autostart: autostart_current,
+            autostart_current,
+            settings_message: None,
+            tray,
+            quitting: false,
+            startup_hidden: false,
+            keep_awake_active: false,
+            settings_auto_update: cfg.auto_update_check,
+            available_update: None,
+            update_busy: false,
+            update_status: None,
+            update_rx: None,
+            startup_update_checked: false,
+            host_chat_open: false,
+            host_chat_input: String::new(),
+            host_chat_log: Vec::new(),
+            cfg,
+            cfg_path,
+            hostname,
+            host: None,
+            host_error: None,
+            discovery: None,
+            book: Arc::new(DeviceBook::new()),
+            tab: Tab::Local,
+            session: None,
+            connect_dialog: None,
+            connecting: None,
+            manual_addr: String::new(),
+            password_visible: false,
+            clipboard: restdesk_platform::create_clipboard(),
+            toast: None,
+        };
+        app.start_host();
+        if app.cfg.discovery_enabled {
+            app.start_discovery();
+        } else {
+            log::info!("局域网自动发现已在配置中关闭，启动时不监听 UDP 发现端口");
+        }
+        app
+    }
+}
+
+impl Drop for RustDeskLocalApp {
+    fn drop(&mut self) {
+        // 先断开远程会话，再停止被控端与发现服务，释放端口
+        self.session = None;
+        if let Some(mut d) = self.discovery.take() {
+            d.stop();
+        }
+        if let Some(mut h) = self.host.take() {
+            h.stop();
+        }
+        // 退出时恢复系统电源/屏幕空闲策略
+        if self.keep_awake_active {
+            system_integration::set_keep_awake(false);
+        }
+    }
+}
+
+impl eframe::App for RustDeskLocalApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_close_request(&ctx);
+        // 配置为“启动后隐藏到托盘”且托盘可用时，首帧隐藏窗口
+        if self.cfg.start_minimized && !self.startup_hidden && self.tray.is_some() {
+            self.startup_hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info!("已按配置在启动后隐藏到系统托盘");
+        }
+        self.tick(&ctx);
+        // 被控端文字聊天窗口在主界面与远程会话界面均可显示
+        self.show_host_chat(&ctx);
+
+        // 处于远程会话中：整屏显示会话视图
+        if self.session.is_some() {
+            let error = self.session.as_mut().and_then(|s| s.take_error());
+            if let Some(reason) = error {
+                self.session = None;
+                self.push_toast(format!("远程会话已结束：{reason}"), true);
+            } else if let Some(session) = &mut self.session {
+                if session.show(ui) == SessionAction::Disconnect {
+                    self.session = None;
+                    self.push_toast("已断开远程连接", false);
+                }
+            }
+            self.show_toast(&ctx);
+            return;
+        }
+
+        self.show_sidebar(ui);
+        self.show_page(ui);
+        self.show_connect_dialog(&ctx);
+        self.show_toast(&ctx);
+        // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    }
+}
+
+#[cfg(test)]
+mod tests;

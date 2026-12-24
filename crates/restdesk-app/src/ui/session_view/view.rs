@@ -1,0 +1,652 @@
+use super::*;
+
+impl SessionView {
+    /// 绘制会话界面（工具条 + 远程画面），返回用户操作。
+    pub fn show(&mut self, ui: &mut egui::Ui) -> SessionAction {
+        let mut action = SessionAction::None;
+
+        // 支持把文件或目录直接拖进窗口发送到被控端
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let files: Vec<PathBuf> = dropped
+                .into_iter()
+                .filter(|p| is_sendable_path(p))
+                .collect();
+            if files.is_empty() {
+                self.set_notice("拖入的内容中没有可发送的文件或目录");
+            } else {
+                self.start_send_files(&files);
+            }
+        }
+
+        // 工具条内的操作先暂存，绘制结束后统一执行，避免同时可变借用多个字段
+        let mut quality_changed = false;
+        let mut display_changed: Option<u32> = None;
+        let mut privacy_change: Option<(bool, bool)> = None;
+        let mut toggle_sticky_meta = false;
+        let mut pull_one: Option<(u32, u32)> = None;
+        let mut open_file_manager = false;
+
+        // ---------- 顶部工具条 ----------
+        egui::Panel::top("restdesk-session-toolbar")
+            .frame(
+                Frame::NONE
+                    .fill(colors::PANEL)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(1.0, colors::BORDER)),
+            )
+            .show(ui, |ui| {
+                // 第一行：连接状态、设备信息、显示器、画质、性能统计与断开/全屏
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("● 已连接").color(colors::SUCCESS).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  设备码 {}",
+                            self.info.hostname, self.info.device_id
+                        ))
+                        .strong(),
+                    );
+                    let enc_text = if self.session.is_encrypted() {
+                        "帧级加密"
+                    } else {
+                        "明文传输"
+                    };
+                    let enc_color = if self.session.is_encrypted() {
+                        colors::SUCCESS
+                    } else {
+                        colors::WARN
+                    };
+                    ui.label(RichText::new(enc_text).color(enc_color).small());
+                    ui.separator();
+
+                    // 显示器下拉框
+                    let displays = self.displays.clone();
+                    let cur_label = displays
+                        .iter()
+                        .find(|d| d.index == self.current_display)
+                        .map(display_label)
+                        .unwrap_or_else(|| format!("显示器 {}", self.current_display + 1));
+                    let mut sel = self.current_display;
+                    egui::ComboBox::from_id_salt("restdesk-display-combo")
+                        .selected_text(cur_label)
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for d in &displays {
+                                ui.selectable_value(&mut sel, d.index, display_label(d));
+                            }
+                        });
+                    if sel != self.current_display {
+                        display_changed = Some(sel);
+                    }
+
+                    // 画质预设下拉框
+                    let mut preset = self.preset;
+                    egui::ComboBox::from_id_salt("restdesk-quality-preset")
+                        .selected_text(QUALITY_PRESETS[preset.min(QUALITY_PRESETS.len() - 1)].0)
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for (i, &(name, _, _, _)) in QUALITY_PRESETS.iter().enumerate() {
+                                if ui.selectable_value(&mut preset, i, name).clicked() {
+                                    let (_, f, q, s) = QUALITY_PRESETS[i];
+                                    self.fps = f;
+                                    self.quality = q;
+                                    self.scale = s;
+                                    quality_changed = true;
+                                }
+                            }
+                        });
+                    self.preset = preset;
+                    if ui
+                        .selectable_label(self.quality_panel, "画质微调")
+                        .clicked()
+                    {
+                        self.quality_panel = !self.quality_panel;
+                    }
+                    let mut adaptive = self.adaptive;
+                    if ui.checkbox(&mut adaptive, "自适应").changed() {
+                        self.adaptive = adaptive;
+                        self.last_adaptive = Instant::now();
+                    }
+
+                    ui.separator();
+                    ui.label(theme::muted(format!(
+                        "{}×{}",
+                        self.texture_size.0, self.texture_size.1
+                    )));
+                    ui.label(theme::muted(format!("{}×{}", self.fps, self.quality)));
+                    ui.label(theme::muted(format!("缩放 {}%", self.scale)));
+                    ui.label(theme::muted(format!("{:.0} fps", self.stats.fps)));
+                    ui.label(theme::muted(format!("{:.0} kbps", self.stats.kbps)));
+                    ui.label(theme::muted(format!("延迟 {} ms", self.stats.latency_ms)));
+                    if self
+                        .clipboard_flash
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+                    {
+                        ui.label(RichText::new("剪贴板已同步").color(colors::SUCCESS).small());
+                    }
+                    if let Some((text, until)) = &self.notice {
+                        if Instant::now() < *until {
+                            ui.label(RichText::new(text.clone()).color(colors::WARN).small());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::danger_button("断开连接")).clicked() {
+                            self.session.close();
+                            action = SessionAction::Disconnect;
+                        }
+                        let full_label = if self.fullscreen {
+                            "退出全屏 (F11)"
+                        } else {
+                            "全屏 (F11)"
+                        };
+                        if ui.button(full_label).clicked() {
+                            self.toggle_fullscreen(ui.ctx());
+                        }
+                        if ui.button("截图").clicked() {
+                            self.save_screenshot();
+                        }
+                    });
+                });
+
+                // 第二行：隐私屏、剪贴板、文本直传、Win 键与文件传输入口
+                ui.horizontal_wrapped(|ui| {
+                    let mut privacy = self.privacy_requested;
+                    let mut lock_input = self.privacy_lock_input;
+                    let privacy_resp = ui.checkbox(&mut privacy, "隐私屏");
+                    if privacy_resp.changed() {
+                        privacy_change = Some((privacy, lock_input && privacy));
+                    }
+                    let lock_resp = ui.add_enabled(
+                        privacy,
+                        egui::Checkbox::new(&mut lock_input, "锁定被控端键鼠"),
+                    );
+                    if lock_resp.changed() {
+                        privacy_change = Some((privacy, lock_input));
+                    }
+                    if self.privacy_input_locked {
+                        ui.label(
+                            RichText::new("被控端键鼠已锁定（Ctrl+P 解除）")
+                                .color(colors::WARN)
+                                .small(),
+                        );
+                    } else if let Some(msg) = &self.privacy_message {
+                        if self.privacy_requested {
+                            ui.label(theme::muted(msg.clone()).small());
+                        }
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
+                    let mut mode_changed = false;
+                    egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
+                        .selected_text(self.keyboard_mode.zh_name())
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for mode in KeyboardMode::ALL {
+                                if ui
+                                    .selectable_value(&mut self.keyboard_mode, mode, mode.zh_name())
+                                    .changed()
+                                {
+                                    mode_changed = true;
+                                }
+                            }
+                        });
+                    theme::help_icon(
+                        ui,
+                        "键盘模式：1:1 传输按被控端布局映射物理键位；翻译模式直接发送本机生成的 Unicode 字符；传统模式发送虚拟键码。",
+                    );
+                    if mode_changed {
+                        self.release_all();
+                        self.last_mouse = None;
+                    }
+                    if ui
+                        .selectable_label(self.meta_sticky, "Win 键")
+                        .on_hover_text(
+                            "粘滞 Win 键：开启后组合键会带上 Win 键，例如 Win+R；再次点击关闭",
+                        )
+                        .clicked()
+                    {
+                        toggle_sticky_meta = true;
+                    }
+                    ui.separator();
+                    let ro = ui
+                        .checkbox(&mut self.read_only, "只读")
+                        .on_hover_text("仅观看，不发送键鼠与文本输入");
+                    if ro.changed() {
+                        // 切换模式时释放远端可能残留的按键状态，避免卡键
+                        self.release_all();
+                        self.last_mouse = None;
+                        if self.read_only {
+                            self.set_notice("已进入只读模式：仅观看，不发送键鼠输入");
+                        } else {
+                            self.set_notice("已退出只读模式：可正常控制被控端");
+                        }
+                    }
+                    let chat_label = if self.chat_unread > 0 {
+                        format!("聊天 ({})", self.chat_unread)
+                    } else {
+                        "聊天".to_string()
+                    };
+                    if ui.button(chat_label).clicked() {
+                        self.open_chat();
+                    }
+                    ui.separator();
+                    if ui.button("发送文件").clicked() {
+                        let paths = file_dialog::pick_files();
+                        self.start_send_files(&paths);
+                    }
+                    if ui.button("发送目录").clicked() {
+                        let paths = file_dialog::pick_folder();
+                        self.start_send_files(&paths);
+                    }
+                    if ui
+                        .button("文件管理器")
+                        .on_hover_text("文件管理器")
+                        .clicked()
+                    {
+                        open_file_manager = true;
+                    }
+                    if ui.button("端口转发").on_hover_text("端口转发").clicked() {
+                        self.port_forward_open = true;
+                    }
+                    let path_label = if self.download_panel {
+                        "收起远端下载"
+                    } else {
+                        "下载远端文件"
+                    };
+                    if ui.button(path_label).clicked() {
+                        self.download_panel = !self.download_panel;
+                    }
+                    let remote_count = self
+                        .remote_clipboard
+                        .as_ref()
+                        .map(|r| r.files.len())
+                        .unwrap_or(0);
+                    let pull_label = format!("下载远端剪贴板文件 ({remote_count})");
+                    if ui
+                        .add_enabled(remote_count > 0, egui::Button::new(pull_label))
+                        .clicked()
+                    {
+                        self.download_remote_clipboard_all();
+                    }
+                });
+
+                // 画质微调面板（按需展开）
+                if self.quality_panel {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::muted("帧率"));
+                        ui.add(egui::Slider::new(&mut self.fps, 5..=60).suffix(" fps"));
+                        ui.label(theme::muted("JPEG 质量"));
+                        ui.add(egui::Slider::new(&mut self.quality, 10..=95));
+                        ui.label(theme::muted("缩放"));
+                        ui.add(egui::Slider::new(&mut self.scale, 25..=100).suffix("%"));
+                        if ui.add(theme::primary_button("应用画质")).clicked() {
+                            quality_changed = true;
+                        }
+                    });
+                }
+
+                // 下载远端文件面板（按需展开）
+                if self.download_panel {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::muted("远端文件路径："));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.download_path)
+                                .hint_text("例如 C:\\Users\\Public\\报告.pdf")
+                                .desired_width(340.0),
+                        );
+                        if ui.add(theme::primary_button("下载到本机")).clicked() {
+                            let p = self.download_path.clone();
+                            self.download_remote_path(&p);
+                        }
+                        ui.label(
+                            theme::muted(format!(
+                                "保存到：{}",
+                                restdesk_platform::system::default_receive_dir().display()
+                            ))
+                            .small(),
+                        );
+                    });
+                }
+
+                // 远端剪贴板文件列表（最多展示前 20 项）
+                if let Some(rc) = &self.remote_clipboard {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("远端剪贴板文件（批次 {}）", rc.batch))
+                                .strong()
+                                .small(),
+                        );
+                        for (i, f) in rc.files.iter().take(20).enumerate() {
+                            if f.name.ends_with('/') || f.name.ends_with('\\') {
+                                ui.label(theme::muted(format!("{}（目录）", f.name)).small());
+                            } else {
+                                ui.label(
+                                    theme::muted(format!(
+                                        "{} ({})",
+                                        f.name,
+                                        theme::format_bytes(f.size)
+                                    ))
+                                    .small(),
+                                );
+                                if ui.small_button("下载").clicked() {
+                                    pull_one = Some((rc.batch, i as u32));
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // 文件传输进度/结果列表（没有传输时隐藏）
+                if !self.transfers.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    let mut cancel_id: Option<u32> = None;
+                    for row in &self.transfers {
+                        let u = &row.update;
+                        let arrow = match u.direction {
+                            TransferDirection::Upload => "↑",
+                            TransferDirection::Download => "↓",
+                        };
+                        ui.horizontal(|ui| {
+                            if u.finished {
+                                if u.ok {
+                                    let dest = match u.direction {
+                                        TransferDirection::Upload => {
+                                            u.remote_path.clone().unwrap_or_default()
+                                        }
+                                        TransferDirection::Download => u
+                                            .local_path
+                                            .as_deref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default(),
+                                    };
+                                    let verb = match u.direction {
+                                        TransferDirection::Upload => "已发送到",
+                                        TransferDirection::Download => "已保存到",
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("√ {} {} {dest}", u.name, verb))
+                                            .color(colors::SUCCESS)
+                                            .small(),
+                                    );
+                                } else {
+                                    let err =
+                                        u.error.clone().unwrap_or_else(|| "未知错误".to_string());
+                                    ui.label(
+                                        RichText::new(format!("× {} 传输失败：{err}", u.name))
+                                            .color(colors::DANGER)
+                                            .small(),
+                                    );
+                                }
+                            } else {
+                                let frac = if u.total == 0 {
+                                    1.0
+                                } else {
+                                    (u.transferred as f32 / u.total as f32).clamp(0.0, 1.0)
+                                };
+                                ui.label(RichText::new(format!("{arrow} {}", u.name)).small());
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(160.0)
+                                        .show_percentage(),
+                                );
+                                ui.label(
+                                    theme::muted(format!(
+                                        "{}/{}",
+                                        theme::format_bytes(u.transferred),
+                                        theme::format_bytes(u.total)
+                                    ))
+                                    .small(),
+                                );
+                                if ui.small_button("取消").clicked() {
+                                    cancel_id = Some(u.id);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(id) = cancel_id {
+                        match self.session.cancel_transfer(id) {
+                            Ok(()) => self.set_notice(format!("已请求取消传输 #{id}")),
+                            Err(e) => self.set_notice(format!("取消传输失败：{e}")),
+                        }
+                    }
+                }
+            });
+
+        // 应用工具条中暂存的操作
+        if let Some((enabled, lock)) = privacy_change {
+            self.request_privacy(enabled, lock);
+        }
+        if toggle_sticky_meta {
+            self.meta_sticky = !self.meta_sticky;
+            self.set_notice(if self.meta_sticky {
+                "Win 键已粘滞：点击远端画面后按其它键即可组成 Win 组合键"
+            } else {
+                "Win 键粘滞已关闭"
+            });
+        }
+        if let Some(index) = display_changed {
+            self.request_display(index);
+        }
+        if quality_changed {
+            self.apply_quality();
+        }
+        if let Some((batch, index)) = pull_one {
+            self.pull_remote_clipboard_one(batch, index);
+        }
+        if open_file_manager {
+            self.open_file_manager();
+        }
+
+        // ---------- 中央远程画面 ----------
+        let tex_id = self.texture.as_ref().map(|t| t.id());
+        let (fw, fh) = self.texture_size;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(colors::CANVAS))
+            .show(ui, |ui| {
+                let avail = ui.available_size();
+                let (response, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
+                let canvas_rect = response.rect;
+                painter.rect_filled(canvas_rect, 0.0, colors::CANVAS);
+
+                let Some(tex_id) = tex_id else {
+                    painter.text(
+                        canvas_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "正在等待远程画面…",
+                        egui::FontId::proportional(18.0),
+                        colors::MUTED,
+                    );
+                    return;
+                };
+                let img_rect = fit_rect(canvas_rect, fw, fh);
+                painter.image(
+                    tex_id,
+                    img_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+
+                // 点击画面后获取键盘焦点（有焦点才转发键盘事件）
+                if response.clicked() || response.is_pointer_button_down_on() {
+                    response.request_focus();
+                }
+                let has_focus = response.has_focus();
+
+                // 鼠标移动
+                let hover = response
+                    .hover_pos()
+                    .or_else(|| response.interact_pointer_pos());
+                if let Some(pos) = hover {
+                    if let Some((rx, ry)) = map_pos_to_remote(pos, img_rect, fw, fh) {
+                        if self.last_mouse != Some((rx, ry)) {
+                            self.last_mouse = Some((rx, ry));
+                            self.send(InputEvent::MouseMove { x: rx, y: ry });
+                        }
+                    }
+                }
+
+                // 鼠标按键 / 滚轮 / 键盘 / 文本事件
+                let (events, mods) = ui.ctx().input(|i| (i.events.clone(), i.modifiers));
+                let text_passthrough = self.keyboard_mode == KeyboardMode::Translate
+                    && !mods.ctrl
+                    && !mods.alt
+                    && !self.meta_sticky;
+                for event in events {
+                    match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            ..
+                        } => {
+                            let Some(mb) = map_pointer_button(button) else {
+                                continue;
+                            };
+                            if pressed {
+                                if let Some((rx, ry)) = map_pos_to_remote(pos, img_rect, fw, fh) {
+                                    self.held_buttons.insert(mb);
+                                    self.last_mouse = Some((rx, ry));
+                                    self.send(InputEvent::MouseButton {
+                                        button: mb,
+                                        pressed: true,
+                                        x: rx,
+                                        y: ry,
+                                    });
+                                }
+                            } else if self.held_buttons.remove(&mb) {
+                                // 抬起：即使指针已移出画面也必须在远端释放按键，坐标夹紧到画面边缘
+                                let (rx, ry) = clamp_remote_pos(pos, img_rect, fw, fh);
+                                self.last_mouse = Some((rx, ry));
+                                self.send(InputEvent::MouseButton {
+                                    button: mb,
+                                    pressed: false,
+                                    x: rx,
+                                    y: ry,
+                                });
+                            }
+                        }
+                        egui::Event::MouseWheel { unit, delta, .. } => {
+                            if response.hovered() || has_focus {
+                                let d = wheel_to_delta(unit, delta.y);
+                                if d != 0 {
+                                    let pos = self.last_mouse.or_else(|| {
+                                        response
+                                            .hover_pos()
+                                            .and_then(|p| map_pos_to_remote(p, img_rect, fw, fh))
+                                    });
+                                    if let Some((rx, ry)) = pos {
+                                        self.send(InputEvent::MouseWheel {
+                                            delta: d,
+                                            x: rx,
+                                            y: ry,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        egui::Event::Text(text) => {
+                            // Unicode / 输入法文本直传：绕开主控端键盘布局与输入法，直接注入字符
+                            if has_focus
+                                && self.keyboard_mode == KeyboardMode::Translate
+                                && !text.is_empty()
+                                && !mods.ctrl
+                                && !mods.alt
+                                && !self.meta_sticky
+                            {
+                                self.send(InputEvent::Text { text });
+                            }
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            repeat,
+                            ..
+                        } => {
+                            // F11 由主控端本地处理（切换全屏），不转发到远端
+                            if key == egui::Key::F11 && pressed && !repeat {
+                                self.toggle_fullscreen(ui.ctx());
+                                continue;
+                            }
+                            // 全屏时 Esc 退出全屏，不转发到远端
+                            if key == egui::Key::Escape && pressed && self.fullscreen && !repeat {
+                                self.toggle_fullscreen(ui.ctx());
+                                continue;
+                            }
+                            if !has_focus || repeat {
+                                continue;
+                            }
+                            if pressed {
+                                // 文本直传开启且未按 Ctrl/Alt 时，可打印字符交给 Event::Text，避免重复输入
+                                if text_passthrough && is_text_input_key(key) {
+                                    continue;
+                                }
+                                if let Some(code) = map_key(key) {
+                                    self.pressed_keys.insert(key, code);
+                                    self.send(InputEvent::Key {
+                                        code,
+                                        pressed: true,
+                                        mode: self.keyboard_mode,
+                                    });
+                                }
+                            } else if let Some(code) = self.pressed_keys.remove(&key) {
+                                self.send(InputEvent::Key {
+                                    code,
+                                    pressed: false,
+                                    mode: self.keyboard_mode,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 修饰键同步；焦点不在画面时释放全部按键，避免远端“卡键”
+                if has_focus {
+                    self.sync_modifiers(ui.ctx());
+                } else {
+                    self.release_all();
+                }
+
+                if has_focus {
+                    let hint = if self.read_only {
+                        "只读模式：仅观看画面，不发送键鼠输入 · F11 全屏".to_string()
+                    } else {
+                        format!(
+                            "已接管键鼠 · 键盘模式: {} · Win 键: {} · F11 全屏",
+                            self.keyboard_mode.zh_name(),
+                            if self.meta_sticky { "粘滞" } else { "关" }
+                        )
+                    };
+                    painter.text(
+                        Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 12.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        hint,
+                        egui::FontId::proportional(12.0),
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 150),
+                    );
+                }
+            });
+
+        // 独立远程文件管理器窗口（打开时显示在远程画面之上）
+        self.show_file_manager(ui.ctx());
+        // 文字聊天窗口
+        self.show_chat_window(ui.ctx());
+        self.show_port_forward_window(ui.ctx());
+
+        action
+    }
+}

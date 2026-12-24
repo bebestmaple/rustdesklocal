@@ -1,0 +1,306 @@
+use super::*;
+
+impl SessionView {
+    /// 直接向被控端发送一个输入事件（不受只读模式限制，仅用于释放按键等收尾操作）。
+    pub(super) fn send_raw(&self, event: InputEvent) {
+        if let Err(e) = self.session.send_input(&event) {
+            log::debug!("发送输入事件失败: {e}");
+        }
+    }
+
+    /// 向被控端发送一个输入事件（只读模式下丢弃；发送失败只记录调试日志）。
+    pub(super) fn send(&self, event: InputEvent) {
+        if self.read_only {
+            return;
+        }
+        self.send_raw(event);
+    }
+
+    /// 打开文字聊天窗口并清除未读计数。
+    pub(super) fn open_chat(&mut self) {
+        self.chat_open = true;
+        self.chat_unread = 0;
+    }
+
+    /// 发送聊天输入框中的消息并记录到本地聊天记录。
+    pub(super) fn send_chat_message(&mut self) {
+        let text = self.chat_input.clone();
+        match self.session.send_chat(&text) {
+            Ok(()) => {
+                let clean = restdesk_protocol::ChatMsg::sanitize(&text).unwrap_or(text);
+                self.chat_log.push(ChatLine {
+                    mine: true,
+                    text: clean,
+                });
+                if self.chat_log.len() > 500 {
+                    self.chat_log.drain(..self.chat_log.len() - 500);
+                }
+                self.chat_input.clear();
+            }
+            Err(e) => self.set_notice(format!("发送聊天消息失败：{e}")),
+        }
+    }
+
+    /// 绘制文字聊天窗口（参照 RustDesk 会话内文字聊天）。
+    pub(super) fn show_chat_window(&mut self, ctx: &egui::Context) {
+        if !self.chat_open {
+            return;
+        }
+        let mut open = true;
+        let mut send = false;
+        egui::Window::new("文字聊天")
+            .open(&mut open)
+            .default_size([440.0, 420.0])
+            .min_size([320.0, 280.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .max_height(310.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.chat_log.is_empty() {
+                            ui.label(theme::muted("暂无消息"));
+                        }
+                        for line in &self.chat_log {
+                            let (who, color) = if line.mine {
+                                ("我", colors::PRIMARY)
+                            } else {
+                                ("对方", colors::SUCCESS)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("{who}：")).strong().color(color));
+                                ui.label(&line.text);
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_input)
+                            .hint_text("输入消息，Enter 发送")
+                            .desired_width((ui.available_width() - 70.0).max(160.0)),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add(theme::primary_button("发送")).clicked() || enter {
+                        send = true;
+                    }
+                });
+            });
+        if !open {
+            self.chat_open = false;
+        }
+        if send {
+            self.send_chat_message();
+        }
+    }
+
+    /// 绘制端口转发窗口（参照 RustDesk 端口转发）。
+    pub(super) fn show_port_forward_window(&mut self, ctx: &egui::Context) {
+        if !self.port_forward_open {
+            return;
+        }
+        let mut open = true;
+        let mut start = false;
+        let mut stop_indices: Vec<usize> = Vec::new();
+        egui::Window::new("端口转发")
+            .open(&mut open)
+            .default_size([480.0, 320.0])
+            .min_size([380.0, 240.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("远端目标");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.port_forward_target)
+                            .hint_text("IP:端口，如 127.0.0.1:3389")
+                            .desired_width(250.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("本地端口");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.port_forward_local_port)
+                            .hint_text("留空自动选择")
+                            .desired_width(100.0),
+                    );
+                    if ui.add(theme::primary_button("开始转发")).clicked() {
+                        start = true;
+                    }
+                });
+                if let Some(err) = &self.port_forward_error {
+                    ui.label(RichText::new(err.clone()).color(colors::DANGER));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(190.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.port_forward_bindings.is_empty() {
+                            ui.label(theme::muted("暂无端口转发"));
+                        }
+                        for (idx, binding) in self.port_forward_bindings.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "127.0.0.1:{} → {}",
+                                    binding.local_port(),
+                                    binding.target()
+                                ));
+                                if ui.button("停止").clicked() {
+                                    stop_indices.push(idx);
+                                }
+                            });
+                        }
+                    });
+            });
+        if !open {
+            self.port_forward_open = false;
+        }
+        for idx in stop_indices.into_iter().rev() {
+            let mut binding = self.port_forward_bindings.remove(idx);
+            binding.stop();
+        }
+        if start {
+            self.start_port_forward();
+        }
+    }
+
+    /// 根据窗口输入启动一条本地端口转发。
+    pub(super) fn start_port_forward(&mut self) {
+        let target = self.port_forward_target.trim().to_string();
+        if target.is_empty() {
+            self.port_forward_error = Some("请输入被控端可达的目标地址（主机:端口）".to_string());
+            return;
+        }
+        let port_text = self.port_forward_local_port.trim();
+        let local_port = if port_text.is_empty() {
+            0u16
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(p) => p,
+                Err(_) => {
+                    self.port_forward_error =
+                        Some("本地端口必须是 0-65535 之间的整数（留空自动选择）".to_string());
+                    return;
+                }
+            }
+        };
+        match PortForwardBinding::start(self.session.port_forward(), local_port, target.clone()) {
+            Ok(binding) => {
+                let port = binding.local_port();
+                self.port_forward_bindings.push(binding);
+                self.port_forward_error = None;
+                self.set_notice(format!("端口转发已启动：127.0.0.1:{port} → {target}"));
+            }
+            Err(e) => {
+                self.port_forward_error = Some(e);
+            }
+        }
+    }
+
+    /// 向被控端请求切换显示器。
+    pub(super) fn request_display(&mut self, index: u32) {
+        if index == self.current_display {
+            return;
+        }
+        match self.session.send_display(index) {
+            Ok(()) => self.set_notice("正在切换显示器…"),
+            Err(e) => {
+                log::warn!("切换显示器失败: {e}");
+                self.set_notice(format!("切换显示器失败：{e}"));
+            }
+        }
+    }
+
+    /// 把当前画质参数发送给被控端。
+    pub(super) fn apply_quality(&mut self) {
+        self.fps = self.fps.clamp(1, 60);
+        self.quality = self.quality.clamp(10, 95);
+        self.scale = if self.scale == 0 {
+            100
+        } else {
+            self.scale.clamp(25, 100)
+        };
+        self.preset = preset_index(self.fps, self.quality, self.scale);
+        match self
+            .session
+            .send_quality(self.fps, self.quality, self.scale)
+        {
+            Ok(()) => self.set_notice(format!(
+                "画质已调整：{} fps · 质量 {} · 缩放 {}%",
+                self.fps, self.quality, self.scale
+            )),
+            Err(e) => {
+                log::warn!("调整画质失败: {e}");
+                self.set_notice(format!("调整画质失败：{e}"));
+            }
+        }
+    }
+
+    /// 发送隐私屏开关请求（同时携带是否锁定被控端本机键鼠）。
+    pub(super) fn request_privacy(&mut self, enabled: bool, lock_input: bool) {
+        self.privacy_requested = enabled;
+        self.privacy_lock_input = lock_input;
+        if let Err(e) = self
+            .session
+            .send_privacy(enabled, lock_input, PrivacyMode::Auto)
+        {
+            log::warn!("发送隐私屏指令失败: {e}");
+            self.set_notice(format!("发送隐私屏指令失败：{e}"));
+        }
+    }
+
+    /// 切换全屏（通知窗口层）。
+    pub(super) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// 把当前修饰键状态同步给远端（只在状态变化时发送，包含 Win 键粘滞状态）。
+    pub(super) fn sync_modifiers(&mut self, ctx: &egui::Context) {
+        let m = ctx.input(|i| i.modifiers);
+        let cur = ModState {
+            ctrl: m.ctrl,
+            shift: m.shift,
+            alt: m.alt,
+            meta: self.meta_sticky,
+        };
+        if cur != self.modifiers {
+            self.send(cur.to_event());
+            self.modifiers = cur;
+        }
+    }
+
+    /// 画面失去键盘焦点时释放所有按下的键、鼠标按键与修饰键，避免远端“卡键”。
+    pub(super) fn release_all(&mut self) {
+        if self.pressed_keys.is_empty()
+            && self.held_buttons.is_empty()
+            && self.modifiers == ModState::default()
+        {
+            return;
+        }
+        let keys: Vec<KeyCode> = self.pressed_keys.drain().map(|(_, code)| code).collect();
+        for code in keys {
+            // 释放按键时沿用当前键盘模式（避免切换模式后远端卡键，切换时也会先释放）
+            self.send_raw(InputEvent::Key {
+                code,
+                pressed: false,
+                mode: self.keyboard_mode,
+            });
+        }
+        if self.modifiers != ModState::default() {
+            self.send_raw(ModState::default().to_event());
+        }
+        self.modifiers = ModState::default();
+        let (x, y) = self.last_mouse.unwrap_or((0, 0));
+        let buttons: Vec<MouseButton> = self.held_buttons.drain().collect();
+        for button in buttons {
+            self.send_raw(InputEvent::MouseButton {
+                button,
+                pressed: false,
+                x,
+                y,
+            });
+        }
+    }
+}

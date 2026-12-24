@@ -1,0 +1,1073 @@
+//! 远程会话视图：显示远端画面、转发键鼠与 Unicode 文本、双向同步剪贴板（文本/图片/文件）、
+//! 上传文件与目录、下载远端文件、切换显示器、调整画质、开关隐私屏与锁定被控端键鼠。
+//!
+//! 坐标约定：界面上的显示矩形（`img_rect`）按比例适配画布居中；
+//! 鼠标位置按比例换算为被控端当前显示器像素坐标后发送。
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Color32, Frame, Margin, Pos2, Rect, RichText, TextureHandle, TextureOptions,
+};
+use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDirection};
+use restdesk_platform::{ClipboardAccess, create_clipboard};
+use restdesk_protocol::{
+    DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton,
+    PrivacyMode, RemoteFileEntry, SessionInfo, merged_display_info,
+};
+
+use crate::infra::file_dialog;
+use crate::infra::keymap_egui::{map_key, map_pointer_button};
+use crate::infra::logger;
+use crate::session::manager::{self, FramePipeline};
+use crate::session::port_forward::PortForwardBinding;
+use crate::ui::theme::{self, colors};
+
+mod clipboard;
+mod controls;
+mod file_manager;
+mod file_manager_ui;
+mod file_transfer;
+mod view;
+
+/// 会话界面的操作结果（返回给主应用处理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAction {
+    /// 无操作
+    None,
+    /// 用户主动断开
+    Disconnect,
+}
+
+/// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
+pub const QUALITY_PRESETS: [(&str, u8, u8, u8); 4] = [
+    ("流畅（省带宽）", 15, 55, 50),
+    ("均衡", 20, 75, 75),
+    ("高清", 30, 88, 100),
+    ("原始画质", 30, 95, 100),
+];
+
+/// 根据当前参数匹配最接近的预设序号；没有完全相等时返回 1（均衡）。
+pub fn preset_index(fps: u8, quality: u8, scale: u8) -> usize {
+    QUALITY_PRESETS
+        .iter()
+        .position(|&(_, f, q, s)| f == fps && q == quality && s == scale)
+        .unwrap_or(1)
+}
+
+// ============================================================
+// 纯函数辅助（可单元测试）
+// ============================================================
+
+/// 计算把 `frame_w × frame_h` 的画面按比例完整显示在 `canvas` 中并居中时的显示矩形。
+pub fn fit_rect(canvas: Rect, frame_w: u32, frame_h: u32) -> Rect {
+    let fw = frame_w.max(1) as f32;
+    let fh = frame_h.max(1) as f32;
+    let scale = (canvas.width() / fw).min(canvas.height() / fh);
+    let size = egui::vec2(fw * scale, fh * scale);
+    Rect::from_center_size(canvas.center(), size)
+}
+
+/// 把界面坐标映射到远端屏幕像素坐标；坐标不在画面内（黑边区域）时返回 `None`。
+pub fn map_pos_to_remote(
+    pos: Pos2,
+    img_rect: Rect,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(i32, i32)> {
+    if frame_w == 0 || frame_h == 0 || img_rect.width() <= 0.0 || img_rect.height() <= 0.0 {
+        return None;
+    }
+    if !img_rect.contains(pos) {
+        return None;
+    }
+    let nx = ((pos.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 0.999_999);
+    let ny = ((pos.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 0.999_999);
+    let x = (nx * frame_w as f32).floor() as i32;
+    let y = (ny * frame_h as f32).floor() as i32;
+    Some((
+        x.clamp(0, frame_w as i32 - 1),
+        y.clamp(0, frame_h as i32 - 1),
+    ))
+}
+
+/// 把任意界面坐标夹紧到远端画面范围内（用于在画面外松开鼠标按键时的释放事件，避免远端“卡键”）。
+pub fn clamp_remote_pos(pos: Pos2, img_rect: Rect, frame_w: u32, frame_h: u32) -> (i32, i32) {
+    if frame_w == 0 || frame_h == 0 || img_rect.width() <= 0.0 || img_rect.height() <= 0.0 {
+        return (0, 0);
+    }
+    let x = pos.x.clamp(img_rect.min.x, img_rect.max.x);
+    let y = pos.y.clamp(img_rect.min.y, img_rect.max.y);
+    let nx = ((x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
+    let ny = ((y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
+    let rx = ((nx * frame_w as f32).floor() as i32).clamp(0, frame_w as i32 - 1);
+    let ry = ((ny * frame_h as f32).floor() as i32).clamp(0, frame_h as i32 - 1);
+    (rx, ry)
+}
+
+/// 把 egui 滚轮增量换算为 Windows `WHEEL_DELTA` 的倍数（一格 = 120）。
+pub fn wheel_to_delta(unit: egui::MouseWheelUnit, delta_y: f32) -> i32 {
+    let notches = match unit {
+        egui::MouseWheelUnit::Line => delta_y,
+        egui::MouseWheelUnit::Point => delta_y / 30.0,
+        egui::MouseWheelUnit::Page => delta_y * 3.0,
+    };
+    (notches * 120.0).round() as i32
+}
+
+/// 需要同步给远端的修饰键状态（meta 表示 Win 键粘滞状态）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModState {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl ModState {
+    /// 构造同步修饰键的协议事件。
+    pub fn to_event(self) -> InputEvent {
+        InputEvent::Modifiers {
+            ctrl: self.ctrl,
+            shift: self.shift,
+            alt: self.alt,
+            meta: self.meta,
+        }
+    }
+}
+
+/// 判断某个物理按键在“文本直传”开启且未按 Ctrl/Alt/Meta 时是否应交给 `Event::Text`
+///（避免既发按键又发 Unicode 文本导致重复输入）。导航键、编辑键与功能键仍走按键事件。
+pub fn is_text_input_key(key: egui::Key) -> bool {
+    use egui::Key as K;
+    if map_key(key).is_none() {
+        return false;
+    }
+    !matches!(
+        key,
+        K::Escape
+            | K::Tab
+            | K::Enter
+            | K::Backspace
+            | K::Delete
+            | K::Insert
+            | K::Home
+            | K::End
+            | K::PageUp
+            | K::PageDown
+            | K::ArrowUp
+            | K::ArrowDown
+            | K::ArrowLeft
+            | K::ArrowRight
+            | K::F1
+            | K::F2
+            | K::F3
+            | K::F4
+            | K::F5
+            | K::F6
+            | K::F7
+            | K::F8
+            | K::F9
+            | K::F10
+            | K::F11
+            | K::F12
+            | K::SuperLeft
+            | K::SuperRight
+    )
+}
+
+/// 计算文件列表签名（路径 + 大小 + 修改时间），用于判断剪贴板中的文件是否与上次已同步的一致，
+/// 避免同一批文件被反复发送。
+pub fn files_signature(files: &[PathBuf]) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for path in files {
+        path.hash(&mut hasher);
+        if let Ok(meta) = std::fs::metadata(path) {
+            meta.len().hash(&mut hasher);
+            if let Ok(modified) = meta.modified() {
+                if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    d.as_nanos().hash(&mut hasher);
+                }
+            }
+        }
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// 图片字节签名（用于避免刚写入的远端图片又被传回远端）。
+pub fn image_signature(png: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    png.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 富文本剪贴板签名（HTML / RTF / 纯文本回退 / SVG / Excel XML），用于避免已同步的富文本又被传回被控端。
+pub fn rich_signature(
+    html: Option<&str>,
+    rtf: Option<&str>,
+    text: Option<&str>,
+    svg: Option<&str>,
+    excel_xml: Option<&str>,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    html.hash(&mut hasher);
+    rtf.hash(&mut hasher);
+    text.hash(&mut hasher);
+    svg.hash(&mut hasher);
+    excel_xml.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 判断路径是否可发送（普通文件）。
+pub fn is_sendable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+}
+
+/// 判断路径是否可发送（普通文件或目录，目录会递归展开上传）。
+pub fn is_sendable_path(path: &Path) -> bool {
+    is_sendable_file(path) || path.is_dir()
+}
+
+/// 显示器下拉框中的展示文字。
+pub fn display_label(d: &DisplayInfo) -> String {
+    let name = if d.name.trim().is_empty() {
+        format!("显示器 {}", d.index + 1)
+    } else {
+        d.name.clone()
+    };
+    let primary = if d.primary { " · 主屏" } else { "" };
+    format!("{name}（{}×{}）{primary}", d.width, d.height)
+}
+
+// ============================================================
+// 码率/帧率统计
+// ============================================================
+
+#[derive(Debug, Clone)]
+struct SessionStats {
+    frames_window: u32,
+    bytes_window: u64,
+    window_start: Instant,
+    fps: f32,
+    kbps: f32,
+    latency_ms: u32,
+    total_frames: u64,
+    total_bytes: u64,
+}
+
+impl SessionStats {
+    fn new(now: Instant) -> Self {
+        Self {
+            frames_window: 0,
+            bytes_window: 0,
+            window_start: now,
+            fps: 0.0,
+            kbps: 0.0,
+            latency_ms: 0,
+            total_frames: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn on_frame(&mut self, bytes: u64) {
+        self.frames_window += 1;
+        self.bytes_window += bytes;
+        self.total_frames += 1;
+        self.total_bytes += bytes;
+    }
+
+    /// 每满 1 秒结算一次窗口统计。
+    fn tick(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let secs = elapsed.as_secs_f32();
+        self.fps = self.frames_window as f32 / secs;
+        self.kbps = (self.bytes_window as f32 * 8.0 / 1000.0) / secs;
+        self.frames_window = 0;
+        self.bytes_window = 0;
+        self.window_start = now;
+    }
+}
+
+// ============================================================
+// 文件传输进度行
+// ============================================================
+
+/// 工具条中展示的一行文件传输进度/结果。
+struct TransferRow {
+    update: FileTransferUpdate,
+    /// 结束时刻（结束后保留一段时间再自动移除）
+    done_at: Option<Instant>,
+}
+
+/// 已结束的文件传输行保留时长。
+const TRANSFER_ROW_LINGER: Duration = Duration::from_secs(8);
+
+/// 被控端剪贴板文件批次。
+struct RemoteClipboardState {
+    batch: u32,
+    files: Vec<RemoteFileEntry>,
+}
+
+// ============================================================
+// 会话视图
+// ============================================================
+
+/// 会话内文字聊天的一行消息。
+struct ChatLine {
+    /// true 表示本机（主控端）发出
+    mine: bool,
+    text: String,
+}
+
+/// 本地文件列表条目（双栏文件管理器左栏）。
+#[derive(Debug, Clone)]
+struct LocalEntry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    size: u64,
+    modified_ms: Option<u64>,
+}
+
+/// 列出本地目录内容：文件夹优先、按名称不区分大小写排序，可选过滤隐藏项。
+fn list_local_dir(dir: &Path, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
+    let reader = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for item in reader.flatten() {
+        let path = item.path();
+        let name = item.file_name().to_string_lossy().to_string();
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if !show_hidden && is_hidden_entry(&name, &meta) {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64);
+        entries.push(LocalEntry {
+            name,
+            path,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            modified_ms,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+/// 判断本地条目是否隐藏：以 `.` 开头，或 Windows 下带隐藏属性。
+fn is_hidden_entry(name: &str, meta: &std::fs::Metadata) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        return meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// 当前用户主目录（优先 USERPROFILE，其次 HOME，最后当前目录）。
+fn local_home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// 本地路径是否存在且为目录。
+fn local_dir_exists(path: &Path) -> bool {
+    path.is_dir()
+}
+
+/// 独立远程文件管理器的界面状态。
+struct RemoteFileManager {
+    /// 当前远端目录
+    path: String,
+    /// 被控端用户主目录
+    home: String,
+    /// 上级目录（根目录时为 None）
+    parent: Option<String>,
+    entries: Vec<DirEntryInfo>,
+    /// 后退历史
+    history: Vec<String>,
+    /// 当前选中的远端条目完整路径
+    selected: Option<String>,
+    /// 是否显示隐藏文件
+    show_hidden: bool,
+    /// 是否正在输入新建文件夹名称
+    new_folder: bool,
+    new_folder_name: String,
+    /// 是否已进入删除确认状态
+    confirm_delete: bool,
+    /// 是否正在输入重命名后的新名称
+    rename: bool,
+    rename_name: String,
+    /// 地址栏输入内容
+    path_input: String,
+    /// 状态栏消息（文案，是否成功）
+    status: Option<(String, bool)>,
+    /// 当前本地目录（双栏左栏）
+    local_dir: PathBuf,
+    /// 本地上级目录（磁盘根目录时为 None）
+    local_parent: Option<PathBuf>,
+    /// 本地目录条目
+    local_entries: Vec<LocalEntry>,
+    /// 当前选中的本地条目完整路径
+    local_selected: Option<PathBuf>,
+    /// 本地是否显示隐藏文件
+    local_show_hidden: bool,
+    /// 本地地址栏输入内容
+    local_path_input: String,
+    /// 本地栏状态消息（文案，是否成功）
+    local_status: Option<(String, bool)>,
+}
+
+impl RemoteFileManager {
+    fn from_listing(resp: DirResponse) -> Self {
+        let mut fm = Self {
+            path: String::new(),
+            home: resp.home.clone(),
+            parent: None,
+            entries: Vec::new(),
+            history: Vec::new(),
+            selected: None,
+            show_hidden: false,
+            new_folder: false,
+            new_folder_name: String::new(),
+            confirm_delete: false,
+            rename: false,
+            rename_name: String::new(),
+            path_input: String::new(),
+            status: None,
+            local_dir: PathBuf::new(),
+            local_parent: None,
+            local_entries: Vec::new(),
+            local_selected: None,
+            local_show_hidden: false,
+            local_path_input: String::new(),
+            local_status: None,
+        };
+        fm.apply_listing(resp);
+        fm.local_go(&local_home_dir());
+        fm
+    }
+
+    /// 重新加载本地目录；失败时只更新本地栏状态栏。
+    fn local_go(&mut self, dir: &Path) {
+        match list_local_dir(dir, self.local_show_hidden) {
+            Ok(entries) => {
+                self.local_dir = dir.to_path_buf();
+                self.local_parent = dir.parent().map(Path::to_path_buf);
+                self.local_entries = entries;
+                self.local_path_input = dir.display().to_string();
+                self.local_selected = None;
+                self.local_status = None;
+            }
+            Err(e) => {
+                self.local_status = Some((format!("无法读取本地目录：{e}"), false));
+            }
+        }
+    }
+
+    /// 当前选中的本地条目。
+    fn selected_local(&self) -> Option<&LocalEntry> {
+        let selected = self.local_selected.as_ref()?;
+        self.local_entries.iter().find(|e| &e.path == selected)
+    }
+
+    /// 设置本地栏状态消息。
+    fn set_local_status(&mut self, text: impl Into<String>, ok: bool) {
+        self.local_status = Some((text.into(), ok));
+    }
+
+    /// 应用一次目录列表响应，重置选择与确认状态。
+    fn apply_listing(&mut self, resp: DirResponse) {
+        self.path = resp.path.clone();
+        if !resp.home.is_empty() {
+            self.home = resp.home;
+        }
+        self.parent = resp.parent;
+        self.entries = resp.entries;
+        self.path_input = self.path.clone();
+        self.selected = None;
+        self.confirm_delete = false;
+        self.new_folder = false;
+        self.rename = false;
+        self.rename_name.clear();
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, ok: bool) {
+        self.status = Some((text.into(), ok));
+    }
+
+    /// 根据“显示隐藏文件”开关过滤后的条目。
+    fn visible_entries(&self) -> impl Iterator<Item = &DirEntryInfo> {
+        self.entries
+            .iter()
+            .filter(move |e| self.show_hidden || !e.hidden)
+    }
+
+    fn selected_entry(&self) -> Option<&DirEntryInfo> {
+        let selected = self.selected.as_deref()?;
+        self.entries.iter().find(|e| e.path == selected)
+    }
+}
+
+/// 文件管理器窗口内产生的操作（绘制结束后统一执行，避免借用冲突）。
+enum FmAction {
+    Back,
+    Up,
+    Home,
+    Refresh,
+    Go(String),
+    CreateDir,
+    AskRename,
+    ConfirmRename,
+    AskDelete,
+    ConfirmDelete,
+    Cancel,
+    Download(String, bool),
+    LocalGo(PathBuf),
+    LocalUp,
+    LocalHome,
+    LocalRefresh,
+    LocalUpload,
+    LocalPickFiles,
+    LocalPickFolder,
+}
+
+/// 一次远程控制会话的界面状态。
+pub struct SessionView {
+    session: ClientSession,
+    info: SessionInfo,
+    pipeline: FramePipeline,
+    texture: Option<TextureHandle>,
+    /// 当前显示的画面尺寸（远端屏幕像素）
+    texture_size: (u32, u32),
+    error: Option<String>,
+    stats: SessionStats,
+    /// 剪贴板双向同步开关
+    clipboard_sync: bool,
+    local_clipboard: Box<dyn ClipboardAccess>,
+    /// 上次观察到的本机剪贴板序列号
+    last_clip_seq: u32,
+    /// 最近一次已同步的文本（避免两端来回回写）
+    last_synced_clip: Option<String>,
+    /// 最近一次已同步的图片签名
+    last_synced_image: Option<u64>,
+    /// 最近一次已同步的富文本签名（HTML / RTF / 回退文本）
+    last_synced_rich: Option<u64>,
+    /// 最近一次已同步到剪贴板的文件列表签名
+    last_synced_files: Option<String>,
+    last_clip_poll: Instant,
+    /// 最近一次收到远端剪贴板的时刻（用于短暂提示）
+    clipboard_flash: Option<Instant>,
+    /// 当前在远端处于按下状态的鼠标按键
+    held_buttons: HashSet<MouseButton>,
+    /// 当前在远端处于按下状态的键盘按键（保证按下与抬起成对发送）
+    pressed_keys: HashMap<egui::Key, KeyCode>,
+    /// 最近一次同步给远端的修饰键状态
+    modifiers: ModState,
+    /// Win 键粘滞开关（开启后在修饰键事件里始终带 meta=true）
+    meta_sticky: bool,
+    /// 键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
+    keyboard_mode: KeyboardMode,
+    /// 最近一次发送给远端的鼠标坐标（远端像素）
+    last_mouse: Option<(i32, i32)>,
+    /// 是否处于全屏显示
+    fullscreen: bool,
+    /// 是否请求开启隐私屏（以被控端回发确认的实际状态为准）
+    privacy_requested: bool,
+    /// 是否同时锁定被控端本机键鼠
+    privacy_lock_input: bool,
+    /// 被控端回发：本机键鼠是否实际已锁定
+    privacy_input_locked: bool,
+    /// 被控端回发的隐私屏说明
+    privacy_message: Option<String>,
+    /// 被控端显示器列表
+    displays: Vec<DisplayInfo>,
+    /// 当前采集的显示器序号
+    current_display: u32,
+    /// 当前画质参数
+    fps: u8,
+    quality: u8,
+    scale: u8,
+    /// 画质预设匹配序号
+    preset: usize,
+    /// 自适应画质（根据延迟/帧率自动微调 JPEG 质量）
+    adaptive: bool,
+    last_adaptive: Instant,
+    /// 是否展开画质微调面板
+    quality_panel: bool,
+    /// 远端剪贴板文件批次
+    remote_clipboard: Option<RemoteClipboardState>,
+    /// 正在下载并准备写入本机剪贴板的传输编号
+    pending_clipboard_dl: HashSet<u32>,
+    /// 已完成等待写入本机剪贴板的本地路径
+    pending_clipboard_paths: Vec<PathBuf>,
+    /// 是否展开“下载远端文件”面板
+    download_panel: bool,
+    /// “下载远端文件”输入的远端绝对路径
+    download_path: String,
+    /// 正在/最近发送或下载的文件传输进度
+    transfers: Vec<TransferRow>,
+    /// 工具条上的短暂提示（文案 + 到期时间）
+    notice: Option<(String, Instant)>,
+    /// 独立远程文件管理器窗口状态（关闭时为 None）
+    file_manager: Option<RemoteFileManager>,
+    /// 只读模式：开启后仅观看，不向被控端发送任何键鼠/文本输入（参照 RustDesk Read-only）
+    read_only: bool,
+    /// 文字聊天窗口是否打开
+    chat_open: bool,
+    /// 聊天输入框内容
+    chat_input: String,
+    /// 聊天记录
+    chat_log: Vec<ChatLine>,
+    /// 聊天窗口关闭时收到的未读消息数
+    chat_unread: usize,
+    /// 端口转发窗口是否打开
+    port_forward_open: bool,
+    /// 端口转发输入的远端目标地址（`主机:端口`）
+    port_forward_target: String,
+    /// 端口转发输入的本地监听端口（留空自动选择）
+    port_forward_local_port: String,
+    /// 当前生效的本地端口转发
+    port_forward_bindings: Vec<PortForwardBinding>,
+    /// 端口转发错误提示
+    port_forward_error: Option<String>,
+}
+
+impl SessionView {
+    /// 基于已连接的会话创建视图，并启动帧解码线程。
+    pub fn new(
+        session: ClientSession,
+        ctx: &egui::Context,
+        keyboard_mode: KeyboardMode,
+        privacy_lock_input: bool,
+    ) -> Self {
+        let info = session.info().clone();
+        let local_clipboard = create_clipboard();
+        let last_clip_seq = local_clipboard.sequence_number();
+        let mut displays = info.displays.clone();
+        if displays.is_empty() {
+            displays.push(DisplayInfo {
+                index: info.display_index,
+                name: "显示器 1".to_string(),
+                width: info.screen_width,
+                height: info.screen_height,
+                origin_x: 0,
+                origin_y: 0,
+                primary: true,
+            });
+        }
+        // 下拉框末尾追加“全部显示器”合并视图（被控端按虚拟桌面坐标拼接）
+        if let Some(merged) = merged_display_info(&displays) {
+            displays.push(merged);
+        }
+        let fps = info.fps.clamp(1, 60);
+        let quality = info.quality.clamp(10, 95);
+        let current_display = info.display_index;
+        Self {
+            session,
+            info,
+            pipeline: FramePipeline::start(ctx.clone()),
+            texture: None,
+            texture_size: (0, 0),
+            error: None,
+            stats: SessionStats::new(Instant::now()),
+            clipboard_sync: true,
+            local_clipboard,
+            last_clip_seq,
+            last_synced_clip: None,
+            last_synced_image: None,
+            last_synced_rich: None,
+            last_synced_files: None,
+            last_clip_poll: Instant::now(),
+            clipboard_flash: None,
+            held_buttons: HashSet::new(),
+            pressed_keys: HashMap::new(),
+            modifiers: ModState::default(),
+            meta_sticky: false,
+            keyboard_mode,
+            last_mouse: None,
+            fullscreen: false,
+            privacy_requested: false,
+            privacy_lock_input,
+            privacy_input_locked: false,
+            privacy_message: None,
+            current_display,
+            displays,
+            fps,
+            quality,
+            scale: 100,
+            preset: preset_index(fps, quality, 100),
+            adaptive: false,
+            last_adaptive: Instant::now(),
+            quality_panel: false,
+            remote_clipboard: None,
+            pending_clipboard_dl: HashSet::new(),
+            pending_clipboard_paths: Vec::new(),
+            download_panel: false,
+            download_path: String::new(),
+            transfers: Vec::new(),
+            notice: None,
+            file_manager: None,
+            read_only: false,
+            chat_open: false,
+            chat_input: String::new(),
+            chat_log: Vec::new(),
+            chat_unread: 0,
+            port_forward_open: false,
+            port_forward_target: String::new(),
+            port_forward_local_port: String::new(),
+            port_forward_bindings: Vec::new(),
+            port_forward_error: None,
+        }
+    }
+
+    /// 在工具条上显示一条短暂提示（4 秒后自动消失）。
+    pub(super) fn set_notice(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    /// 取走会话异常结束原因（若已断开则返回 `Some`）。
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    /// 被控端主机名（用于顶部导航显示“正在控制 XXX”）。
+    pub fn host_name(&self) -> &str {
+        &self.info.hostname
+    }
+
+    /// 后台轮询：消费会话事件、刷新纹理、结算统计、同步剪贴板、自适应画质。
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        // 1. 消费会话事件
+        loop {
+            match self.session.events().try_recv() {
+                Ok(ClientEvent::Frame(frame)) => {
+                    self.stats.on_frame(frame.jpeg.len() as u64);
+                    self.pipeline.submit(frame);
+                }
+                Ok(ClientEvent::Chat(text)) => {
+                    self.chat_log.push(ChatLine {
+                        mine: false,
+                        text: text.clone(),
+                    });
+                    if self.chat_log.len() > 500 {
+                        self.chat_log.drain(..self.chat_log.len() - 500);
+                    }
+                    if self.chat_open {
+                        self.chat_unread = 0;
+                    } else {
+                        self.chat_unread += 1;
+                    }
+                    self.set_notice("收到被控端发来的聊天消息");
+                }
+                Ok(ClientEvent::Clipboard(text)) => {
+                    if self.clipboard_sync {
+                        let ok = self.local_clipboard.set_text(&text);
+                        if ok {
+                            self.last_clip_seq = self.local_clipboard.sequence_number();
+                        }
+                        self.last_synced_clip = Some(text);
+                        self.last_synced_files = None;
+                        self.last_synced_image = None;
+                        self.last_synced_rich = None;
+                        self.clipboard_flash = Some(Instant::now());
+                    }
+                }
+                Ok(ClientEvent::ClipboardRich {
+                    html,
+                    rtf,
+                    text,
+                    svg,
+                    excel_xml,
+                }) => {
+                    if self.clipboard_sync {
+                        let ok = self.local_clipboard.set_rich_ext(
+                            html.as_deref(),
+                            rtf.as_deref(),
+                            text.as_deref(),
+                            svg.as_deref(),
+                            excel_xml.as_deref(),
+                        );
+                        if ok {
+                            self.last_clip_seq = self.local_clipboard.sequence_number();
+                        }
+                        self.last_synced_rich = Some(rich_signature(
+                            html.as_deref(),
+                            rtf.as_deref(),
+                            text.as_deref(),
+                            svg.as_deref(),
+                            excel_xml.as_deref(),
+                        ));
+                        self.last_synced_clip = text;
+                        self.last_synced_files = None;
+                        self.last_synced_image = None;
+                        self.record_clipboard_seq();
+                        self.clipboard_flash = Some(Instant::now());
+                        self.set_notice(if svg.is_some() {
+                            "已同步被控端剪贴板矢量图（SVG）"
+                        } else if excel_xml.is_some() {
+                            "已同步被控端剪贴板表格（Excel XML）"
+                        } else if html.is_some() {
+                            "已同步被控端剪贴板富文本（HTML）"
+                        } else {
+                            "已同步被控端剪贴板富文本（RTF）"
+                        });
+                    }
+                }
+                Ok(ClientEvent::ClipboardImage { width, height, png }) => {
+                    if self.clipboard_sync {
+                        let ok = self.local_clipboard.set_image_png(&png);
+                        if ok {
+                            self.last_clip_seq = self.local_clipboard.sequence_number();
+                        }
+                        self.last_synced_image = Some(image_signature(&png));
+                        self.last_synced_clip = None;
+                        self.last_synced_files = None;
+                        self.last_synced_rich = None;
+                        self.record_clipboard_seq();
+                        self.clipboard_flash = Some(Instant::now());
+                        self.set_notice(format!("已同步被控端剪贴板图片（{width}×{height}）"));
+                    }
+                }
+                Ok(ClientEvent::RemoteClipboardFiles { batch, files }) => {
+                    if files.is_empty() {
+                        self.remote_clipboard = None;
+                    } else {
+                        let n = files.len();
+                        self.remote_clipboard = Some(RemoteClipboardState { batch, files });
+                        self.set_notice(format!(
+                            "被控端剪贴板有 {n} 个文件，点击“下载远端剪贴板文件”保存并写入本机剪贴板"
+                        ));
+                    }
+                }
+                Ok(ClientEvent::PrivacyState {
+                    enabled,
+                    input_locked,
+                    message,
+                }) => {
+                    let requested = self.privacy_requested;
+                    self.privacy_requested = enabled;
+                    self.privacy_input_locked = input_locked;
+                    self.privacy_message = if message.trim().is_empty() {
+                        None
+                    } else {
+                        Some(message.clone())
+                    };
+                    if enabled {
+                        if input_locked {
+                            self.set_notice(
+                                "已开启隐私屏并锁定被控端本机键鼠（被控端按 Ctrl+P 可解除）",
+                            );
+                        } else {
+                            self.set_notice("已开启隐私屏：被控端本地屏幕已遮蔽");
+                        }
+                    } else if requested {
+                        self.set_notice(if message.is_empty() {
+                            "被控端不支持隐私屏（需要 Windows 10 2004 及以上）".to_string()
+                        } else {
+                            format!("隐私屏未开启：{message}")
+                        });
+                    } else {
+                        self.set_notice("已关闭隐私屏");
+                    }
+                }
+                Ok(ClientEvent::Privacy(actual)) => {
+                    // 兼容旧事件：以被控端回发的实际状态为准
+                    self.privacy_requested = actual;
+                    if !actual {
+                        self.privacy_input_locked = false;
+                    }
+                }
+                Ok(ClientEvent::Display(info)) => {
+                    self.current_display = info.index;
+                    if let Some(existing) = self.displays.iter_mut().find(|d| d.index == info.index)
+                    {
+                        *existing = info.clone();
+                    } else {
+                        self.displays.push(info.clone());
+                        self.displays
+                            .sort_by_key(|d| (d.index, d.origin_x, d.origin_y));
+                    }
+                    // 切换显示器后旧画面尺寸不再适用，等待新显示器的首帧
+                    self.texture = None;
+                    self.texture_size = (0, 0);
+                    self.last_mouse = None;
+                    self.set_notice(format!("已切换显示器：{}", display_label(&info)));
+                }
+                Ok(ClientEvent::FileTransfer(update)) => {
+                    if update.finished {
+                        match (update.ok, update.direction) {
+                            (true, TransferDirection::Upload) => log::info!(
+                                "文件已发送到被控端：{} -> {}",
+                                update.name,
+                                update.remote_path.as_deref().unwrap_or("?")
+                            ),
+                            (true, TransferDirection::Download) => log::info!(
+                                "已下载远端文件：{} -> {}",
+                                update.name,
+                                update
+                                    .local_path
+                                    .as_deref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "?".to_string())
+                            ),
+                            (false, _) => log::warn!(
+                                "文件传输失败：{}（{}）",
+                                update.name,
+                                update.error.as_deref().unwrap_or("未知错误")
+                            ),
+                        }
+                    }
+                    // 远端剪贴板文件下载完成后统一写入本机剪贴板
+                    if update.finished
+                        && update.direction == TransferDirection::Download
+                        && self.pending_clipboard_dl.remove(&update.id)
+                    {
+                        if update.ok {
+                            if let Some(p) = &update.local_path {
+                                self.pending_clipboard_paths.push(p.clone());
+                            }
+                        }
+                        if self.pending_clipboard_dl.is_empty()
+                            && !self.pending_clipboard_paths.is_empty()
+                        {
+                            let paths = std::mem::take(&mut self.pending_clipboard_paths);
+                            if self.local_clipboard.set_files(&paths) {
+                                self.record_clipboard_seq();
+                                self.last_synced_files = Some(files_signature(&paths));
+                                self.last_synced_clip = None;
+                                self.last_synced_image = None;
+                                self.last_synced_rich = None;
+                            }
+                            self.set_notice(format!(
+                                "已从远端剪贴板保存 {} 个文件到本机并写入剪贴板",
+                                paths.len()
+                            ));
+                        }
+                    }
+                    let now_row = Instant::now();
+                    if let Some(row) = self.transfers.iter_mut().find(|r| r.update.id == update.id)
+                    {
+                        let finished = update.finished;
+                        row.update = update;
+                        if finished && row.done_at.is_none() {
+                            row.done_at = Some(now_row);
+                        }
+                    } else {
+                        let done_at = if update.finished { Some(now_row) } else { None };
+                        self.transfers.push(TransferRow { update, done_at });
+                    }
+                }
+                Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
+                Ok(ClientEvent::Disconnected(reason)) => {
+                    if self.error.is_none() {
+                        self.error = Some(reason);
+                    }
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.error.is_none() && !self.session.is_connected() {
+                        self.error = Some("连接已断开".to_string());
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 2. 取最新解码帧并上传纹理
+        if let Some(decoded) = self.pipeline.take_latest() {
+            self.texture_size = (decoded.width, decoded.height);
+            match &mut self.texture {
+                Some(tex) => tex.set(decoded.image, TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ctx.load_texture(
+                        "restdesk-remote-frame",
+                        decoded.image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+
+        // 3. 统计刷新；清理已结束并超过保留时长的文件传输行
+        let now = Instant::now();
+        self.stats.tick(now);
+        self.transfers.retain(|row| {
+            row.done_at.map_or(true, |t| {
+                now.saturating_duration_since(t) < TRANSFER_ROW_LINGER
+            })
+        });
+
+        // 4. 自适应画质：延迟偏高或帧率明显偏低时降低 JPEG 质量，网络良好时逐步恢复
+        if self.adaptive
+            && now.saturating_duration_since(self.last_adaptive) >= Duration::from_secs(3)
+        {
+            self.last_adaptive = now;
+            let slow = self.stats.latency_ms > 150
+                || (self.stats.fps > 0.0 && self.stats.fps < self.fps as f32 * 0.5);
+            let good = self.stats.latency_ms > 0 && self.stats.latency_ms < 60;
+            let old = self.quality;
+            if slow && self.quality > 30 {
+                self.quality = self.quality.saturating_sub(5).max(30);
+            } else if good && self.quality < 92 {
+                self.quality = (self.quality + 5).min(92);
+            }
+            if self.quality != old {
+                self.preset = preset_index(self.fps, self.quality, self.scale);
+                let _ = self
+                    .session
+                    .send_quality(self.fps, self.quality, self.scale);
+            }
+        }
+
+        // 5. 本机剪贴板变化 -> 发送到被控端（400ms 防抖；优先文件列表，其次图片，最后文本）
+        if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
+            self.last_clip_poll = now;
+            let seq = self.local_clipboard.sequence_number();
+            if self.clipboard_sync {
+                if seq != self.last_clip_seq {
+                    self.last_clip_seq = seq;
+                    self.sync_local_clipboard();
+                }
+            } else {
+                // 关闭同步期间只跟随序列号，避免重新开启时误发旧内容
+                self.last_clip_seq = seq;
+            }
+        }
+
+        // 6. 画面静止时也保持定时重绘（刷新统计、自适应画质与剪贴板轮询）
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests;

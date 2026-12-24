@@ -1,0 +1,271 @@
+use super::*;
+
+impl RustDeskLocalApp {
+    /// 检查后台连接线程的结果。
+    pub(super) fn drain_connect_result(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.connecting else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(Ok(session)) => {
+                let info = session.info().clone();
+                let encrypted = session.is_encrypted();
+                let addr = pending.addr.clone();
+                log::info!(
+                    "已连接到 {}（{}）@ {}×{}，加密={}",
+                    info.hostname,
+                    info.device_id,
+                    info.screen_width,
+                    info.screen_height,
+                    if encrypted { "开" } else { "关" }
+                );
+                // 写入最近连接并持久化
+                self.cfg
+                    .record_recent(&addr, &info.hostname, Self::now_ms());
+                // 保存本次新授予的受信任设备令牌（30 天免 2FA）
+                if let Some(grant) = session.trust_grant().cloned() {
+                    if !info.device_id.is_empty() {
+                        let now = Self::now_secs();
+                        self.cfg.trust_tokens.retain(|_, g| g.expires_at > now);
+                        self.cfg.trust_tokens.insert(info.device_id.clone(), grant);
+                    }
+                }
+                if let Err(e) = self.cfg.save(&self.cfg_path) {
+                    log::warn!("保存最近连接失败: {e}");
+                }
+                self.connecting = None;
+                self.connect_dialog = None;
+                self.session = Some(SessionView::new(
+                    session,
+                    ctx,
+                    self.cfg.keyboard_mode,
+                    self.cfg.privacy_lock_input,
+                ));
+            }
+            Ok(Err(e)) => {
+                log::warn!("连接失败: {e}");
+                self.connecting = None;
+                let msg = e.zh_message();
+                if let Some(dialog) = &mut self.connect_dialog {
+                    dialog.busy = false;
+                    if matches!(
+                        e,
+                        ConnectError::Auth(AuthFail::TotpRequired | AuthFail::BadTotp)
+                    ) {
+                        dialog.totp_required = true;
+                    }
+                    dialog.error = Some(msg);
+                } else {
+                    self.push_toast(msg, true);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.connecting = None;
+                if let Some(dialog) = &mut self.connect_dialog {
+                    dialog.busy = false;
+                    dialog.error = Some("连接线程异常退出".to_string());
+                }
+            }
+        }
+    }
+
+    /// 提交连接对话框：解析地址并在后台线程连接（避免阻塞界面）。
+    pub(super) fn submit_connect(&mut self, dialog: &mut ConnectDialog) {
+        let addr_text = dialog.addr.trim();
+        if addr_text.is_empty() {
+            dialog.error = Some("请输入被控端地址（例如 192.168.1.20:21118）".to_string());
+            return;
+        }
+        let addr = match parse_target(addr_text, DEFAULT_CONTROL_PORT) {
+            Ok(a) => a,
+            Err(msg) => {
+                dialog.error = Some(msg);
+                return;
+            }
+        };
+        // 严禁本机连本机：拒绝回环地址与本机任一网卡地址
+        let local_ips = discovery::local_ipv4_addresses();
+        if let Err(msg) = validate_target_not_self(addr, &local_ips) {
+            dialog.error = Some(msg);
+            return;
+        }
+        let password = dialog.password.trim().to_string();
+        let totp_code = dialog.totp_code.trim().to_string();
+        // 被控端可设置为“点击同意”模式，此时无需输入密码，留空即可
+        let client_name = format!("{} (RustDeskLocal)", self.hostname);
+        let encryption = dialog.encryption;
+        let client_device_id = self.cfg.device_id.clone();
+        let now = Self::now_secs();
+        let trust_tokens = self
+            .cfg
+            .trust_tokens
+            .iter()
+            .filter(|(_, g)| g.expires_at > now)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let remember_device = dialog.remember_device;
+        let addr_text = addr.to_string();
+        let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
+        let spawned = std::thread::Builder::new()
+            .name("restdesk-app-connect".to_string())
+            .spawn(move || {
+                let mut opts = ConnectOptions::new(addr, password, client_name);
+                opts.encryption = encryption;
+                opts.totp_code = totp_code;
+                opts.client_device_id = client_device_id;
+                opts.trust_tokens = trust_tokens;
+                opts.remember_device = remember_device;
+                let result = ClientSession::connect(opts);
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                log::info!("正在连接 {addr} …");
+                self.connecting = Some(PendingConnect {
+                    rx,
+                    addr: addr_text,
+                });
+                dialog.busy = true;
+                dialog.error = None;
+            }
+            Err(e) => {
+                dialog.error = Some(format!("无法创建连接线程: {e}"));
+            }
+        }
+    }
+
+    /// 为某台设备打开连接对话框。
+    pub(super) fn open_connect_dialog(&mut self, title: String, addr: String) {
+        self.connect_dialog = Some(ConnectDialog {
+            title,
+            addr,
+            password: String::new(),
+            totp_code: String::new(),
+            totp_required: false,
+            remember_device: true,
+            encryption: self.cfg.encryption_mode,
+            error: None,
+            busy: false,
+        });
+    }
+
+    /// 连接对话框（模态窗口）。
+    pub(super) fn show_connect_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.connect_dialog.take() else {
+            return;
+        };
+        // 0 = 保持打开，1 = 取消关闭，2 = 提交连接
+        let mut outcome = 0u8;
+        let modal = egui::Modal::new(Id::unique("restdesk-connect-dialog")).show(ctx, |ui| {
+            ui.set_min_width(430.0);
+            ui.heading("连接到远程设备");
+            ui.add_space(6.0);
+            ui.label(theme::muted(format!("目标：{}", dialog.title)));
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("设备地址").size(13.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.addr)
+                    .hint_text("IP:端口")
+                    .desired_width(f32::INFINITY)
+                    .interactive(!dialog.busy),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("访问密码").size(13.0));
+                theme::help_icon(
+                    ui,
+                    "输入被控端的一次性密码或永久密码；被控端设为“点击同意”时可留空。",
+                );
+            });
+            let pwd_edit = ui.add(
+                egui::TextEdit::singleline(&mut dialog.password)
+                    .password(true)
+                    .hint_text("密码")
+                    .desired_width(f32::INFINITY)
+                    .interactive(!dialog.busy),
+            );
+            let enter_pressed = !dialog.busy
+                && pwd_edit.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if dialog.totp_required {
+                ui.add_space(4.0);
+                ui.label(RichText::new("双重认证验证码").size(13.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut dialog.totp_code)
+                        .hint_text("6 位动态验证码")
+                        .desired_width(f32::INFINITY)
+                        .interactive(!dialog.busy),
+                );
+                ui.add_space(4.0);
+                ui.add_enabled(
+                    !dialog.busy,
+                    egui::Checkbox::new(&mut dialog.remember_device, "记住此设备（30 天）"),
+                );
+            }
+            let enter_pressed = enter_pressed
+                || (!dialog.busy
+                    && dialog.totp_required
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("传输加密").size(13.0));
+                theme::help_icon(
+                    ui,
+                    "任一方“强制”且另一方“关闭”时拒绝连接，其余情况按优先加密处理。",
+                );
+            });
+            ui.add_enabled_ui(!dialog.busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Off, "关闭");
+                    ui.radio_value(
+                        &mut dialog.encryption,
+                        EncryptionMode::Preferred,
+                        "优先加密",
+                    );
+                    ui.radio_value(&mut dialog.encryption, EncryptionMode::Required, "强制加密");
+                });
+            });
+
+            if let Some(err) = &dialog.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("× {err}")).color(colors::DANGER));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dialog.busy {
+                        ui.label(theme::muted("正在连接…"));
+                        ui.add(egui::Spinner::new());
+                    } else {
+                        if ui.add(theme::primary_button("连接")).clicked() || enter_pressed {
+                            outcome = 2;
+                        }
+                        if ui.button("取消").clicked() {
+                            outcome = 1;
+                        }
+                    }
+                });
+            });
+        });
+        // 点击遮罩或按 Esc 关闭（连接进行中时不响应）
+        if modal.should_close() && !dialog.busy {
+            outcome = 1;
+        }
+
+        match outcome {
+            1 => {
+                // 用户取消：关闭对话框
+            }
+            2 => {
+                self.submit_connect(&mut dialog);
+                self.connect_dialog = Some(dialog);
+            }
+            _ => {
+                self.connect_dialog = Some(dialog);
+            }
+        }
+    }
+}

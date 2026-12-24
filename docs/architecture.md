@@ -220,8 +220,11 @@
 | `infra/file_dialog.rs` | Windows 多选文件对话框 `pick_files()`（`GetOpenFileNameW` + `OFN_ALLOWMULTISELECT|OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_HIDEREADONLY`，32K 宽字符缓冲）；解析逻辑为纯函数 `parse_open_file_buffer`，非 Windows 返回空 |
 | `selftest.rs` | 自检：`SystemBackend` + 端口 0 的 `HostService` + `127.0.0.1` 回环 `ClientSession`，收帧解码并保存前 3 帧，不注入输入、不发剪贴板 |
 | `ui/theme.rs` | 深色主题配色、中文字体加载（msyh/simhei/simsun/Noto/文泉驿/PingFang 依次探测，找不到时仍可运行）、卡片/按钮等公共样式函数 |
-| `ui/session_view.rs` | 远程会话视图：坐标映射、倍率适配、输入转发、修饰键同步、剪贴板同步（文本 + 文件列表 + 富文本/SVG/Excel XML）、文件发送（按钮/拖入）、传输进度、隐私屏开关、统计（fps/kbps/延迟）、全屏切换、远端截图另存为 PNG |
-| `app.rs` | `RustDeskLocalApp`：侧边栏（本机 / 局域网设备 / 收藏 / 最近连接 / 设置）、待审批卡片（接受/拒绝）、双密码展示、会话权限实时复选框、安全与访问控制设置卡、IP 规则解析（`parse_rule_text`）、UAC 提权重启按钮、连接对话框（支持点击同意模式留空密码）、后台连接线程、Toast、被控端与发现服务的生命周期管理、发现开关即时启停、`validate_target_not_self` 禁连本机 |
+| `ui/session_view/mod.rs` | 会话视图结构、坐标映射/签名/显示器标签等辅助函数、画质预设、统计与核心轮询 `poll`；画面渲染、文件管理器、文件传输、剪贴板同步与聊天/端口转发等按职责拆分为同目录子模块 |
+| `ui/session_view/view.rs` | 远程会话界面渲染 `show`：画面、工具栏、输入转发、修饰键与只读/隐私屏等交互 |
+| `ui/session_view/file_manager.rs`、`file_manager_ui.rs` | 远程文件管理器状态操作（列目录、新建/删除/重命名、上传下载）与本地/远端双栏窗口 |
+| `ui/session_view/file_transfer.rs`、`clipboard.rs`、`controls.rs` | 文件发送/下载与截图保存、剪贴板双向同步、聊天/端口转发/显示器/画质/隐私屏/全屏与键鼠释放控制 |
+| `app/mod.rs`、`util.rs`、`lifecycle.rs`、`connect.rs`、`pages_local.rs`、`pages_settings.rs` | `RustDeskLocalApp` 入口与结构定义、纯函数辅助（`parse_target`/`parse_rule_text`/`validate_target_not_self` 等）、被控端与发现服务生命周期/更新/托盘设置、后台连接与对话框、本机与设备/收藏/最近页面、设置页 |
 
 ### 6.2 线程模型
 
@@ -243,7 +246,7 @@ GUI 主线程（eframe/egui 事件循环）
   └─ 发现线程（restdesk-transport discovery，单 socket 收发；关闭自动发现时停止并丢弃句柄）
 ```
 
-### 6.3 会话视图关键逻辑（ui/session_view.rs）
+### 6.3 会话视图关键逻辑（ui/session_view/）
 
 - **坐标映射**：`fit_rect` 按远端宽高比在中央画布内等比缩放居中；`map_pos_to_remote` 把窗口像素坐标映射到远端像素，发送前 `clamp_remote_pos` 夹紧到 `[0, w-1] × [0, h-1]`。
 - **输入**：鼠标移动发 `MouseMove`；按键按下/抬起维护 `held_buttons` 集合，避免重复按下与漏抬起；抬起时用夹紧后的坐标；滚轮根据 `MouseWheelUnit::{Line,Point,Page}` 换算为 WHEEL_DELTA 的倍数（`wheel_to_delta`）。

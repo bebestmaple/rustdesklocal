@@ -1,0 +1,409 @@
+use super::*;
+
+impl RustDeskLocalApp {
+    /// “设置”页：端口、帧率、质量、密码、加密、系统集成与防火墙命令。
+    pub(super) fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("设置");
+            ui.add_space(6.0);
+
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("服务与画质").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "一次性密码为 6/8/10 位数字，使用后自动轮换；永久密码为 6-64 个字符，使用 Windows DPAPI 加密保存。优先加密：双方支持时启用 ChaCha20-Poly1305；一方强制、另一方关闭时拒绝连接。控制端口需重启后生效。",
+                    );
+                });
+                ui.add_space(6.0);
+                egui::Grid::new("restdesk-settings-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("控制端口（TCP）");
+                        ui.add(egui::TextEdit::singleline(&mut self.settings_port).desired_width(120.0));
+                        ui.end_row();
+
+                        ui.label("默认帧率上限");
+                        ui.add(egui::Slider::new(&mut self.settings_fps, 5..=30).suffix(" fps"));
+                        ui.end_row();
+
+                        ui.label("默认画面质量");
+                        ui.add(egui::Slider::new(&mut self.settings_quality, 30..=95));
+                        ui.end_row();
+
+                        ui.label("传输加密");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.settings_encryption, EncryptionMode::Off, "关闭（明文）");
+                            ui.radio_value(&mut self.settings_encryption, EncryptionMode::Preferred, "优先加密（推荐）");
+                            ui.radio_value(&mut self.settings_encryption, EncryptionMode::Required, "强制加密");
+                        });
+                        ui.end_row();
+
+                        ui.label("远程会话默认选项");
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut self.settings_privacy_lock, "开启隐私屏时锁定被控端本机键鼠（Ctrl+P 解除）");
+                            ui.horizontal(|ui| {
+                                ui.label("键盘模式");
+                                egui::ComboBox::from_id_salt("restdesk-settings-kb-mode")
+                                    .selected_text(self.settings_keyboard_mode.zh_name())
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for mode in KeyboardMode::ALL {
+                                            ui.selectable_value(
+                                                &mut self.settings_keyboard_mode,
+                                                mode,
+                                                mode.zh_name(),
+                                            );
+                                        }
+                                    });
+                                theme::help_icon(
+                                    ui,
+                                    "1:1 传输：按被控端键盘布局映射物理键位；翻译模式：主控端直接发送 Unicode 字符；传统模式：发送虚拟键码。",
+                                );
+                            });
+                            ui.checkbox(&mut self.settings_keep_awake_outgoing, "传出会话期间保持屏幕常亮");
+                            ui.checkbox(&mut self.settings_keep_awake_incoming, "传入会话期间保持屏幕常亮");
+                        });
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary_button("保存并应用")).clicked() {
+                        self.apply_settings();
+                    }
+                    if let Some((msg, is_err)) = &self.settings_message {
+                        ui.label(
+                            RichText::new(msg.clone()).color(if *is_err {
+                                colors::DANGER
+                            } else {
+                                colors::SUCCESS
+                            }),
+                        );
+                    }
+                });
+            });
+
+            // ---- 自动更新（参照 RustDesk 的自动更新） ----
+            ui.add_space(14.0);
+            let current_version = env!("CARGO_PKG_VERSION").to_string();
+            let update_available_label = self
+                .available_update
+                .as_ref()
+                .map(|i| format!("发现新版本 {}", i.tag))
+                .unwrap_or_default();
+            let has_update = self.available_update.is_some();
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("更新").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "从 GitHub Releases 检查最新版本，下载后校验 SHA256 再替换当前程序并重新启动。",
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(format!("当前版本 v{current_version}"));
+                    ui.checkbox(&mut self.settings_auto_update, "启动时自动检查更新");
+                    if ui
+                        .add_enabled(!self.update_busy, egui::Button::new("检查更新"))
+                        .clicked()
+                    {
+                        self.start_update_check();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.update_busy && has_update,
+                            egui::Button::new("下载并安装"),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_download();
+                    }
+                    if has_update {
+                        ui.label(RichText::new(update_available_label).color(colors::PRIMARY));
+                    }
+                });
+                if let Some((msg, ok)) = &self.update_status {
+                    ui.label(
+                        RichText::new(msg.clone()).color(if *ok {
+                            colors::SUCCESS
+                        } else {
+                            colors::DANGER
+                        }),
+                    );
+                }
+            });
+
+            // ---- 安全与访问控制（参照 RustDesk 的密码验证/审批/IP 黑白名单/权限） ----
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("安全与访问控制").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "一次性密码在成功建立会话后自动轮换；永久密码以 DPAPI 密文保存。IP 规则支持 IPv4/IPv6 单地址、CIDR 网段与 IPv4 通配符（如 192.168.1.*），黑名单优先于白名单。",
+                    );
+                });
+                ui.add_space(6.0);
+                let mut remove_trusted: Option<usize> = None;
+                egui::Grid::new("restdesk-security-grid")
+                    .num_columns(2)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("一次性密码长度");
+                        ui.horizontal(|ui| {
+                            for len in [6u8, 8, 10] {
+                                ui.radio_value(
+                                    &mut self.settings_one_time_len,
+                                    len,
+                                    format!("{len} 位"),
+                                );
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("密码验证方式");
+                        ui.vertical(|ui| {
+                            ui.radio_value(
+                                &mut self.settings_verification,
+                                VerificationMethod::OneTime,
+                                "仅一次性密码",
+                            );
+                            ui.radio_value(
+                                &mut self.settings_verification,
+                                VerificationMethod::Permanent,
+                                "仅永久密码",
+                            );
+                            ui.radio_value(
+                                &mut self.settings_verification,
+                                VerificationMethod::Both,
+                                "一次性密码或永久密码均可（推荐）",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("永久密码");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_fixed_pwd)
+                                    .password(true)
+                                    .hint_text("留空表示不设置；6-64 个字符")
+                                    .desired_width(260.0),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("双重认证 (2FA)");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.settings_totp_enabled, "启用");
+                                if ui.button("重新生成密钥").clicked() {
+                                    self.settings_totp_secret =
+                                        restdesk_protocol::totp::generate_secret();
+                                    self.settings_totp_enabled = true;
+                                }
+                                theme::help_icon(
+                                    ui,
+                                    "启用后主控端连接需额外输入身份验证器中的 6 位动态验证码（TOTP）。",
+                                );
+                            });
+                            if self.settings_totp_enabled {
+                                if self.settings_totp_secret.trim().is_empty() {
+                                    self.settings_totp_secret =
+                                        restdesk_protocol::totp::generate_secret();
+                                }
+                                ui.monospace(&self.settings_totp_secret);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("受信任设备");
+                        ui.vertical(|ui| {
+                            if self.cfg.trusted_clients.is_empty() {
+                                ui.label(theme::muted("无"));
+                            } else {
+                                let now = Self::now_secs();
+                                for (i, c) in self.cfg.trusted_clients.iter().enumerate() {
+                                    let name = if c.name.trim().is_empty() {
+                                        c.device_id.as_str()
+                                    } else {
+                                        c.name.as_str()
+                                    };
+                                    let rem = c.expires_at.saturating_sub(now);
+                                    let days = rem.div_ceil(86400);
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{name}（剩余 {days} 天）"));
+                                        if ui.small_button("移除").clicked() {
+                                            remove_trusted = Some(i);
+                                        }
+                                    });
+                                }
+                            }
+                            theme::help_icon(
+                                ui,
+                                "通过双重认证并勾选“记住此设备”的主控端，30 天内连接无需再次输入验证码。",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("连接审批方式");
+                        ui.vertical(|ui| {
+                            ui.radio_value(
+                                &mut self.settings_approval,
+                                ApprovalMode::Password,
+                                "密码验证（验证通过即连接）",
+                            );
+                            ui.radio_value(
+                                &mut self.settings_approval,
+                                ApprovalMode::Click,
+                                "点击同意（无需密码，本机页确认请求）",
+                            );
+                            ui.radio_value(
+                                &mut self.settings_approval,
+                                ApprovalMode::Both,
+                                "密码 + 点击同意（两者都通过才连接）",
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("新会话默认权限");
+                        ui.vertical(|ui| {
+                            for kind in PermissionKind::ALL {
+                                let mut enabled = self.settings_permissions.get(kind);
+                                if ui.checkbox(&mut enabled, kind.zh_name()).changed() {
+                                    self.settings_permissions.set(kind, enabled);
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("IP 白名单");
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.settings_ip_whitelist)
+                                    .hint_text("每行一条，留空表示不限制；如 192.168.1.0/24 或 192.168.2.*")
+                                    .desired_rows(2)
+                                    .desired_width(360.0),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("IP 黑名单");
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.settings_ip_blacklist)
+                                    .hint_text("每行一条，优先于白名单；如 192.168.1.99")
+                                    .desired_rows(2)
+                                    .desired_width(360.0),
+                            );
+                        });
+                        ui.end_row();
+                    });
+                if let Some(i) = remove_trusted {
+                    if i < self.cfg.trusted_clients.len() {
+                        self.cfg.trusted_clients.remove(i);
+                        self.cfg.trusted_clients.retain(|c| c.expires_at > Self::now_secs());
+                        if let Some(h) = &self.host {
+                            h.state().set_trusted_clients(self.cfg.trusted_clients.clone());
+                        }
+                        match self.cfg.save(&self.cfg_path) {
+                            Ok(()) => {
+                                self.settings_message =
+                                    Some(("已移除受信任设备".to_string(), false))
+                            }
+                            Err(e) => {
+                                self.settings_message =
+                                    Some((format!("保存配置失败: {e}"), true))
+                            }
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                if ui.add(theme::primary_button("保存并应用安全设置")).clicked() {
+                    self.apply_settings();
+                }
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("文件位置").strong().size(15.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("配置文件："));
+                    ui.monospace(self.cfg_path.display().to_string());
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("日志文件："));
+                    ui.monospace(crate::config::log_dir().join("restdesk.log").display().to_string());
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted("文件接收目录："));
+                    ui.monospace(restdesk_platform::system::default_receive_dir().display().to_string());
+                });
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("系统集成与后台运行").strong().size(15.0));
+                    theme::help_icon(ui, "托盘右键可显示主界面或退出；修改后点击上方“保存并应用”。");
+                });
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘");
+                ui.checkbox(&mut self.settings_start_minimized, "启动后隐藏到系统托盘");
+                ui.checkbox(&mut self.settings_autostart, "开机自动启动");
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Windows 防火墙放行").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "其它电脑无法发现本机或连接超时时，需放行 UDP 21117（发现）与 TCP 21118（控制）；一键放行需要管理员权限。",
+                    );
+                    if ui.button("以管理员身份重启（UAC 提权）").clicked() {
+                        match system_integration::restart_elevated() {
+                            Ok(()) => {
+                                self.quitting = true;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                self.settings_message = Some((format!("提权失败：{e}"), true));
+                                self.push_toast("未获得管理员权限", true);
+                            }
+                        }
+                    }
+                    if ui.button("一键放行（需管理员权限）").clicked() {
+                        match system_integration::apply_firewall_rules(self.cfg.discovery_port, self.cfg.control_port) {
+                            Ok(()) => {
+                                self.settings_message = Some(("已添加 Windows 防火墙入站放行规则".to_string(), false));
+                                self.push_toast("防火墙规则已添加", false);
+                            }
+                            Err(e) => {
+                                self.settings_message = Some((format!("一键放行失败：{e}"), true));
+                                self.push_toast("防火墙放行失败（请以管理员身份运行 RustDeskLocal）", true);
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                for cmd in firewall_commands(self.cfg.discovery_port, self.cfg.control_port) {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&cmd).monospace().size(12.0)));
+                        if ui.small_button("复制").clicked() {
+                            self.copy_text(&cmd, "命令已复制到剪贴板");
+                        }
+                    });
+                }
+            });
+        });
+    }
+}

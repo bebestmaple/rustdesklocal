@@ -189,12 +189,12 @@ RustDeskLocal --help / -h                  打印帮助
 │   └── restdesk-app/          桌面 GUI（eframe/egui）
 │       └── src/
 │           ├── main.rs        程序入口与命令行解析
-│           ├── app.rs         主应用状态与页面
 │           ├── config.rs      应用配置
 │           ├── selftest.rs    程序自检
+│           ├── app/           主应用（状态与入口、生命周期、连接流程、页面、纯函数辅助）
 │           ├── infra/         基础设施（日志、密钥保护、系统集成、自动更新、原生对话框、按键映射）
 │           ├── session/       会话帧解码管线与端口转发
-│           └── ui/            主题与会话视图
+│           └── ui/            主题与会话视图（session_view/ 按渲染、文件管理、文件传输、剪贴板与控制窗口拆分）
 ├── docs/architecture.md       架构设计文档
 ├── scripts/                   本地/CI 打包与 Release 发布脚本
 ├── .editorconfig              编辑器编码与缩进规范
