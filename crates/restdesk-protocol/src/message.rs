@@ -647,6 +647,8 @@ pub enum DirOp {
     CreateDir,
     /// 删除文件或目录（`path` 为完整目标路径）
     Delete,
+    /// 重命名文件或目录（`path` 为原完整路径，`target` 为新名称，不含路径分隔符）
+    Rename,
 }
 
 /// 客户端 -> 服务端：文件管理器请求。
@@ -657,6 +659,9 @@ pub struct DirRequest {
     pub op: DirOp,
     #[serde(default)]
     pub path: String,
+    /// 附加参数：重命名操作为新名称（不含路径）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
 }
 
 impl DirRequest {
@@ -666,6 +671,22 @@ impl DirRequest {
             id,
             op,
             path: path.into(),
+            target: String::new(),
+        }
+    }
+
+    /// 构造带附加参数的请求（如重命名的新名称）。
+    pub fn with_target(
+        id: u32,
+        op: DirOp,
+        path: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            op,
+            path: path.into(),
+            target: target.into(),
         }
     }
 }
@@ -907,6 +928,9 @@ pub struct FileOffer {
     /// 文件指纹（大小+修改时间+路径哈希），用于断点续传时确认是同一文件
     #[serde(default)]
     pub fingerprint: String,
+    /// 目标目录（文件管理器上传时指定被控端的当前目录；为空表示被控端默认接收目录）
+    #[serde(default)]
+    pub dest_dir: String,
 }
 
 impl FileOffer {
@@ -920,6 +944,7 @@ impl FileOffer {
             relative_path: String::new(),
             is_dir: false,
             fingerprint: String::new(),
+            dest_dir: String::new(),
         }
     }
 
@@ -1390,6 +1415,7 @@ mod tests {
             relative_path: "报告/年度报告.docx".into(),
             is_dir: false,
             fingerprint: "abc123".into(),
+            dest_dir: r"D:\接收".into(),
         };
         let json = String::from_utf8(encode_json(&offer).unwrap()).unwrap();
         assert!(json.contains("\"to_clipboard\":true"));

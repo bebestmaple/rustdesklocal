@@ -792,7 +792,12 @@ pub fn handle_connection(
                         } else {
                             Some(offer.fingerprint.as_str())
                         };
-                        let accept = match file_rx.offer_resumable(
+                        let accept = match file_rx.offer_resumable_in(
+                            if offer.dest_dir.trim().is_empty() {
+                                None
+                            } else {
+                                Some(offer.dest_dir.as_str())
+                            },
                             offer.id,
                             &offer.name,
                             offer.size,

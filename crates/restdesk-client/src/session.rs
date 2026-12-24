@@ -317,6 +317,8 @@ struct FileJob {
     relative_path: String,
     is_dir: bool,
     fingerprint: String,
+    /// 上传目标目录（空串表示被控端默认接收目录）
+    dest_dir: String,
 }
 
 /// 主控端收到的事件。
@@ -643,8 +645,27 @@ impl ClientSession {
     /// - `to_clipboard = true` 时，全部条目成功后会通知被控端把这些文件放入其剪贴板，
     ///   被控端在资源管理器中按 `Ctrl+V` 即可粘贴（即“复制文件 → 远程粘贴”）。
     pub fn send_files(&self, paths: &[PathBuf], to_clipboard: bool) -> Result<Vec<u32>, String> {
+        self.send_files_to(paths, "", to_clipboard)
+    }
+
+    /// 与 [`Self::send_files`] 相同，但把文件/目录上传到被控端的指定绝对目录（文件管理器使用）。
+    ///
+    /// `dest_dir` 为空串时保存到被控端默认接收目录。
+    pub fn send_files_to(
+        &self,
+        paths: &[PathBuf],
+        dest_dir: &str,
+        to_clipboard: bool,
+    ) -> Result<Vec<u32>, String> {
         if paths.is_empty() {
             return Err("没有要发送的文件".to_string());
+        }
+        let dest_dir = dest_dir.trim();
+        if !dest_dir.is_empty() {
+            let p = Path::new(dest_dir);
+            if !p.is_absolute() {
+                return Err("上传目标目录必须为绝对路径".to_string());
+            }
         }
         // 先展开并校验全部文件/目录，任何一项不合法都不启动发送
         let mut jobs: Vec<FileJob> = Vec::new();
@@ -659,6 +680,9 @@ impl ClientSession {
         }
         if jobs.is_empty() {
             return Err("没有要发送的文件".to_string());
+        }
+        for job in &mut jobs {
+            job.dest_dir = dest_dir.to_string();
         }
         let ids: Vec<u32> = jobs.iter().map(|j| j.id).collect();
 
@@ -767,10 +791,24 @@ impl ClientSession {
 
     /// 向被控端发送文件管理器请求并等待对应响应。
     fn dir_request(&self, op: DirOp, path: &str) -> Result<DirResponse, String> {
+        self.dir_request_with_target(op, path, "")
+    }
+
+    /// 向被控端发送带附加参数的文件管理器请求（重命名使用）。
+    fn dir_request_with_target(
+        &self,
+        op: DirOp,
+        path: &str,
+        target: &str,
+    ) -> Result<DirResponse, String> {
         let id = self.next_dir_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         lock_dir_waiters(&self.dir_waiters).insert(id, tx);
-        let req = DirRequest::new(id, op, path);
+        let req = if target.is_empty() {
+            DirRequest::new(id, op, path)
+        } else {
+            DirRequest::with_target(id, op, path, target)
+        };
         let payload = match encode_json(&req) {
             Ok(p) => p,
             Err(e) => {
@@ -816,6 +854,18 @@ impl ClientSession {
             return Err("目标路径不能为空".to_string());
         }
         self.dir_request(DirOp::Delete, path)
+    }
+
+    /// 重命名被控端文件或目录（`new_name` 仅为新名称，不含路径）。
+    pub fn rename_remote_path(&self, path: &str, new_name: &str) -> Result<DirResponse, String> {
+        if path.trim().is_empty() {
+            return Err("目标路径不能为空".to_string());
+        }
+        let name = new_name.trim();
+        if name.is_empty() {
+            return Err("新名称不能为空".to_string());
+        }
+        self.dir_request_with_target(DirOp::Rename, path, name)
     }
 
     /// 主动断开连接（发送 Bye、关闭套接字并等待读线程退出），幂等。
@@ -960,6 +1010,7 @@ fn expand_send_path(
             relative_path: relative_path.to_string(),
             is_dir: true,
             fingerprint: String::new(),
+            dest_dir: String::new(),
         });
         let mut entries: Vec<_> = fs::read_dir(path)
             .map_err(|e| format!("无法读取目录 {}: {e}", path.display()))?
@@ -986,6 +1037,7 @@ fn expand_send_path(
             relative_path: relative_path.to_string(),
             is_dir: false,
             fingerprint: file_fingerprint(path, meta.len()),
+            dest_dir: String::new(),
         });
         Ok(())
     } else {
@@ -1084,6 +1136,7 @@ fn send_one_file(
         relative_path: job.relative_path.clone(),
         is_dir: job.is_dir,
         fingerprint: job.fingerprint.clone(),
+        dest_dir: job.dest_dir.clone(),
     };
     let payload = encode_json(&offer).map_err(|e| (0, format!("编码文件信息失败: {e}")))?;
     write_locked(writer, FrameKind::FileOffer, &payload)

@@ -171,6 +171,27 @@ pub fn delete_path(target: &Path) -> Result<(), String> {
     }
 }
 
+/// 重命名文件或目录（仅允许修改同一父目录下的名称，拒绝覆盖已存在目标）。
+pub fn rename_path(source: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "拒绝重命名根目录".to_string())?;
+    if !source.exists() {
+        return Err("目标不存在或无法访问".to_string());
+    }
+    validate_new_name(new_name)?;
+    let target = parent.join(new_name);
+    if target == source {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(format!("同名文件或文件夹已存在：{new_name}"));
+    }
+    fs::rename(source, &target).map_err(|e| format!("重命名失败：{e}"))?;
+    Ok(target)
+}
+
 /// 在给定主目录下处理一次文件管理器请求。
 pub fn handle_request_with_home(req: &DirRequest, home: &Path) -> DirResponse {
     let home_text = display_path(home);
@@ -226,6 +247,19 @@ pub fn handle_request_with_home(req: &DirRequest, home: &Path) -> DirResponse {
                 return DirResponse::failure(req.id, e);
             }
             resp.path = display_path(&target);
+        }
+        DirOp::Rename => {
+            let source = match require_absolute(&req.path) {
+                Ok(p) => p,
+                Err(e) => return DirResponse::failure(req.id, e),
+            };
+            match rename_path(&source, req.target.trim()) {
+                Ok(target) => {
+                    resp.path = display_path(&target);
+                    resp.parent = target.parent().map(display_path);
+                }
+                Err(e) => return DirResponse::failure(req.id, e),
+            }
         }
     }
     resp

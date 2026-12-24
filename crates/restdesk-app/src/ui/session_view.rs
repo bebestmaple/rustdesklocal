@@ -330,6 +330,9 @@ struct RemoteFileManager {
     new_folder_name: String,
     /// 是否已进入删除确认状态
     confirm_delete: bool,
+    /// 是否正在输入重命名后的新名称
+    rename: bool,
+    rename_name: String,
     /// 地址栏输入内容
     path_input: String,
     /// 状态栏消息（文案，是否成功）
@@ -349,6 +352,8 @@ impl RemoteFileManager {
             new_folder: false,
             new_folder_name: String::new(),
             confirm_delete: false,
+            rename: false,
+            rename_name: String::new(),
             path_input: String::new(),
             status: None,
         };
@@ -368,6 +373,8 @@ impl RemoteFileManager {
         self.selected = None;
         self.confirm_delete = false;
         self.new_folder = false;
+        self.rename = false;
+        self.rename_name.clear();
     }
 
     fn set_status(&mut self, text: impl Into<String>, ok: bool) {
@@ -395,10 +402,12 @@ enum FmAction {
     Refresh,
     Go(String),
     CreateDir,
+    AskRename,
+    ConfirmRename,
     AskDelete,
     ConfirmDelete,
     Cancel,
-    Download(String),
+    Download(String, bool),
     SendLocal,
 }
 
@@ -1045,6 +1054,48 @@ impl SessionView {
         }
     }
 
+    /// 重命名当前选中的远端条目。
+    fn fm_rename_selected(&mut self, new_name: &str) {
+        let Some((path, old_name, current)) = self.file_manager.as_ref().and_then(|f| {
+            f.selected_entry()
+                .map(|e| (e.path.clone(), e.name.clone(), f.path.clone()))
+        }) else {
+            return;
+        };
+        let name = new_name.trim().to_string();
+        if name.is_empty() {
+            if let Some(fm) = self.file_manager.as_mut() {
+                fm.set_status("请输入新名称", false);
+            }
+            return;
+        }
+        if name == old_name {
+            if let Some(fm) = self.file_manager.as_mut() {
+                fm.rename = false;
+                fm.rename_name.clear();
+            }
+            return;
+        }
+        match self.session.rename_remote_path(&path, &name) {
+            Ok(resp) => {
+                log::info!("已将远端条目重命名：{path} -> {name}");
+                self.fm_refresh_to(&current);
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.rename = false;
+                    fm.rename_name.clear();
+                    fm.selected = Some(resp.path);
+                    fm.set_status(format!("已重命名为：{name}"), true);
+                }
+            }
+            Err(e) => {
+                log::warn!("重命名远端条目失败: {e}");
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("重命名失败：{e}"), false);
+                }
+            }
+        }
+    }
+
     /// 删除当前选中的远端文件或目录（界面已完成二次确认）。
     fn fm_delete_selected(&mut self) {
         let Some((path, name, current)) = self.file_manager.as_ref().and_then(|f| {
@@ -1080,15 +1131,110 @@ impl SessionView {
         }
     }
 
-    /// 从文件管理器选择本地文件发送到被控端（沿用现有接收目录上传流程）。
+    /// 从文件管理器下载选中的远端目录到本机接收目录（保留目录结构）。
+    ///
+    /// 先递归列出远端目录，再逐个文件发起下载；限制目录数与文件数，避免误选超大目录卡住界面。
+    fn fm_download_dir(&mut self, path: &str) {
+        const MAX_DIRS: usize = 64;
+        const MAX_FILES: usize = 300;
+        let root_name = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(restdesk_protocol::filename::sanitize_file_name)
+            .unwrap_or_else(|| "remote_dir".to_string());
+        let save_root = restdesk_platform::system::default_receive_dir().join(root_name);
+        let mut stack = vec![(path.to_string(), save_root.clone())];
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        let mut dirs = 0usize;
+        let mut error: Option<String> = None;
+        while let Some((remote, local)) = stack.pop() {
+            if dirs >= MAX_DIRS || files.len() >= MAX_FILES {
+                error = Some(format!(
+                    "目录过大，已限制为最多 {MAX_DIRS} 个目录 / {MAX_FILES} 个文件"
+                ));
+                break;
+            }
+            dirs += 1;
+            let resp = match self.session.list_remote_dir(&remote) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    error = Some(format!("列出目录失败：{e}"));
+                    break;
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&local) {
+                error = Some(format!("创建本机目录失败：{e}"));
+                break;
+            }
+            for entry in resp.entries {
+                let Some(safe_name) = restdesk_protocol::filename::sanitize_file_name(&entry.name)
+                else {
+                    continue;
+                };
+                let child_local = local.join(safe_name);
+                if entry.is_dir {
+                    stack.push((entry.path, child_local));
+                } else if files.len() < MAX_FILES {
+                    files.push((entry.path, local.clone()));
+                } else {
+                    error = Some(format!(
+                        "文件数量超过上限 {MAX_FILES}，仅下载前 {MAX_FILES} 个文件"
+                    ));
+                    break;
+                }
+            }
+        }
+        let mut started = 0usize;
+        let mut failed = 0usize;
+        for (remote, local_dir) in &files {
+            match self
+                .session
+                .pull_remote_file(0, 0, Some(remote.clone()), local_dir, false)
+            {
+                Ok(_) => started += 1,
+                Err(e) => {
+                    log::warn!("下载目录内文件失败 {remote}: {e}");
+                    failed += 1;
+                }
+            }
+        }
+        let msg = match (&error, failed) {
+            (Some(err), _) => format!("已开始下载 {started} 个文件（{err}）"),
+            (None, 0) => format!("已开始下载 {started} 个文件到 {}", save_root.display()),
+            (None, _) => format!("已开始下载 {started} 个文件，{failed} 个提交失败"),
+        };
+        self.set_notice(msg.clone());
+        if let Some(fm) = self.file_manager.as_mut() {
+            fm.set_status(msg, failed == 0 && error.is_none());
+        }
+    }
+
+    /// 从文件管理器选择本地文件上传到被控端当前所在目录。
     fn fm_send_local(&mut self) {
+        let Some(current) = self.file_manager.as_ref().map(|f| f.path.clone()) else {
+            return;
+        };
         let paths = file_dialog::pick_files();
         if paths.is_empty() {
             return;
         }
-        self.start_send_files(&paths);
-        if let Some(fm) = self.file_manager.as_mut() {
-            fm.set_status("已提交发送（保存到被控端接收目录）", true);
+        match self.session.send_files_to(&paths, &current, false) {
+            Ok(ids) => {
+                log::info!(
+                    "开始上传 {} 个条目到被控端目录 {current}（传输编号 {:?}）",
+                    ids.len(),
+                    ids
+                );
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("已上传 {} 个条目到当前目录", ids.len()), true);
+                }
+            }
+            Err(e) => {
+                log::warn!("上传文件到远端目录失败: {e}");
+                if let Some(fm) = self.file_manager.as_mut() {
+                    fm.set_status(format!("上传失败：{e}"), false);
+                }
+            }
         }
     }
 
@@ -1149,11 +1295,19 @@ impl SessionView {
                         fm.new_folder = !fm.new_folder;
                         fm.new_folder_name.clear();
                         fm.confirm_delete = false;
+                        fm.rename = false;
                     }
                     let selected = fm.selected_entry().map(|e| (e.path.clone(), e.is_dir));
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("重命名"))
+                        .clicked()
+                    {
+                        actions.push(FmAction::AskRename);
+                    }
                     if !fm.confirm_delete {
                         if ui
                             .add_enabled(selected.is_some(), egui::Button::new("删除"))
+                            .on_hover_text("删除选中的文件或文件夹")
                             .clicked()
                         {
                             actions.push(FmAction::AskDelete);
@@ -1172,19 +1326,18 @@ impl SessionView {
                             actions.push(FmAction::Cancel);
                         }
                     }
-                    let can_download = selected.as_ref().map(|(_, dir)| !*dir).unwrap_or(false);
                     if ui
-                        .add_enabled(can_download, egui::Button::new("下载选中文件"))
+                        .add_enabled(selected.is_some(), egui::Button::new("下载"))
                         .on_hover_text("保存到本机接收目录")
                         .clicked()
                     {
-                        if let Some((path, _)) = selected {
-                            actions.push(FmAction::Download(path));
+                        if let Some((path, is_dir)) = selected {
+                            actions.push(FmAction::Download(path, is_dir));
                         }
                     }
                     if ui
-                        .button("发送本地文件…")
-                        .on_hover_text("发送到被控端接收目录")
+                        .button("上传文件…")
+                        .on_hover_text("上传到当前远端目录")
                         .clicked()
                     {
                         actions.push(FmAction::SendLocal);
@@ -1192,6 +1345,24 @@ impl SessionView {
                     ui.separator();
                     ui.checkbox(&mut fm.show_hidden, "显示隐藏文件");
                 });
+
+                // 重命名输入行
+                if fm.rename {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted("新名称"));
+                        let name_edit = ui.add(
+                            egui::TextEdit::singleline(&mut fm.rename_name).desired_width(220.0),
+                        );
+                        let enter =
+                            name_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.add(theme::primary_button("重命名")).clicked() || enter {
+                            actions.push(FmAction::ConfirmRename);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(FmAction::Cancel);
+                        }
+                    });
+                }
 
                 // 删除二次确认提示
                 if fm.confirm_delete {
@@ -1282,6 +1453,7 @@ impl SessionView {
                                     if resp.clicked() {
                                         fm.selected = Some(entry.path.clone());
                                         fm.confirm_delete = false;
+                                        fm.rename = false;
                                     }
                                     if resp.double_clicked() && entry.is_dir {
                                         actions.push(FmAction::Go(entry.path.clone()));
@@ -1323,10 +1495,31 @@ impl SessionView {
                         .unwrap_or_default();
                     self.fm_create_dir(&name);
                 }
+                FmAction::AskRename => {
+                    if let Some(fm) = self.file_manager.as_mut() {
+                        if let Some(entry_name) =
+                            fm.selected_entry().map(|entry| entry.name.clone())
+                        {
+                            fm.rename = true;
+                            fm.rename_name = entry_name;
+                            fm.confirm_delete = false;
+                            fm.new_folder = false;
+                        }
+                    }
+                }
+                FmAction::ConfirmRename => {
+                    let name = self
+                        .file_manager
+                        .as_ref()
+                        .map(|f| f.rename_name.clone())
+                        .unwrap_or_default();
+                    self.fm_rename_selected(&name);
+                }
                 FmAction::AskDelete => {
                     if let Some(fm) = self.file_manager.as_mut() {
                         fm.confirm_delete = true;
                         fm.new_folder = false;
+                        fm.rename = false;
                     }
                 }
                 FmAction::ConfirmDelete => self.fm_delete_selected(),
@@ -1335,9 +1528,17 @@ impl SessionView {
                         fm.confirm_delete = false;
                         fm.new_folder = false;
                         fm.new_folder_name.clear();
+                        fm.rename = false;
+                        fm.rename_name.clear();
                     }
                 }
-                FmAction::Download(path) => self.fm_download(&path),
+                FmAction::Download(path, is_dir) => {
+                    if is_dir {
+                        self.fm_download_dir(&path);
+                    } else {
+                        self.fm_download(&path);
+                    }
+                }
                 FmAction::SendLocal => self.fm_send_local(),
             }
         }

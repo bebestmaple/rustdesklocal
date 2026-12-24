@@ -1440,15 +1440,36 @@ fn 文件管理器可列目录新建删除并受文件传输权限限制() {
     // 重复创建失败
     assert!(session.create_remote_dir(&sub.to_string_lossy()).is_err());
 
+    // 重命名文件与目录，拒绝覆盖已有条目与非法名称
+    session
+        .rename_remote_path(&tmp.path().join("a.txt").to_string_lossy(), "b.txt")
+        .expect("重命名文件应成功");
+    assert!(!tmp.path().join("a.txt").exists());
+    assert!(tmp.path().join("b.txt").is_file());
+    assert!(
+        session
+            .rename_remote_path(&tmp.path().join("b.txt").to_string_lossy(), "docs")
+            .is_err()
+    );
+    assert!(
+        session
+            .rename_remote_path(&tmp.path().join("b.txt").to_string_lossy(), "bad/name")
+            .is_err()
+    );
+    session
+        .rename_remote_path(&tmp.path().join("docs").to_string_lossy(), "papers")
+        .expect("重命名目录应成功");
+    assert!(tmp.path().join("papers").is_dir());
+
     // 删除文件与递归删除目录
     session
-        .delete_remote_path(&tmp.path().join("a.txt").to_string_lossy())
+        .delete_remote_path(&tmp.path().join("b.txt").to_string_lossy())
         .expect("删除文件应成功");
-    assert!(!tmp.path().join("a.txt").exists());
+    assert!(!tmp.path().join("b.txt").exists());
     session
-        .delete_remote_path(&tmp.path().join("docs").to_string_lossy())
+        .delete_remote_path(&tmp.path().join("papers").to_string_lossy())
         .expect("删除目录应成功");
-    assert!(!tmp.path().join("docs").exists());
+    assert!(!tmp.path().join("papers").exists());
 
     // 相对路径被拒绝
     assert!(session.list_remote_dir("relative").is_err());
@@ -1507,6 +1528,52 @@ fn 文字聊天双向收发并校验空消息() {
             .iter()
             .any(|e| !e.from_controller && e.text == "收到，主控端")
     }));
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 上传文件到指定远端目录并保存到当前目录() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let tmp = TempDir::new("upload-dest");
+    let dest = tmp.path().join("目标目录");
+    std::fs::create_dir(&dest).unwrap();
+    let local = TempDir::new("upload-src");
+    let src = local.path().join("报告.txt");
+    std::fs::write(&src, b"upload to current dir").unwrap();
+
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let ids = session
+        .send_files_to(&[src.clone()], &dest.to_string_lossy(), false)
+        .expect("提交上传应成功");
+    assert_eq!(ids.len(), 1);
+    let expected = dest.join("报告.txt");
+    assert!(
+        wait_until(Duration::from_secs(5), || expected.is_file()),
+        "文件应上传到指定远端目录"
+    );
+    assert_eq!(std::fs::read(&expected).unwrap(), b"upload to current dir");
+    // 默认接收目录不应出现该文件
+    assert!(!state.receive_dir().join("报告.txt").exists());
+
+    // 目标目录不存在时被控端拒绝接收
+    let missing = tmp.path().join("不存在");
+    let _ = session
+        .send_files_to(&[src.clone()], &missing.to_string_lossy(), false)
+        .unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(ev, ClientEvent::FileTransfer(u) if u.finished && !u.ok)
+        })
+        .is_some(),
+        "不存在的目标目录应返回失败事件"
+    );
+
+    // 相对目标目录在客户端直接拒绝
+    assert!(session.send_files_to(&[src], "relative", false).is_err());
 
     session.close();
     host.stop();

@@ -65,14 +65,14 @@ impl FileReceiver {
     }
 
     /// 计算相对路径对应的目标路径（拒绝非法相对路径）。
-    fn target_for(&self, name: &str, relative_path: &str) -> Result<PathBuf, String> {
+    fn target_for(&self, base: &Path, name: &str, relative_path: &str) -> Result<PathBuf, String> {
         let rel = if relative_path.trim().is_empty() {
             let clean = sanitize_file_name(name).ok_or_else(|| "文件名无效".to_string())?;
             PathBuf::from(clean)
         } else {
             sanitize_relative_path(relative_path).ok_or_else(|| "文件名无效".to_string())?
         };
-        Ok(self.dir.join(rel))
+        Ok(base.join(rel))
     }
 
     /// 处理旧的 `FileOffer`（不支持相对路径/目录/续传）：成功返回 `Ok(())`。
@@ -104,10 +104,52 @@ impl FileReceiver {
         fingerprint: Option<&str>,
         offset: u64,
     ) -> Result<u64, String> {
+        self.offer_resumable_in(
+            None,
+            id,
+            name,
+            size,
+            to_clipboard,
+            relative_path,
+            is_dir,
+            fingerprint,
+            offset,
+        )
+    }
+
+    /// 与 [`Self::offer_resumable`] 相同，但允许指定目标根目录（文件管理器上传到当前远端目录）。
+    ///
+    /// `base_dir` 为 `None` 或空串时使用默认接收目录；指定时必须为已存在的绝对目录。
+    #[allow(clippy::too_many_arguments)]
+    pub fn offer_resumable_in(
+        &mut self,
+        base_dir: Option<&str>,
+        id: u32,
+        name: &str,
+        size: u64,
+        to_clipboard: bool,
+        relative_path: &str,
+        is_dir: bool,
+        fingerprint: Option<&str>,
+        offset: u64,
+    ) -> Result<u64, String> {
         if self.incoming.is_some() {
             return Err("已有文件正在传输，请稍后再试".into());
         }
-        let target = self.target_for(name, relative_path)?;
+        let base = match base_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => {
+                let path = PathBuf::from(dir);
+                if !path.is_absolute() {
+                    return Err("目标目录必须为绝对路径".into());
+                }
+                if !path.is_dir() {
+                    return Err("目标目录不存在".into());
+                }
+                path
+            }
+            None => self.dir.clone(),
+        };
+        let target = self.target_for(&base, name, relative_path)?;
         if is_dir {
             if target.exists() && !target.is_dir() {
                 return Err("目标路径已存在同名文件".into());
