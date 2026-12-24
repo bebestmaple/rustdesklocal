@@ -62,17 +62,13 @@ pub fn parse_ip_rule(rule: &str) -> Result<IpRule, String> {
         Some((a, p)) => (a.trim(), Some(p.trim())),
         None => (s, None),
     };
-    let addr: IpAddr = addr_text
-        .parse()
-        .map_err(|_| format!("IP 地址无效：{s}"))?;
+    let addr: IpAddr = addr_text.parse().map_err(|_| format!("IP 地址无效：{s}"))?;
     let max_prefix = match addr {
         IpAddr::V4(_) => 32,
         IpAddr::V6(_) => 128,
     };
     let prefix = match prefix_text {
-        Some(p) => p
-            .parse::<u8>()
-            .map_err(|_| format!("CIDR 前缀无效：{s}"))?,
+        Some(p) => p.parse::<u8>().map_err(|_| format!("CIDR 前缀无效：{s}"))?,
         None => max_prefix,
     };
     if prefix > max_prefix {
@@ -227,7 +223,11 @@ mod tests {
         assert!(is_ip_allowed(v4("192.168.2.10"), &[], &black));
         assert!(!is_ip_allowed(v4("192.168.1.50"), &[], &black));
         // 空规则和非法规则不误伤
-        assert!(is_ip_allowed(v4("192.168.2.10"), &["".into()], &["bad".into()]));
+        assert!(is_ip_allowed(
+            v4("192.168.2.10"),
+            &["".into()],
+            &["bad".into()]
+        ));
     }
 
     #[test]

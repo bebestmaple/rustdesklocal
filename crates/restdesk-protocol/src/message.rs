@@ -612,6 +612,29 @@ pub struct ClipboardMsg {
     pub text: String,
 }
 
+/// 会话内文字聊天消息（参照 RustDesk 的 `ChatMessage`，双向同格式）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMsg {
+    pub text: String,
+}
+
+impl ChatMsg {
+    /// 聊天消息最大字符数（防止超长文本占满界面）。
+    pub const MAX_CHARS: usize = 4000;
+
+    /// 清洗并校验聊天文本：去除首尾空白，空文本或超长文本返回错误。
+    pub fn sanitize(text: &str) -> Result<String, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("聊天消息不能为空".to_string());
+        }
+        if trimmed.chars().count() > Self::MAX_CHARS {
+            return Err(format!("聊天消息不能超过 {} 个字符", Self::MAX_CHARS));
+        }
+        Ok(trimmed.to_string())
+    }
+}
+
 /// 独立远程文件管理器支持的操作类型（参照 RustDesk 文件传输界面）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1077,7 +1100,11 @@ mod tests {
             assert_eq!(back, v);
             assert!(!v.zh_name().is_empty());
         }
-        for m in [ApprovalMode::Password, ApprovalMode::Click, ApprovalMode::Both] {
+        for m in [
+            ApprovalMode::Password,
+            ApprovalMode::Click,
+            ApprovalMode::Both,
+        ] {
             let back: ApprovalMode = decode_json(&encode_json(&m).unwrap()).unwrap();
             assert_eq!(back, m);
             assert!(!m.zh_name().is_empty());
@@ -1621,8 +1648,7 @@ mod tests {
             text: Some("你好".into()),
         };
         assert!(!msg.is_empty());
-        let back: ClipboardRichMsg =
-            decode_json(&encode_json(&msg).unwrap()).unwrap();
+        let back: ClipboardRichMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
         assert_eq!(back, msg);
 
         let only_html = ClipboardRichMsg {
@@ -1638,11 +1664,13 @@ mod tests {
         assert_eq!(legacy.html.as_deref(), Some("<p>a</p>"));
         assert!(legacy.rtf.is_none() && legacy.text.is_none());
         assert!(ClipboardRichMsg::default().is_empty());
-        assert!(ClipboardRichMsg {
-            html: Some(String::new()),
-            ..Default::default()
-        }
-        .is_empty());
+        assert!(
+            ClipboardRichMsg {
+                html: Some(String::new()),
+                ..Default::default()
+            }
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1685,6 +1713,24 @@ mod tests {
         assert!(err.entries.is_empty());
         let json = String::from_utf8(encode_json(&err).unwrap()).unwrap();
         assert!(!json.contains("parent"));
-        assert!(decode_json::<DirResponse>(json.as_bytes()).unwrap().error.is_some());
+        assert!(
+            decode_json::<DirResponse>(json.as_bytes())
+                .unwrap()
+                .error
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn 聊天消息报文与文本校验() {
+        let msg = ChatMsg {
+            text: "你好，远端".into(),
+        };
+        let back: ChatMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+        assert_eq!(ChatMsg::sanitize("  hi  ").unwrap(), "hi");
+        assert!(ChatMsg::sanitize("   ").is_err());
+        assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS)).is_ok());
+        assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS + 1)).is_err());
     }
 }

@@ -1,0 +1,97 @@
+name: CI 与发布
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows 构建、测试与打包
+    runs-on: windows-latest
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: 运行全部单元与集成测试
+        run: cargo test --workspace
+
+      - name: 构建 release 可执行文件
+        run: cargo build --release -p restdesk-app --locked
+
+      - name: 打包发行产物
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-{0}" -f $env:GITHUB_SHA.Substring(0, 7) }
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $exe = "target/release/RustDeskLocal.exe"
+          if (-not (Test-Path $exe)) { throw "未找到构建产物 $exe" }
+          $stage = Join-Path $dist "RustDeskLocal-$version-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe (Join-Path $stage "RustDeskLocal.exe")
+          Copy-Item README.md (Join-Path $stage "README.md")
+          $zip = Join-Path $dist "RustDeskLocal-$version-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$zip.sha256" -Value "$hash  $(Split-Path $zip -Leaf)" -Encoding ascii
+          Remove-Item -Recurse -Force $stage
+          Write-Output "打包完成：$zip"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustDeskLocal-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $zip = Get-ChildItem dist -Filter "*.zip" | Select-Object -First 1 -ExpandProperty FullName
+          $sha = "$zip.sha256"
+          $notes = @"
+          RustDeskLocal $tag（Windows x64，仅局域网使用）
+
+          本版本包含：
+          - 实时屏幕与键鼠控制、多显示器与全部显示器合并视图
+          - 随机/永久/混合密码验证、点击审批、会话权限与 IP 黑白名单
+          - 隐私屏、剪贴板文本/富文本/图片/文件双向同步
+          - 文件传输（目录递归、断点续传）与独立远程文件管理器
+          - 文字聊天（双向）与只读模式
+          - 帧级加密、禁止本机连本机、系统托盘/开机自启/防火墙放行
+
+          校验文件：$(Split-Path $sha -Leaf)，请下载后核对 SHA256。
+          "@
+          gh release create $tag $zip $sha --title "RustDeskLocal $tag" --notes $notes --verify-tag

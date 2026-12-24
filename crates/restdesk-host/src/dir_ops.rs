@@ -74,7 +74,8 @@ fn modified_ms(meta: &fs::Metadata) -> u64 {
 
 /// 列出目录内容：文件夹优先，其次按名称忽略大小写排序。
 pub fn list_directory(path: &Path) -> Result<(Option<String>, Vec<DirEntryInfo>), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("无法访问目录 {}：{e}", display_path(path)))?;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("无法访问目录 {}：{e}", display_path(path)))?;
     if !meta.is_dir() {
         return Err(format!("{} 不是目录", display_path(path)));
     }
@@ -85,7 +86,11 @@ pub fn list_directory(path: &Path) -> Result<(Option<String>, Vec<DirEntryInfo>)
         let name = item.file_name().to_string_lossy().to_string();
         // 元数据读取失败时仍展示条目，但大小/时间按 0 处理
         let (is_dir, size, modified) = match fs::metadata(&entry_path) {
-            Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }, modified_ms(&m)),
+            Ok(m) => (
+                m.is_dir(),
+                if m.is_dir() { 0 } else { m.len() },
+                modified_ms(&m),
+            ),
             Err(_) => (item.file_type().map(|t| t.is_dir()).unwrap_or(false), 0, 0),
         };
         entries.push(DirEntryInfo {
@@ -115,7 +120,10 @@ fn validate_new_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." {
         return Err("目录名无效".to_string());
     }
-    if name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c)) {
+    if name
+        .chars()
+        .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+    {
         return Err("目录名包含非法字符".to_string());
     }
     if name.ends_with(' ') || name.ends_with('.') {
@@ -148,8 +156,7 @@ pub fn delete_path(target: &Path) -> Result<(), String> {
     if target.parent().is_none() {
         return Err("拒绝删除根目录".to_string());
     }
-    let meta = fs::symlink_metadata(target)
-        .map_err(|e| format!("目标不存在或无法访问：{e}"))?;
+    let meta = fs::symlink_metadata(target).map_err(|e| format!("目标不存在或无法访问：{e}"))?;
     // 符号链接只删除链接本身，不递归跟随目标
     if meta.file_type().is_symlink() {
         if meta.is_dir() {
@@ -174,16 +181,14 @@ pub fn handle_request_with_home(req: &DirRequest, home: &Path) -> DirResponse {
         ..DirResponse::default()
     };
     match req.op {
-        DirOp::Home => {
-            match list_directory(home) {
-                Ok((parent, entries)) => {
-                    resp.path = home_text;
-                    resp.parent = parent;
-                    resp.entries = entries;
-                }
-                Err(e) => return DirResponse::failure(req.id, e),
+        DirOp::Home => match list_directory(home) {
+            Ok((parent, entries)) => {
+                resp.path = home_text;
+                resp.parent = parent;
+                resp.entries = entries;
             }
-        }
+            Err(e) => return DirResponse::failure(req.id, e),
+        },
         DirOp::List => {
             let target = if req.path.trim().is_empty() {
                 home.to_path_buf()
@@ -236,7 +241,6 @@ pub fn denied_response(id: u32) -> DirResponse {
     DirResponse::failure(id, "被控端未授予文件传输权限")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,7 +279,10 @@ mod tests {
         fs::create_dir(tmp.0.join("Alpha")).unwrap();
         fs::write(tmp.0.join("b.txt"), b"hello").unwrap();
         fs::write(tmp.0.join(".secret"), b"x").unwrap();
-        let resp = handle_request_with_home(&DirRequest::new(1, DirOp::List, tmp.0.to_string_lossy()), &tmp.0);
+        let resp = handle_request_with_home(
+            &DirRequest::new(1, DirOp::List, tmp.0.to_string_lossy()),
+            &tmp.0,
+        );
         assert!(resp.ok, "{:?}", resp.error);
         assert_eq!(resp.home, tmp.0.to_string_lossy());
         let names: Vec<&str> = resp.entries.iter().map(|e| e.name.as_str()).collect();
@@ -284,7 +291,10 @@ mod tests {
         let dir = resp.entries.iter().find(|e| e.name == "Alpha").unwrap();
         assert!(dir.is_dir);
         assert_eq!(dir.size, 0);
-        assert_eq!(resp.parent.as_deref(), Some(tmp.0.parent().unwrap().to_string_lossy().as_ref()));
+        assert_eq!(
+            resp.parent.as_deref(),
+            Some(tmp.0.parent().unwrap().to_string_lossy().as_ref())
+        );
         let file = resp.entries.iter().find(|e| e.name == "b.txt").unwrap();
         assert!(!file.is_dir);
         assert_eq!(file.size, 5);
@@ -321,7 +331,11 @@ mod tests {
             assert!(!r.ok, "应拒绝非法目录名 {bad:?}");
         }
         let missing_parent = handle_request_with_home(
-            &DirRequest::new(5, DirOp::CreateDir, tmp.0.join("no").join("x").to_string_lossy()),
+            &DirRequest::new(
+                5,
+                DirOp::CreateDir,
+                tmp.0.join("no").join("x").to_string_lossy(),
+            ),
             &tmp.0,
         );
         assert!(!missing_parent.ok);
@@ -335,13 +349,22 @@ mod tests {
         let dir = tmp.0.join("sub");
         fs::create_dir_all(dir.join("deep")).unwrap();
         fs::write(dir.join("deep").join("b.txt"), b"y").unwrap();
-        let r = handle_request_with_home(&DirRequest::new(6, DirOp::Delete, file.to_string_lossy()), &tmp.0);
+        let r = handle_request_with_home(
+            &DirRequest::new(6, DirOp::Delete, file.to_string_lossy()),
+            &tmp.0,
+        );
         assert!(r.ok, "{:?}", r.error);
         assert!(!file.exists());
-        let r = handle_request_with_home(&DirRequest::new(7, DirOp::Delete, dir.to_string_lossy()), &tmp.0);
+        let r = handle_request_with_home(
+            &DirRequest::new(7, DirOp::Delete, dir.to_string_lossy()),
+            &tmp.0,
+        );
         assert!(r.ok, "{:?}", r.error);
         assert!(!dir.exists());
-        let missing = handle_request_with_home(&DirRequest::new(8, DirOp::Delete, tmp.0.join("missing").to_string_lossy()), &tmp.0);
+        let missing = handle_request_with_home(
+            &DirRequest::new(8, DirOp::Delete, tmp.0.join("missing").to_string_lossy()),
+            &tmp.0,
+        );
         assert!(!missing.ok);
     }
 
@@ -351,12 +374,18 @@ mod tests {
         let r = handle_request_with_home(&DirRequest::new(9, DirOp::List, "relative/path"), &tmp.0);
         assert!(!r.ok);
         let root = tmp.0.ancestors().last().unwrap();
-        let r = handle_request_with_home(&DirRequest::new(10, DirOp::Delete, root.to_string_lossy()), &tmp.0);
+        let r = handle_request_with_home(
+            &DirRequest::new(10, DirOp::Delete, root.to_string_lossy()),
+            &tmp.0,
+        );
         assert!(!r.ok);
         assert!(r.error.unwrap().contains("根目录"));
         let r = handle_request_with_home(&DirRequest::new(11, DirOp::CreateDir, ""), &tmp.0);
         assert!(!r.ok);
-        let r = handle_request_with_home(&DirRequest::new(12, DirOp::List, tmp.0.join("a.txt").to_string_lossy()), &tmp.0);
+        let r = handle_request_with_home(
+            &DirRequest::new(12, DirOp::List, tmp.0.join("a.txt").to_string_lossy()),
+            &tmp.0,
+        );
         assert!(!r.ok);
         let denied = denied_response(13);
         assert!(!denied.ok);

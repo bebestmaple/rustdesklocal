@@ -87,8 +87,8 @@ fn dpapi_protect(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     // SAFETY: out_blob 由 DPAPI 分配，长度由 cbData 给出。
-    let out = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
-        .to_vec();
+    let out =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
     unsafe {
         LocalFree(out_blob.pbData as *mut core::ffi::c_void);
     }
@@ -134,8 +134,8 @@ fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     // SAFETY: out_blob 由 DPAPI 分配，长度由 cbData 给出。
-    let out = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
-        .to_vec();
+    let out =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
     unsafe {
         LocalFree(out_blob.pbData as *mut core::ffi::c_void);
     }

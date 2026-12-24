@@ -303,6 +303,13 @@ struct RemoteClipboardState {
 // 会话视图
 // ============================================================
 
+/// 会话内文字聊天的一行消息。
+struct ChatLine {
+    /// true 表示本机（主控端）发出
+    mine: bool,
+    text: String,
+}
+
 /// 独立远程文件管理器的界面状态。
 struct RemoteFileManager {
     /// 当前远端目录
@@ -474,6 +481,16 @@ pub struct SessionView {
     notice: Option<(String, Instant)>,
     /// 独立远程文件管理器窗口状态（关闭时为 None）
     file_manager: Option<RemoteFileManager>,
+    /// 只读模式：开启后仅观看，不向被控端发送任何键鼠/文本输入（参照 RustDesk Read-only）
+    read_only: bool,
+    /// 文字聊天窗口是否打开
+    chat_open: bool,
+    /// 聊天输入框内容
+    chat_input: String,
+    /// 聊天记录
+    chat_log: Vec<ChatLine>,
+    /// 聊天窗口关闭时收到的未读消息数
+    chat_unread: usize,
 }
 
 impl SessionView {
@@ -551,6 +568,11 @@ impl SessionView {
             transfers: Vec::new(),
             notice: None,
             file_manager: None,
+            read_only: false,
+            chat_open: false,
+            chat_input: String::new(),
+            chat_log: Vec::new(),
+            chat_unread: 0,
         }
     }
 
@@ -693,10 +715,97 @@ impl SessionView {
         &self.info.hostname
     }
 
-    /// 向被控端发送一个输入事件（发送失败只记录调试日志，由读线程负责上报断线）。
-    fn send(&self, event: InputEvent) {
+    /// 直接向被控端发送一个输入事件（不受只读模式限制，仅用于释放按键等收尾操作）。
+    fn send_raw(&self, event: InputEvent) {
         if let Err(e) = self.session.send_input(&event) {
             log::debug!("发送输入事件失败: {e}");
+        }
+    }
+
+    /// 向被控端发送一个输入事件（只读模式下丢弃；发送失败只记录调试日志）。
+    fn send(&self, event: InputEvent) {
+        if self.read_only {
+            return;
+        }
+        self.send_raw(event);
+    }
+
+    /// 打开文字聊天窗口并清除未读计数。
+    fn open_chat(&mut self) {
+        self.chat_open = true;
+        self.chat_unread = 0;
+    }
+
+    /// 发送聊天输入框中的消息并记录到本地聊天记录。
+    fn send_chat_message(&mut self) {
+        let text = self.chat_input.clone();
+        match self.session.send_chat(&text) {
+            Ok(()) => {
+                let clean = restdesk_protocol::ChatMsg::sanitize(&text).unwrap_or(text);
+                self.chat_log.push(ChatLine {
+                    mine: true,
+                    text: clean,
+                });
+                if self.chat_log.len() > 500 {
+                    self.chat_log.drain(..self.chat_log.len() - 500);
+                }
+                self.chat_input.clear();
+            }
+            Err(e) => self.set_notice(format!("发送聊天消息失败：{e}")),
+        }
+    }
+
+    /// 绘制文字聊天窗口（参照 RustDesk 会话内文字聊天）。
+    fn show_chat_window(&mut self, ctx: &egui::Context) {
+        if !self.chat_open {
+            return;
+        }
+        let mut open = true;
+        let mut send = false;
+        egui::Window::new("文字聊天")
+            .open(&mut open)
+            .default_size([440.0, 420.0])
+            .min_size([320.0, 280.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .max_height(310.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.chat_log.is_empty() {
+                            ui.label(theme::muted("暂无聊天消息，输入内容与被控端操作者交流"));
+                        }
+                        for line in &self.chat_log {
+                            let (who, color) = if line.mine {
+                                ("我", colors::PRIMARY)
+                            } else {
+                                ("对方", colors::SUCCESS)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("{who}：")).strong().color(color));
+                                ui.label(&line.text);
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_input)
+                            .hint_text("输入聊天消息，按 Enter 发送")
+                            .desired_width((ui.available_width() - 70.0).max(160.0)),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add(theme::primary_button("发送")).clicked() || enter {
+                        send = true;
+                    }
+                });
+            });
+        if !open {
+            self.chat_open = false;
+        }
+        if send {
+            self.send_chat_message();
         }
     }
 
@@ -856,7 +965,10 @@ impl SessionView {
 
     /// 后退到历史目录。
     fn fm_back(&mut self) {
-        let Some(target) = self.file_manager.as_ref().and_then(|f| f.history.last().cloned())
+        let Some(target) = self
+            .file_manager
+            .as_ref()
+            .and_then(|f| f.history.last().cloned())
         else {
             return;
         };
@@ -1021,8 +1133,8 @@ impl SessionView {
                             .hint_text("输入被控端绝对路径")
                             .desired_width(360.0),
                     );
-                    let enter = path_edit.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter =
+                        path_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if ui.button("跳转").clicked() || enter {
                         let path = fm.path_input.trim().to_string();
                         if !path.is_empty() && path != fm.path {
@@ -1049,10 +1161,8 @@ impl SessionView {
                     } else {
                         if ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new("确认删除").color(Color32::WHITE),
-                                )
-                                .fill(colors::DANGER),
+                                egui::Button::new(RichText::new("确认删除").color(Color32::WHITE))
+                                    .fill(colors::DANGER),
                             )
                             .clicked()
                         {
@@ -1062,10 +1172,7 @@ impl SessionView {
                             actions.push(FmAction::Cancel);
                         }
                     }
-                    let can_download = selected
-                        .as_ref()
-                        .map(|(_, dir)| !*dir)
-                        .unwrap_or(false);
+                    let can_download = selected.as_ref().map(|(_, dir)| !*dir).unwrap_or(false);
                     if ui
                         .add_enabled(can_download, egui::Button::new("下载选中文件"))
                         .on_hover_text("保存到本机接收目录")
@@ -1091,7 +1198,10 @@ impl SessionView {
                 if fm.confirm_delete {
                     if let Some(entry) = fm.selected_entry() {
                         let warn = if entry.is_dir {
-                            format!("确认递归删除目录“{}”及其全部内容？此操作不可撤销。", entry.name)
+                            format!(
+                                "确认递归删除目录“{}”及其全部内容？此操作不可撤销。",
+                                entry.name
+                            )
                         } else {
                             format!("确认删除文件“{}”？此操作不可撤销。", entry.name)
                         };
@@ -1108,8 +1218,8 @@ impl SessionView {
                                 .hint_text("例如 资料")
                                 .desired_width(220.0),
                         );
-                        let enter = name_edit.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter =
+                            name_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.add(theme::primary_button("创建")).clicked() || enter {
                             actions.push(FmAction::CreateDir);
                         }
@@ -1177,9 +1287,8 @@ impl SessionView {
                                     if resp.double_clicked() && entry.is_dir {
                                         actions.push(FmAction::Go(entry.path.clone()));
                                     }
-                                    let modified = crate::logger::format_file_time_ms(
-                                        entry.modified_ms,
-                                    );
+                                    let modified =
+                                        crate::logger::format_file_time_ms(entry.modified_ms);
                                     ui.label(RichText::new(modified).small());
                                     let size = if entry.is_dir {
                                         "--".to_string()
@@ -1303,6 +1412,21 @@ impl SessionView {
                     self.stats.on_frame(frame.jpeg.len() as u64);
                     self.pipeline.submit(frame);
                 }
+                Ok(ClientEvent::Chat(text)) => {
+                    self.chat_log.push(ChatLine {
+                        mine: false,
+                        text: text.clone(),
+                    });
+                    if self.chat_log.len() > 500 {
+                        self.chat_log.drain(..self.chat_log.len() - 500);
+                    }
+                    if self.chat_open {
+                        self.chat_unread = 0;
+                    } else {
+                        self.chat_unread += 1;
+                    }
+                    self.set_notice("收到被控端发来的聊天消息");
+                }
                 Ok(ClientEvent::Clipboard(text)) => {
                     if self.clipboard_sync {
                         let ok = self.local_clipboard.set_text(&text);
@@ -1326,8 +1450,11 @@ impl SessionView {
                         if ok {
                             self.last_clip_seq = self.local_clipboard.sequence_number();
                         }
-                        self.last_synced_rich =
-                            Some(rich_signature(html.as_deref(), rtf.as_deref(), text.as_deref()));
+                        self.last_synced_rich = Some(rich_signature(
+                            html.as_deref(),
+                            rtf.as_deref(),
+                            text.as_deref(),
+                        ));
                         self.last_synced_clip = text;
                         self.last_synced_files = None;
                         self.last_synced_image = None;
@@ -1602,19 +1729,19 @@ impl SessionView {
         }
         let keys: Vec<KeyCode> = self.pressed_keys.drain().map(|(_, code)| code).collect();
         for code in keys {
-            self.send(InputEvent::Key {
+            self.send_raw(InputEvent::Key {
                 code,
                 pressed: false,
             });
         }
         if self.modifiers != ModState::default() {
-            self.send(ModState::default().to_event());
+            self.send_raw(ModState::default().to_event());
         }
         self.modifiers = ModState::default();
         let (x, y) = self.last_mouse.unwrap_or((0, 0));
         let buttons: Vec<MouseButton> = self.held_buttons.drain().collect();
         for button in buttons {
-            self.send(InputEvent::MouseButton {
+            self.send_raw(InputEvent::MouseButton {
                 button,
                 pressed: false,
                 x,
@@ -1810,6 +1937,28 @@ impl SessionView {
                         .clicked()
                     {
                         toggle_sticky_meta = true;
+                    }
+                    ui.separator();
+                    let ro = ui.checkbox(&mut self.read_only, "只读").on_hover_text(
+                        "参照 RustDesk 只读模式：仅观看画面，不向被控端发送键鼠与文本输入",
+                    );
+                    if ro.changed() {
+                        // 切换模式时释放远端可能残留的按键状态，避免卡键
+                        self.release_all();
+                        self.last_mouse = None;
+                        if self.read_only {
+                            self.set_notice("已进入只读模式：仅观看，不发送键鼠输入");
+                        } else {
+                            self.set_notice("已退出只读模式：可正常控制被控端");
+                        }
+                    }
+                    let chat_label = if self.chat_unread > 0 {
+                        format!("聊天 ({})", self.chat_unread)
+                    } else {
+                        "聊天".to_string()
+                    };
+                    if ui.button(chat_label).clicked() {
+                        self.open_chat();
                     }
                     ui.separator();
                     if ui.button("发送文件").clicked() {
@@ -2194,11 +2343,15 @@ impl SessionView {
                 }
 
                 if has_focus {
-                    let hint = format!(
-                        "已接管键鼠 · 文本直传: {} · Win 键: {} · F11 全屏",
-                        if self.text_input_mode { "开" } else { "关" },
-                        if self.meta_sticky { "粘滞" } else { "关" }
-                    );
+                    let hint = if self.read_only {
+                        "只读模式：仅观看画面，不发送键鼠输入 · F11 全屏".to_string()
+                    } else {
+                        format!(
+                            "已接管键鼠 · 文本直传: {} · Win 键: {} · F11 全屏",
+                            if self.text_input_mode { "开" } else { "关" },
+                            if self.meta_sticky { "粘滞" } else { "关" }
+                        )
+                    };
                     painter.text(
                         Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 12.0),
                         egui::Align2::CENTER_BOTTOM,
@@ -2211,6 +2364,8 @@ impl SessionView {
 
         // 独立远程文件管理器窗口（打开时显示在远程画面之上）
         self.show_file_manager(ui.ctx());
+        // 文字聊天窗口
+        self.show_chat_window(ui.ctx());
 
         action
     }
@@ -2366,7 +2521,10 @@ mod tests {
             base,
             rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"))
         );
-        assert_ne!(base, rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x")));
+        assert_ne!(
+            base,
+            rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x"))
+        );
         assert_ne!(base, rich_signature(Some("<b>x</b>"), None, Some("x")));
         assert_ne!(
             base,

@@ -266,11 +266,7 @@ mod tests {
         assert!(!cb.set_rich(Some(""), None, Some("")), "空字符串不得写入");
         assert_eq!(cb.sequence_number(), 0);
 
-        assert!(cb.set_rich(
-            Some("<b>粗体</b>"),
-            Some(r"{\rtf1\b 粗体}"),
-            Some("粗体")
-        ));
+        assert!(cb.set_rich(Some("<b>粗体</b>"), Some(r"{\rtf1\b 粗体}"), Some("粗体")));
         assert_eq!(cb.get_html().as_deref(), Some("<b>粗体</b>"));
         assert_eq!(cb.get_rtf().as_deref(), Some(r"{\rtf1\b 粗体}"));
         assert_eq!(cb.get_text().as_deref(), Some("粗体"));

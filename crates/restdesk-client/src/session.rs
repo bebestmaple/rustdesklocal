@@ -21,12 +21,12 @@ use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg,
-    DirOp, DirRequest, DirResponse, DisplayInfo,
-    DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
-    FileResult, InputEvent, MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg,
-    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    decode_file_chunk, decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg,
+    ClipboardRichMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart,
+    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
+    MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PrivacyMode, PrivacyMsg,
+    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk,
+    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
     encode_image_payload, encode_json,
 };
 use restdesk_transport::Conn;
@@ -355,6 +355,8 @@ pub enum ClientEvent {
     },
     /// 被控端已切换当前显示器
     Display(DisplayInfo),
+    /// 收到被控端发送的聊天消息（参照 RustDesk 文字聊天）
+    Chat(String),
     /// 文件传输进度/结果
     FileTransfer(FileTransferUpdate),
     /// 连接已断开（含原因）
@@ -472,8 +474,7 @@ impl ClientSession {
         // ---- 4. 按协商结果设置双向密钥并启动后台读线程 ----
         let mut writer_conn = conn.try_clone()?;
         if encrypted {
-            let (c2h, h2c) =
-                derive_session_keys(login_secret, &challenge.nonce, &client_nonce);
+            let (c2h, h2c) = derive_session_keys(login_secret, &challenge.nonce, &client_nonce);
             writer_conn.set_send_cipher(&c2h);
             conn.set_recv_cipher(&h2c);
         }
@@ -755,6 +756,15 @@ impl ClientSession {
         Ok(id)
     }
 
+    /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。
+    pub fn send_chat(&self, text: &str) -> Result<(), String> {
+        let text = ChatMsg::sanitize(text)?;
+        let payload =
+            encode_json(&ChatMsg { text }).map_err(|e| format!("编码聊天消息失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::Chat, &payload)
+            .map_err(|e| format!("发送聊天消息失败：{e}"))
+    }
+
     /// 向被控端发送文件管理器请求并等待对应响应。
     fn dir_request(&self, op: DirOp, path: &str) -> Result<DirResponse, String> {
         let id = self.next_dir_id.fetch_add(1, Ordering::Relaxed);
@@ -774,9 +784,7 @@ impl ClientSession {
         }
         match rx.recv_timeout(DIR_REQUEST_TIMEOUT) {
             Ok(resp) if resp.ok => Ok(resp),
-            Ok(resp) => Err(resp
-                .error
-                .unwrap_or_else(|| "远程文件操作失败".to_string())),
+            Ok(resp) => Err(resp.error.unwrap_or_else(|| "远程文件操作失败".to_string())),
             Err(_) => {
                 lock_dir_waiters(&self.dir_waiters).remove(&id);
                 Err("等待被控端文件管理器响应超时".to_string())
@@ -1464,6 +1472,13 @@ fn reader_loop(
                         }
                         Err(e) => log::debug!("收到非法的视频帧负载: {e}"),
                     },
+                    FrameKind::Chat => {
+                        if let Ok(msg) = decode_json::<ChatMsg>(&payload) {
+                            if let Ok(text) = ChatMsg::sanitize(&msg.text) {
+                                let _ = tx.send(ClientEvent::Chat(text));
+                            }
+                        }
+                    }
                     FrameKind::Clipboard => {
                         if let Ok(msg) = decode_json::<ClipboardMsg>(&payload) {
                             let _ = tx.send(ClientEvent::Clipboard(msg.text));

@@ -24,18 +24,18 @@ pub use frame::{
 };
 pub use key::KeyCode;
 pub use message::{
-    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg,
-    ClipboardRichMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo,
-    DisplayMsg, DownloadStart, FILE_CHUNK_HEADER_LEN, FileAccept, FileCancel, FileDone, FileOffer,
-    FilePullRequest, FileResult, IMAGE_PAYLOAD_HEADER_LEN, ImagePayloadData, InputEvent,
-    MAX_FILE_CHUNK_DATA, MouseButton, OwnedClipboardImage, OwnedVideoFrame, PermissionKind,
-    Permissions, PingMsg, PongMsg, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, VerificationMethod, VideoFrameData, decode_file_chunk,
-    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge,
+    ChatMsg, ClipboardMsg, ClipboardRichMsg, DirEntryInfo, DirOp, DirRequest, DirResponse,
+    DisplayInfo, DisplayMsg, DownloadStart, FILE_CHUNK_HEADER_LEN, FileAccept, FileCancel,
+    FileDone, FileOffer, FilePullRequest, FileResult, IMAGE_PAYLOAD_HEADER_LEN, ImagePayloadData,
+    InputEvent, MAX_FILE_CHUNK_DATA, MouseButton, OwnedClipboardImage, OwnedVideoFrame,
+    PermissionKind, Permissions, PingMsg, PongMsg, PrivacyMode, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, VerificationMethod, VideoFrameData,
+    decode_file_chunk, decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
     encode_image_payload, encode_json, encode_video_payload, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{
-    IpRule, example_rules_hint, ip_matches_rules, is_ip_allowed, normalize_ip_rules,
-    parse_ip_rule, validate_ip_rules,
+    IpRule, example_rules_hint, ip_matches_rules, is_ip_allowed, normalize_ip_rules, parse_ip_rule,
+    validate_ip_rules,
 };

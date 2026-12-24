@@ -17,6 +17,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,11 +29,12 @@ use restdesk_protocol::auth::{NONCE_BYTES, random_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg,
-    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
-    FileResult, InputEvent, PermissionKind, Permissions, PingMsg, PongMsg, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, decode_file_chunk, decode_image_payload,
-    decode_json, encode_file_chunk, encode_image_payload, encode_json, encode_video_payload,
+    ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ChatMsg,
+    ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg, DownloadStart, FileAccept,
+    FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, PermissionKind,
+    Permissions, PingMsg, PongMsg, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
+    SessionInfo, decode_file_chunk, decode_image_payload, decode_json, encode_file_chunk,
+    encode_image_payload, encode_json, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_transport::Conn;
@@ -478,6 +480,39 @@ pub fn handle_connection(
             })
     };
     let mut file_rx = FileReceiver::new(state.receive_dir().to_path_buf());
+    // 本机 -> 主控端的文字聊天发送线程（参照 RustDesk 会话内文字聊天）
+    let (host_chat_tx, host_chat_rx) = mpsc::channel::<String>();
+    state.set_chat_sender(Some(host_chat_tx));
+    let chat_thread = {
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
+        thread::Builder::new()
+            .name("restdesk-host-chat".to_string())
+            .spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match host_chat_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(text) => {
+                            let Ok(payload) = encode_json(&ChatMsg { text: text.clone() }) else {
+                                continue;
+                            };
+                            match write_locked(&writer, FrameKind::Chat, &payload) {
+                                Ok(()) => state.record_chat_from_host(text),
+                                Err(e) => {
+                                    log::debug!("发送聊天消息失败（连接已断开）: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+    };
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut current_display = cur_display.clone();
     let mut current_index = display_index;
@@ -535,8 +570,7 @@ pub fn handle_connection(
                             msg.text.as_deref(),
                         );
                         if ok {
-                            *lock_mutex(&last_rich) =
-                                rich_hash(&msg.html, &msg.rtf, &msg.text);
+                            *lock_mutex(&last_rich) = rich_hash(&msg.html, &msg.rtf, &msg.text);
                             *lock_mutex(&last_clip) = msg.text.clone();
                             *lock_mutex(&last_image) = None;
                             *lock_mutex(&last_files_sig) = None;
@@ -548,6 +582,17 @@ pub fn handle_connection(
                             );
                         } else {
                             log::warn!("写入富文本剪贴板失败");
+                        }
+                    }
+                }
+                FrameKind::Chat => {
+                    if let Ok(msg) = decode_json::<ChatMsg>(&payload) {
+                        match ChatMsg::sanitize(&msg.text) {
+                            Ok(text) => {
+                                log::info!("收到主控端聊天消息（{} 字符）", text.chars().count());
+                                state.record_chat_from_controller(text);
+                            }
+                            Err(e) => log::debug!("忽略非法的聊天消息: {e}"),
                         }
                     }
                 }
@@ -932,6 +977,9 @@ pub fn handle_connection(
         let _ = h.join();
     }
     if let Ok(h) = privacy_monitor {
+        let _ = h.join();
+    }
+    if let Ok(h) = chat_thread {
         let _ = h.join();
     }
     // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）
@@ -1583,11 +1631,7 @@ fn clipboard_loop(
 }
 
 /// 计算富文本剪贴板内容的指纹；没有任何富文本格式时返回 `None`。
-fn rich_hash(
-    html: &Option<String>,
-    rtf: &Option<String>,
-    text: &Option<String>,
-) -> Option<u64> {
+fn rich_hash(html: &Option<String>, rtf: &Option<String>, text: &Option<String>) -> Option<u64> {
     let has = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
     if !has(html) && !has(rtf) {
         return None;

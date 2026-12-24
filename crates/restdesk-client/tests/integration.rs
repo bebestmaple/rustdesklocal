@@ -106,7 +106,7 @@ fn wait_for<F: Fn(&ClientEvent) -> bool>(
 }
 
 /// 在超时时间内等待某个条件成立。
-fn wait_until<F: Fn() -> bool>(timeout: Duration, pred: F) -> bool {
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if pred() {
@@ -1136,7 +1136,9 @@ fn 点击同意模式需本机接受且支持加密会话() {
     // 点击同意模式无需密码，客户端留空
     let rx = connect_in_background(addr, "");
     assert!(
-        wait_until(Duration::from_secs(3), || state.pending_approval().is_some()),
+        wait_until(Duration::from_secs(3), || state
+            .pending_approval()
+            .is_some()),
         "被控端应出现待审批请求"
     );
     let req = state.pending_approval().unwrap();
@@ -1167,7 +1169,9 @@ fn 点击同意模式被拒绝返回明确原因() {
     let (mut host, state, addr) = start_test_host(&backend, "880012");
     state.set_approval_mode(ApprovalMode::Click);
     let rx = connect_in_background(addr, "");
-    assert!(wait_until(Duration::from_secs(3), || state.pending_approval().is_some()));
+    assert!(wait_until(Duration::from_secs(3), || state
+        .pending_approval()
+        .is_some()));
     let token = state.pending_approval().unwrap().token;
     assert!(state.respond_approval(token, false));
     let err = match rx
@@ -1194,7 +1198,9 @@ fn 密码加点击同意模式先验密码再等待审批() {
     assert!(state.pending_approval().is_none());
     // 密码正确后进入待审批，接受后连接成功
     let rx = connect_in_background(addr, "880012");
-    assert!(wait_until(Duration::from_secs(3), || state.pending_approval().is_some()));
+    assert!(wait_until(Duration::from_secs(3), || state
+        .pending_approval()
+        .is_some()));
     let token = state.pending_approval().unwrap().token;
     assert!(state.respond_approval(token, true));
     let mut session = rx
@@ -1323,9 +1329,11 @@ fn 可切换到全部显示器合并视图并更新输入视口() {
     let info = session.info();
     assert_eq!(info.displays.len(), 2);
     session.send_display(ALL_DISPLAYS_INDEX).unwrap();
-    let merged = wait_for(&session, Duration::from_secs(3), |e| {
-        matches!(e, ClientEvent::Display(d) if d.index == ALL_DISPLAYS_INDEX)
-    });
+    let merged = wait_for(
+        &session,
+        Duration::from_secs(3),
+        |e| matches!(e, ClientEvent::Display(d) if d.index == ALL_DISPLAYS_INDEX),
+    );
     let Some(ClientEvent::Display(d)) = merged else {
         panic!("应收到全部显示器合并视图信息");
     };
@@ -1337,9 +1345,11 @@ fn 可切换到全部显示器合并视图并更新输入视口() {
 
     // 切回单显示器后输入视口应恢复
     session.send_display(0).unwrap();
-    let back = wait_for(&session, Duration::from_secs(3), |e| {
-        matches!(e, ClientEvent::Display(d) if d.index == 0)
-    });
+    let back = wait_for(
+        &session,
+        Duration::from_secs(3),
+        |e| matches!(e, ClientEvent::Display(d) if d.index == 0),
+    );
     assert!(back.is_some(), "应能切回主显示器");
     assert_eq!(backend.input().viewport(), Some((0, 0, 64, 48)));
     session.close();
@@ -1450,6 +1460,53 @@ fn 文件管理器可列目录新建删除并受文件传输权限限制() {
     assert!(session.delete_remote_path(&base).is_err());
     assert!(state.set_active_permission(PermissionKind::FileTransfer, true));
     assert!(session.list_remote_dir(&base).is_ok());
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 文字聊天双向收发并校验空消息() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 空白消息与超长消息被拒绝
+    assert!(session.send_chat("   ").is_err());
+    assert!(
+        session
+            .send_chat(&"字".repeat(restdesk_protocol::ChatMsg::MAX_CHARS + 1))
+            .is_err()
+    );
+
+    // 主控端 -> 被控端
+    session.send_chat("  你好，被控端  ").unwrap();
+    let mut host_entries = Vec::new();
+    assert!(wait_until(Duration::from_secs(3), || {
+        host_entries.extend(state.take_chat_entries());
+        host_entries
+            .iter()
+            .any(|e| e.from_controller && e.text == "你好，被控端")
+    }));
+
+    // 被控端 -> 主控端（等待聊天发送通道注册完成）
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.send_chat("收到，主控端").is_ok()
+    }));
+    let got = wait_for(
+        &session,
+        Duration::from_secs(3),
+        |e| matches!(e, ClientEvent::Chat(t) if t == "收到，主控端"),
+    );
+    assert!(got.is_some(), "主控端应收到被控端聊天消息");
+    // 被控端本机聊天记录中也应记录自己发出的消息
+    assert!(wait_until(Duration::from_secs(3), || {
+        host_entries.extend(state.take_chat_entries());
+        host_entries
+            .iter()
+            .any(|e| !e.from_controller && e.text == "收到，主控端")
+    }));
 
     session.close();
     host.stop();

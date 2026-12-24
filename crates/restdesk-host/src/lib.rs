@@ -17,7 +17,7 @@ pub use encode::{EncodeError, downscale_rgb, encode_jpeg};
 pub use file_rx::FileReceiver;
 pub use restdesk_protocol::filename::{sanitize_file_name, sanitize_relative_path, unique_path};
 pub use service::{
-    AUTH_LOCK_DURATION, ActiveClient, AuthGuard, HostBackend, HostConfig, HostService, HostState,
-    MAX_AUTH_FAILURES, SystemBackend, random_password,
+    AUTH_LOCK_DURATION, ActiveClient, AuthGuard, ChatLogEntry, HostBackend, HostConfig,
+    HostService, HostState, MAX_AUTH_FAILURES, SystemBackend, random_password,
 };
 pub use session::content_hash;

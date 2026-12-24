@@ -80,6 +80,8 @@ pub enum FrameKind {
     DirRequest = 25,
     /// 服务端 -> 客户端：目录/文件操作结果
     DirResponse = 26,
+    /// 双向：会话文字聊天消息（参照 RustDesk 文字聊天）
+    Chat = 27,
 }
 
 impl FrameKind {
@@ -112,6 +114,7 @@ impl FrameKind {
             24 => Some(Self::ClipboardRich),
             25 => Some(Self::DirRequest),
             26 => Some(Self::DirResponse),
+            27 => Some(Self::Chat),
             _ => None,
         }
     }
@@ -286,11 +289,12 @@ mod tests {
             FrameKind::ClipboardRich,
             FrameKind::DirRequest,
             FrameKind::DirResponse,
+            FrameKind::Chat,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(27), None);
+        assert_eq!(FrameKind::from_u8(28), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

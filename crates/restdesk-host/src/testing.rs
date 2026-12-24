@@ -129,17 +129,11 @@ impl ClipboardAccess for SharedClipboard {
     }
 
     fn get_html(&mut self) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_html()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get_html()
     }
 
     fn get_rtf(&mut self) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_rtf()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get_rtf()
     }
 
     fn set_rich(&mut self, html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> bool {

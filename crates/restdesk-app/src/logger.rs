@@ -184,7 +184,10 @@ mod tests {
         let t = UNIX_EPOCH + Duration::from_secs(1_797_984_000);
         assert_eq!(format_timestamp(t), "2026-12-23 00:00:00.000 UTC");
         assert_eq!(format_file_time_ms(0), "--");
-        assert_eq!(format_file_time_ms(1_709_210_096_789), "2024-02-29 12:34 UTC");
+        assert_eq!(
+            format_file_time_ms(1_709_210_096_789),
+            "2024-02-29 12:34 UTC"
+        );
     }
 
     #[test]

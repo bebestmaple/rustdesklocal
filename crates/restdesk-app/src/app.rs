@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke};
 use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
-use restdesk_host::{HostConfig, HostService, SystemBackend};
+use restdesk_host::{ChatLogEntry, HostConfig, HostService, SystemBackend};
 use restdesk_protocol::{
     ApprovalMode, DEFAULT_CONTROL_PORT, EncryptionMode, PermissionKind, Permissions,
     VerificationMethod, normalize_ip_rules, parse_ip_rule,
@@ -238,6 +238,12 @@ pub struct RustDeskLocalApp {
     quitting: bool,
     /// 启动隐藏到托盘是否已执行
     startup_hidden: bool,
+    /// 被控端文字聊天窗口是否打开（参照 RustDesk 文字聊天）
+    host_chat_open: bool,
+    /// 被控端聊天输入框
+    host_chat_input: String,
+    /// 被控端聊天记录
+    host_chat_log: Vec<ChatLogEntry>,
 }
 
 impl RustDeskLocalApp {
@@ -275,6 +281,9 @@ impl RustDeskLocalApp {
             tray,
             quitting: false,
             startup_hidden: false,
+            host_chat_open: false,
+            host_chat_input: String::new(),
+            host_chat_log: Vec::new(),
             cfg,
             cfg_path,
             hostname,
@@ -448,7 +457,101 @@ impl RustDeskLocalApp {
         if let Some(session) = &mut self.session {
             session.poll(ctx);
         }
+        // 收取被控端聊天消息（主控端发来的消息自动打开聊天窗口）
+        if let Some(host) = &self.host {
+            let entries = host.state().take_chat_entries();
+            if !entries.is_empty() {
+                if entries.iter().any(|e| e.from_controller) {
+                    self.host_chat_open = true;
+                }
+                self.host_chat_log.extend(entries);
+                if self.host_chat_log.len() > 500 {
+                    let drop_n = self.host_chat_log.len() - 500;
+                    self.host_chat_log.drain(..drop_n);
+                }
+                ctx.request_repaint();
+            }
+        }
         self.sync_discovery();
+    }
+
+    /// 绘制被控端文字聊天窗口（参照 RustDesk 聊天框，双向收发消息）。
+    fn show_host_chat(&mut self, ctx: &egui::Context) {
+        if !self.host_chat_open {
+            return;
+        }
+        let connected = self
+            .host
+            .as_ref()
+            .map(|h| h.state().is_busy())
+            .unwrap_or(false);
+        let mut open = true;
+        let mut send = false;
+        egui::Window::new("文字聊天（被控端）")
+            .open(&mut open)
+            .default_size([440.0, 420.0])
+            .min_size([320.0, 280.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(theme::muted(if connected {
+                    "主控端已连接，可直接收发消息"
+                } else {
+                    "当前没有主控端连接，连接后可收发消息"
+                }));
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .max_height(290.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.host_chat_log.is_empty() {
+                            ui.label(theme::muted("暂无聊天消息"));
+                        }
+                        for entry in &self.host_chat_log {
+                            let (who, color) = if entry.from_controller {
+                                ("主控端", colors::SUCCESS)
+                            } else {
+                                ("我", colors::PRIMARY)
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("{who}：")).strong().color(color));
+                                ui.label(&entry.text);
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let edit = ui.add_enabled(
+                        connected,
+                        egui::TextEdit::singleline(&mut self.host_chat_input)
+                            .hint_text("输入聊天消息，按 Enter 发送")
+                            .desired_width((ui.available_width() - 70.0).max(160.0)),
+                    );
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui
+                        .add_enabled(connected, theme::primary_button("发送"))
+                        .clicked()
+                        || (connected && enter)
+                    {
+                        send = true;
+                    }
+                });
+            });
+        if !open {
+            self.host_chat_open = false;
+        }
+        if send {
+            let text = self.host_chat_input.clone();
+            let result = self
+                .host
+                .as_ref()
+                .map(|h| h.state().send_chat(&text))
+                .unwrap_or_else(|| Err("被控端未启动".to_string()));
+            match result {
+                Ok(_) => self.host_chat_input.clear(),
+                Err(e) => self.push_toast(format!("发送聊天消息失败：{e}"), true),
+            }
+        }
     }
 
     /// 处理系统托盘的“显示主界面 / 退出”命令。
@@ -1045,6 +1148,9 @@ impl RustDeskLocalApp {
                                         }
                                     }
                                     perms.set(kind, enabled);
+                                }
+                                if ui.button("打开文字聊天").clicked() {
+                                    self.host_chat_open = true;
                                 }
                             }
                             None => {
@@ -1998,6 +2104,8 @@ impl eframe::App for RustDeskLocalApp {
             log::info!("已按配置在启动后隐藏到系统托盘");
         }
         self.tick(&ctx);
+        // 被控端文字聊天窗口在主界面与远程会话界面均可显示
+        self.show_host_chat(&ctx);
 
         // 处于远程会话中：整屏显示会话视图
         if self.session.is_some() {
@@ -2143,8 +2251,7 @@ mod tests {
 
     #[test]
     fn ip规则文本支持多种分隔并拒绝非法项() {
-        let rules = parse_rule_text("192.168.1.*\n10.0.0.5, 192.168.2.0/24；fd00::/8")
-            .unwrap();
+        let rules = parse_rule_text("192.168.1.*\n10.0.0.5, 192.168.2.0/24；fd00::/8").unwrap();
         assert_eq!(
             rules,
             vec!["192.168.1.*", "10.0.0.5", "192.168.2.0/24", "fd00::/8"]

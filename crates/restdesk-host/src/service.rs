@@ -1,13 +1,14 @@
 //! 被控端服务：端口监听、会话占位、访问密码、认证失败限速与对外状态。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::system::default_receive_dir;
 use restdesk_platform::{
@@ -17,7 +18,7 @@ use restdesk_platform::{
 };
 use restdesk_protocol::auth::verify_hmac;
 use restdesk_protocol::{
-    ApprovalMode, AuthFail, DisplayInfo, EncryptionMode, PermissionKind, Permissions,
+    ApprovalMode, AuthFail, ChatMsg, DisplayInfo, EncryptionMode, PermissionKind, Permissions,
     VerificationMethod, is_ip_allowed,
 };
 
@@ -313,10 +314,7 @@ impl ActiveClient {
 
     /// 修改某一项会话权限。
     pub fn set_permission(&self, kind: PermissionKind, enabled: bool) {
-        let mut p = self
-            .permissions
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut p = self.permissions.write().unwrap_or_else(|e| e.into_inner());
         p.set(kind, enabled);
     }
 
@@ -354,6 +352,16 @@ impl ActiveClient {
     pub fn is_encrypted(&self) -> bool {
         self.encrypted.load(Ordering::Relaxed)
     }
+}
+
+/// 被控端会话期间的聊天记录条目（供本机界面展示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLogEntry {
+    /// true 表示消息来自主控端，false 表示由本机操作者发出
+    pub from_controller: bool,
+    pub text: String,
+    /// Unix 毫秒时间戳
+    pub time_ms: u64,
 }
 
 /// 等待被控端点击同意的请求信息（界面轮询展示）。
@@ -439,6 +447,10 @@ pub struct HostState {
     receive_dir: PathBuf,
     last_received: Mutex<Option<String>>,
     encryption: RwLock<EncryptionMode>,
+    /// 当前会话的本机 -> 主控端聊天发送端（会话建立后注册，结束时清空）
+    chat_tx: Mutex<Option<Sender<String>>>,
+    /// 待本机界面消费的聊天记录（有界队列）
+    chat_log: Mutex<VecDeque<ChatLogEntry>>,
 }
 
 impl HostState {
@@ -480,7 +492,58 @@ impl HostState {
             receive_dir,
             last_received: Mutex::new(None),
             encryption: RwLock::new(EncryptionMode::Preferred),
+            chat_tx: Mutex::new(None),
+            chat_log: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// 注册当前会话的聊天发送通道（由会话线程在建立连接后调用）。
+    pub fn set_chat_sender(&self, tx: Option<Sender<String>>) {
+        *self.chat_tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// 本机操作者向当前主控端发送聊天消息。
+    pub fn send_chat(&self, text: &str) -> Result<String, String> {
+        let text = ChatMsg::sanitize(text)?;
+        let guard = self.chat_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = guard.as_ref() else {
+            return Err("当前没有主控端连接".to_string());
+        };
+        tx.send(text.clone())
+            .map_err(|_| "聊天发送通道已关闭".to_string())?;
+        Ok(text)
+    }
+
+    fn push_chat_entry(&self, from_controller: bool, text: String) {
+        let time_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut log = self.chat_log.lock().unwrap_or_else(|e| e.into_inner());
+        log.push_back(ChatLogEntry {
+            from_controller,
+            text,
+            time_ms,
+        });
+        while log.len() > 200 {
+            log.pop_front();
+        }
+    }
+
+    /// 记录主控端发来的聊天消息（会话读循环调用）。
+    pub fn record_chat_from_controller(&self, text: String) {
+        self.push_chat_entry(true, text);
+    }
+
+    /// 记录本机发往主控端的聊天消息（会话写线程确认发送成功后调用）。
+    pub fn record_chat_from_host(&self, text: String) {
+        self.push_chat_entry(false, text);
+    }
+
+    /// 取出并清空待界面展示的聊天记录。
+    pub fn take_chat_entries(&self) -> Vec<ChatLogEntry> {
+        let mut log = self.chat_log.lock().unwrap_or_else(|e| e.into_inner());
+        log.drain(..).collect()
     }
 
     /// 当前传输加密设置。
@@ -596,7 +659,10 @@ impl HostState {
 
     /// 设置连接审批方式。
     pub fn set_approval_mode(&self, mode: ApprovalMode) {
-        *self.approval_mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+        *self
+            .approval_mode
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     /// 新会话默认权限。
@@ -833,6 +899,7 @@ impl HostState {
 
     fn end_session(&self) {
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_chat_sender(None);
     }
 }
 
@@ -1141,7 +1208,15 @@ mod tests {
     #[test]
     fn 密码验证方式控制一次性与永久密码() {
         use restdesk_protocol::auth::compute_hmac_hex;
-        let state = HostState::new("123456789", "PC", 21118, "654321", 15, 70, PathBuf::from("."));
+        let state = HostState::new(
+            "123456789",
+            "PC",
+            21118,
+            "654321",
+            15,
+            70,
+            PathBuf::from("."),
+        );
         assert!(state.set_password("perm-secret"));
         let nonce = "aabbcc";
         let one_hmac = compute_hmac_hex("654321", nonce);
@@ -1245,12 +1320,17 @@ mod tests {
 
     #[test]
     fn ip_黑白名单过滤() {
-        let state = HostState::new("123456789", "PC", 21118, "123456", 15, 70, PathBuf::from("."));
-        assert!(state.is_ip_allowed(ip(10)));
-        state.set_ip_rules(
-            vec!["192.168.1.0/24".into()],
-            vec!["192.168.1.99".into()],
+        let state = HostState::new(
+            "123456789",
+            "PC",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
         );
+        assert!(state.is_ip_allowed(ip(10)));
+        state.set_ip_rules(vec!["192.168.1.0/24".into()], vec!["192.168.1.99".into()]);
         assert!(state.is_ip_allowed(ip(10)));
         assert!(!state.is_ip_allowed(ip(99)));
         assert!(!state.is_ip_allowed("10.0.0.1".parse().unwrap()));
