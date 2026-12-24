@@ -30,6 +30,11 @@ pub struct RecentEntry {
 /// 最近连接与收藏的最大条数。
 pub const MAX_RECENT: usize = 12;
 
+/// 布尔配置项的默认值 true。
+fn default_true() -> bool {
+    true
+}
+
 /// 运行时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +75,12 @@ pub struct AppConfig {
     pub privacy_lock_input: bool,
     /// 远程会话默认开启 Unicode/输入法文本直传
     pub text_input_mode: bool,
+    /// 传出会话（本机控制其它电脑）期间保持本机屏幕常亮（参照 RustDesk）
+    #[serde(default = "default_true")]
+    pub keep_awake_outgoing: bool,
+    /// 传入会话（本机被控）期间保持本机屏幕常亮（参照 RustDesk）
+    #[serde(default = "default_true")]
+    pub keep_awake_incoming: bool,
     /// 关闭主窗口时最小化到系统托盘（后台继续提供被控服务）
     pub minimize_to_tray: bool,
     /// 启动后直接隐藏到系统托盘
@@ -100,6 +111,8 @@ impl Default for AppConfig {
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             text_input_mode: true,
+            keep_awake_outgoing: true,
+            keep_awake_incoming: true,
             minimize_to_tray: true,
             start_minimized: false,
             favorites: Vec::new(),

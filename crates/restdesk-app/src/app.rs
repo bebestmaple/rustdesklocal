@@ -226,6 +226,10 @@ pub struct RustDeskLocalApp {
     settings_encryption: EncryptionMode,
     settings_privacy_lock: bool,
     settings_text_input: bool,
+    /// 设置页：传出会话期间保持屏幕常亮
+    settings_keep_awake_outgoing: bool,
+    /// 设置页：传入会话期间保持屏幕常亮
+    settings_keep_awake_incoming: bool,
     settings_minimize_tray: bool,
     settings_start_minimized: bool,
     settings_autostart: bool,
@@ -238,6 +242,8 @@ pub struct RustDeskLocalApp {
     quitting: bool,
     /// 启动隐藏到托盘是否已执行
     startup_hidden: bool,
+    /// 当前是否已向系统申请会话期间保持常亮
+    keep_awake_active: bool,
     /// 被控端文字聊天窗口是否打开（参照 RustDesk 文字聊天）
     host_chat_open: bool,
     /// 被控端聊天输入框
@@ -273,6 +279,8 @@ impl RustDeskLocalApp {
             settings_encryption: cfg.encryption_mode,
             settings_privacy_lock: cfg.privacy_lock_input,
             settings_text_input: cfg.text_input_mode,
+            settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
+            settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,
             settings_start_minimized: cfg.start_minimized,
             settings_autostart: autostart_current,
@@ -281,6 +289,7 @@ impl RustDeskLocalApp {
             tray,
             quitting: false,
             startup_hidden: false,
+            keep_awake_active: false,
             host_chat_open: false,
             host_chat_input: String::new(),
             host_chat_log: Vec::new(),
@@ -473,6 +482,19 @@ impl RustDeskLocalApp {
             }
         }
         self.sync_discovery();
+        // 根据当前是否有传入/传出会话同步系统“保持常亮”状态
+        let outgoing = self.session.is_some();
+        let incoming = self
+            .host
+            .as_ref()
+            .map(|h| h.state().is_busy())
+            .unwrap_or(false);
+        let want_awake = (outgoing && self.cfg.keep_awake_outgoing)
+            || (incoming && self.cfg.keep_awake_incoming);
+        if want_awake != self.keep_awake_active {
+            system_integration::set_keep_awake(want_awake);
+            self.keep_awake_active = want_awake;
+        }
     }
 
     /// 绘制被控端文字聊天窗口（参照 RustDesk 聊天框，双向收发消息）。
@@ -1551,6 +1573,8 @@ impl RustDeskLocalApp {
                         ui.vertical(|ui| {
                             ui.checkbox(&mut self.settings_privacy_lock, "开启隐私屏时锁定被控端本机键鼠（Ctrl+P 解除）");
                             ui.checkbox(&mut self.settings_text_input, "启用 Unicode / 输入法文本直传");
+                            ui.checkbox(&mut self.settings_keep_awake_outgoing, "传出会话期间保持屏幕常亮");
+                            ui.checkbox(&mut self.settings_keep_awake_incoming, "传入会话期间保持屏幕常亮");
                         });
                         ui.end_row();
                     });
@@ -1824,6 +1848,8 @@ impl RustDeskLocalApp {
         new_cfg.encryption_mode = self.settings_encryption;
         new_cfg.privacy_lock_input = self.settings_privacy_lock;
         new_cfg.text_input_mode = self.settings_text_input;
+        new_cfg.keep_awake_outgoing = self.settings_keep_awake_outgoing;
+        new_cfg.keep_awake_incoming = self.settings_keep_awake_incoming;
         new_cfg.minimize_to_tray = self.settings_minimize_tray;
         new_cfg.start_minimized = self.settings_start_minimized;
 
@@ -2031,6 +2057,10 @@ impl Drop for RustDeskLocalApp {
         }
         if let Some(mut h) = self.host.take() {
             h.stop();
+        }
+        // 退出时恢复系统电源/屏幕空闲策略
+        if self.keep_awake_active {
+            system_integration::set_keep_awake(false);
         }
     }
 }

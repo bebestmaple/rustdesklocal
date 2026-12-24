@@ -180,6 +180,24 @@ mod imp {
         }
     }
 
+    /// 设置当前线程是否保持系统与屏幕常亮（`ES_CONTINUOUS|ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED`）。
+    ///
+    /// 参照 RustDesk 的会话期间保持屏幕常亮；必须在长期存活的线程（主界面线程）调用。
+    pub fn set_keep_awake(enabled: bool) {
+        use windows_sys::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        let flags = if enabled {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: SetThreadExecutionState 仅影响调用线程的执行状态，无指针参数。
+        unsafe {
+            SetThreadExecutionState(flags);
+        }
+    }
+
     /// 以隐藏方式执行一条命令，返回 stderr 文本（失败时）。
     fn run_hidden(cmd: &str, args: &[&str]) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
@@ -364,6 +382,8 @@ mod imp {
         Err("管理员提权仅支持 Windows".to_string())
     }
 
+    pub fn set_keep_awake(_enabled: bool) {}
+
     pub fn tray_quit_requested() -> bool {
         false
     }
@@ -382,7 +402,7 @@ mod imp {
 }
 
 pub use imp::{
-    Tray, apply_firewall_rules, autostart_enabled, restart_elevated, set_autostart,
+    Tray, apply_firewall_rules, autostart_enabled, restart_elevated, set_autostart, set_keep_awake,
     tray_quit_requested,
 };
 
