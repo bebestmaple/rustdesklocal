@@ -1,7 +1,69 @@
-/target
+# 构建产物与 Rust 中间文件
+/target/
+/dist/
 **/*.rs.bk
-*.log
+*.pdb
+*.ilk
+*.exp
+*.rlib
+
+# 测试、自检、覆盖率与性能分析产物
 /test-output/
+/selftest-output/
+/coverage/
+lcov.info
+/*.profraw
+/perf.data*
+/flamegraph.svg
+
+# 第三方源码与依赖缓存
 /vendor/
+.cargo/registry/
+.cargo/git/
+
+# 日志、临时文件与压缩包
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*~
+*.swp
+*.swo
+*.zip
+!crates/**/tests/fixtures/**/*.zip
+
+# 环境变量与本地私有配置
+.env
+.env.*
+!.env.example
+*.local.toml
+.cargo/config.local.toml
+.local-ci/credentials*
+
+# IDE 与编辑器
 .idea/
 .vscode/
+.vs/
+.fleet/
+.zed/
+*.iml
+*.iws
+*.ipr
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.history/
+
+# 操作系统生成文件
+.DS_Store
+._*
+.Spotlight-V100/
+.Trashes
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
