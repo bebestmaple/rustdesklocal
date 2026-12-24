@@ -19,6 +19,7 @@ mod selftest;
 mod session_mgr;
 mod system_integration;
 mod ui;
+mod updater;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -254,6 +255,8 @@ fn run_selftest_cli(out_dir: &Path) -> ExitCode {
 
 /// 启动图形界面。
 fn run_gui() -> ExitCode {
+    // 清理上次自动更新留下的旧程序备份
+    updater::cleanup_old_exe();
     let cfg_path = config::config_path();
     let hostname = restdesk_platform::system::hostname();
     let username = std::env::var("USERNAME")

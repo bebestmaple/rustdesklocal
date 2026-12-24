@@ -22,6 +22,15 @@ use crate::config::AppConfig;
 use crate::system_integration::{self, Tray, TrayCommand};
 use crate::ui::session_view::{SessionAction, SessionView};
 use crate::ui::theme::{self, colors};
+use crate::updater::{self, UpdateInfo};
+
+/// 自动更新后台线程发回的结果。
+enum UpdateMessage {
+    /// 检查更新结果：Some 表示有新版本
+    Checked(Result<Option<UpdateInfo>, String>),
+    /// 下载并校验结果：成功时为新版可执行文件路径
+    Downloaded(Result<PathBuf, String>),
+}
 
 /// 侧边栏导航项（仿 RustDesk 布局）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +253,18 @@ pub struct RustDeskLocalApp {
     startup_hidden: bool,
     /// 当前是否已向系统申请会话期间保持常亮
     keep_awake_active: bool,
+    /// 设置页：启动时自动检查更新
+    settings_auto_update: bool,
+    /// 已发现的新版本
+    available_update: Option<UpdateInfo>,
+    /// 是否正在检查或下载更新
+    update_busy: bool,
+    /// 更新状态栏（文案，是否成功）
+    update_status: Option<(String, bool)>,
+    /// 更新后台线程结果通道
+    update_rx: Option<Receiver<UpdateMessage>>,
+    /// 本次启动是否已执行过自动检查更新
+    startup_update_checked: bool,
     /// 被控端文字聊天窗口是否打开（参照 RustDesk 文字聊天）
     host_chat_open: bool,
     /// 被控端聊天输入框
@@ -290,6 +311,12 @@ impl RustDeskLocalApp {
             quitting: false,
             startup_hidden: false,
             keep_awake_active: false,
+            settings_auto_update: cfg.auto_update_check,
+            available_update: None,
+            update_busy: false,
+            update_status: None,
+            update_rx: None,
+            startup_update_checked: false,
             host_chat_open: false,
             host_chat_input: String::new(),
             host_chat_log: Vec::new(),
@@ -462,7 +489,14 @@ impl RustDeskLocalApp {
     /// 每帧的后台推进：连接结果、会话事件、发现状态同步、系统托盘命令。
     fn tick(&mut self, ctx: &egui::Context) {
         self.poll_tray(ctx);
+        self.poll_update(ctx);
         self.drain_connect_result(ctx);
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            if self.cfg.auto_update_check && !self.update_busy {
+                self.start_update_check();
+            }
+        }
         if let Some(session) = &mut self.session {
             session.poll(ctx);
         }
@@ -1595,6 +1629,58 @@ impl RustDeskLocalApp {
                 });
             });
 
+            // ---- 自动更新（参照 RustDesk 的自动更新） ----
+            ui.add_space(14.0);
+            let current_version = env!("CARGO_PKG_VERSION").to_string();
+            let update_available_label = self
+                .available_update
+                .as_ref()
+                .map(|i| format!("发现新版本 {}", i.tag))
+                .unwrap_or_default();
+            let has_update = self.available_update.is_some();
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("更新").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "从 GitHub Releases 检查最新版本，下载后校验 SHA256 再替换当前程序并重新启动。",
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(format!("当前版本 v{current_version}"));
+                    ui.checkbox(&mut self.settings_auto_update, "启动时自动检查更新");
+                    if ui
+                        .add_enabled(!self.update_busy, egui::Button::new("检查更新"))
+                        .clicked()
+                    {
+                        self.start_update_check();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.update_busy && has_update,
+                            egui::Button::new("下载并安装"),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_download();
+                    }
+                    if has_update {
+                        ui.label(RichText::new(update_available_label).color(colors::PRIMARY));
+                    }
+                });
+                if let Some((msg, ok)) = &self.update_status {
+                    ui.label(
+                        RichText::new(msg.clone()).color(if *ok {
+                            colors::SUCCESS
+                        } else {
+                            colors::DANGER
+                        }),
+                    );
+                }
+            });
+
             // ---- 安全与访问控制（参照 RustDesk 的密码验证/审批/IP 黑白名单/权限） ----
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
@@ -1792,6 +1878,106 @@ impl RustDeskLocalApp {
         });
     }
 
+    /// 启动后台线程检查最新版本。
+    fn start_update_check(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.available_update = None;
+        self.update_status = Some(("正在检查更新…".to_string(), true));
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        let spawned = std::thread::Builder::new()
+            .name("restdesk-update-check".to_string())
+            .spawn(move || {
+                let result = updater::check_for_update(&version);
+                let _ = tx.send(UpdateMessage::Checked(result));
+            });
+        if let Err(e) = spawned {
+            self.update_busy = false;
+            self.update_rx = None;
+            self.update_status = Some((format!("启动更新检查线程失败：{e}"), false));
+        }
+    }
+
+    /// 下载并校验已发现的新版本。
+    fn start_update_download(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        self.update_busy = true;
+        self.update_status = Some((format!("正在下载 {}…", info.tag), true));
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        let spawned = std::thread::Builder::new()
+            .name("restdesk-update-download".to_string())
+            .spawn(move || {
+                let result = updater::download_update(&info, &version);
+                let _ = tx.send(UpdateMessage::Downloaded(result));
+            });
+        if let Err(e) = spawned {
+            self.update_busy = false;
+            self.update_rx = None;
+            self.update_status = Some((format!("启动更新下载线程失败：{e}"), false));
+        }
+    }
+
+    /// 收取更新后台线程的结果并处理安装重启。
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_busy = false;
+                self.update_status = Some(("更新线程已退出".to_string(), false));
+                return;
+            }
+        };
+        self.update_rx = None;
+        self.update_busy = false;
+        match msg {
+            UpdateMessage::Checked(Ok(Some(info))) => {
+                log::info!("发现新版本：{}", info.tag);
+                self.update_status = Some((format!("发现新版本 {}", info.tag), true));
+                self.available_update = Some(info);
+            }
+            UpdateMessage::Checked(Ok(None)) => {
+                self.update_status = Some(("当前已是最新版本".to_string(), true));
+            }
+            UpdateMessage::Checked(Err(e)) => {
+                log::warn!("检查更新失败: {e}");
+                self.update_status = Some((format!("检查更新失败：{e}"), false));
+            }
+            UpdateMessage::Downloaded(Ok(path)) => match updater::install_and_restart(&path) {
+                Ok(()) => {
+                    log::info!("自动更新安装完成，正在重新启动");
+                    self.update_status = Some(("更新已安装，正在重新启动…".to_string(), true));
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(e) => {
+                    log::warn!("安装更新失败: {e}");
+                    self.update_status = Some((format!("安装更新失败：{e}"), false));
+                }
+            },
+            UpdateMessage::Downloaded(Err(e)) => {
+                log::warn!("下载更新失败: {e}");
+                self.update_status = Some((format!("下载更新失败：{e}"), false));
+            }
+        }
+        ctx.request_repaint();
+    }
+
     /// 校验并保存设置页的修改。
     fn apply_settings(&mut self) {
         let mut new_cfg = self.cfg.clone();
@@ -1850,6 +2036,7 @@ impl RustDeskLocalApp {
         new_cfg.text_input_mode = self.settings_text_input;
         new_cfg.keep_awake_outgoing = self.settings_keep_awake_outgoing;
         new_cfg.keep_awake_incoming = self.settings_keep_awake_incoming;
+        new_cfg.auto_update_check = self.settings_auto_update;
         new_cfg.minimize_to_tray = self.settings_minimize_tray;
         new_cfg.start_minimized = self.settings_start_minimized;
 

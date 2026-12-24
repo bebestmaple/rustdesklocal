@@ -2429,6 +2429,7 @@ dependencies = [
  "restdesk-transport",
  "serde",
  "serde_json",
+ "sha2",
  "tray-icon",
  "windows-sys 0.60.2",
  "winreg",

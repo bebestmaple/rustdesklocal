@@ -81,6 +81,9 @@ pub struct AppConfig {
     /// 传入会话（本机被控）期间保持本机屏幕常亮（参照 RustDesk）
     #[serde(default = "default_true")]
     pub keep_awake_incoming: bool,
+    /// 启动时自动检查更新（参照 RustDesk 的自动更新）
+    #[serde(default)]
+    pub auto_update_check: bool,
     /// 关闭主窗口时最小化到系统托盘（后台继续提供被控服务）
     pub minimize_to_tray: bool,
     /// 启动后直接隐藏到系统托盘
@@ -113,6 +116,7 @@ impl Default for AppConfig {
             text_input_mode: true,
             keep_awake_outgoing: true,
             keep_awake_incoming: true,
+            auto_update_check: false,
             minimize_to_tray: true,
             start_minimized: false,
             favorites: Vec::new(),

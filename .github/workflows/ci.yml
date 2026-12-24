@@ -61,6 +61,11 @@ jobs:
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path "$zip.sha256" -Value "$hash  $(Split-Path $zip -Leaf)" -Encoding ascii
+          # 自动更新资产：裸 exe 与对应 SHA256
+          $raw = Join-Path $dist "RustDeskLocal.exe"
+          Copy-Item $exe $raw
+          $exe_hash = (Get-FileHash $raw -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$raw.sha256" -Value "$exe_hash  RustDeskLocal.exe" -Encoding ascii
           Remove-Item -Recurse -Force $stage
           Write-Output "打包完成：$zip"
 
@@ -81,6 +86,8 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $zip = Get-ChildItem dist -Filter "*.zip" | Select-Object -First 1 -ExpandProperty FullName
           $sha = "$zip.sha256"
+          $raw = Join-Path (Split-Path $zip) "RustDeskLocal.exe"
+          $raw_sha = "$raw.sha256"
           $notes = @"
           RustDeskLocal $tag（Windows x64，仅局域网使用）
 
@@ -94,4 +101,4 @@ jobs:
 
           校验文件：$(Split-Path $sha -Leaf)，请下载后核对 SHA256。
           "@
-          gh release create $tag $zip $sha --title "RustDeskLocal $tag" --notes $notes --verify-tag
+          gh release create $tag $zip $sha $raw $raw_sha --title "RustDeskLocal $tag" --notes $notes --verify-tag
