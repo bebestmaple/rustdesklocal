@@ -1670,6 +1670,10 @@ fn 受信任设备可跳过双重认证且错误令牌无效() {
     assert!(grant.expires_at > now + 29 * 24 * 3600);
     let host_device_id = session.info().device_id.clone();
     session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "首次会话关闭后应释放会话占位"
+    );
 
     // 被控端已记录该受信任设备（仅保存令牌摘要）
     let trusted = state.trusted_clients();
@@ -1686,6 +1690,10 @@ fn 受信任设备可跳过双重认证且错误令牌无效() {
     let mut session = ClientSession::connect(second).expect("受信任设备应免验证码连接");
     assert!(session.trust_grant().is_none());
     session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "免验证码会话关闭后应释放会话占位"
+    );
 
     // 错误令牌仍要求验证码
     let mut bad = ConnectOptions::new(addr, "880012", "主控端");
