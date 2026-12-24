@@ -348,11 +348,13 @@ pub enum ClientEvent {
         height: u32,
         png: Vec<u8>,
     },
-    /// 被控端剪贴板富文本变化（HTML / RTF / 纯文本回退）
+    /// 被控端剪贴板富文本变化（HTML / RTF / 纯文本回退 / SVG / Excel XML）
     ClipboardRich {
         html: Option<String>,
         rtf: Option<String>,
         text: Option<String>,
+        svg: Option<String>,
+        excel_xml: Option<String>,
     },
     /// 被控端剪贴板中出现文件列表（可按批次拉取同步）
     RemoteClipboardFiles {
@@ -630,17 +632,21 @@ impl ClientSession {
         write_locked(&self.writer, FrameKind::Clipboard, &payload).map_err(|e| e.to_string())
     }
 
-    /// 发送剪贴板富文本（HTML / RTF / 纯文本回退）到被控端。
+    /// 发送剪贴板富文本（HTML / RTF / 纯文本回退 / SVG / Excel XML）到被控端。
     pub fn send_clipboard_rich(
         &self,
         html: Option<&str>,
         rtf: Option<&str>,
         text: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
     ) -> Result<(), String> {
         let msg = ClipboardRichMsg {
             html: html.map(str::to_string),
             rtf: rtf.map(str::to_string),
             text: text.map(str::to_string),
+            svg: svg.map(str::to_string),
+            excel_xml: excel_xml.map(str::to_string),
         };
         if msg.is_empty() {
             return Err("富文本内容为空".to_string());
@@ -1643,6 +1649,8 @@ fn reader_loop(
                                     html: msg.html,
                                     rtf: msg.rtf,
                                     text: msg.text,
+                                    svg: msg.svg,
+                                    excel_xml: msg.excel_xml,
                                 });
                             }
                         }

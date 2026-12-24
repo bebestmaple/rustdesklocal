@@ -386,7 +386,16 @@ pub fn handle_connection(
     // 在回复认证成功之前获取剪贴板基准，避免主控端收到成功响应后立即复制的内容被误当成“旧内容”而漏同步
     let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> =
         Arc::new(Mutex::new(backend.create_clipboard()));
-    let (initial_seq, initial_files, initial_image, initial_text, initial_html, initial_rtf) = {
+    let (
+        initial_seq,
+        initial_files,
+        initial_image,
+        initial_text,
+        initial_html,
+        initial_rtf,
+        initial_svg,
+        initial_excel,
+    ) = {
         let mut cb = lock_clip(&clipboard);
         (
             cb.sequence_number(),
@@ -395,6 +404,8 @@ pub fn handle_connection(
             cb.get_text(),
             cb.get_html(),
             cb.get_rtf(),
+            cb.get_svg(),
+            cb.get_excel_xml(),
         )
     };
 
@@ -449,6 +460,8 @@ pub fn handle_connection(
         &initial_html,
         &initial_rtf,
         &initial_text,
+        &initial_svg,
+        &initial_excel,
     )));
     let last_image: Arc<Mutex<Option<u64>>> =
         Arc::new(Mutex::new(initial_image.as_deref().map(content_hash)));
@@ -614,21 +627,26 @@ pub fn handle_connection(
                         if msg.is_empty() {
                             continue;
                         }
-                        let ok = lock_clip(&clipboard).set_rich(
+                        let ok = lock_clip(&clipboard).set_rich_ext(
                             msg.html.as_deref(),
                             msg.rtf.as_deref(),
                             msg.text.as_deref(),
+                            msg.svg.as_deref(),
+                            msg.excel_xml.as_deref(),
                         );
                         if ok {
-                            *lock_mutex(&last_rich) = rich_hash(&msg.html, &msg.rtf, &msg.text);
+                            *lock_mutex(&last_rich) =
+                                rich_hash(&msg.html, &msg.rtf, &msg.text, &msg.svg, &msg.excel_xml);
                             *lock_mutex(&last_clip) = msg.text.clone();
                             *lock_mutex(&last_image) = None;
                             *lock_mutex(&last_files_sig) = None;
                             lock_mutex(&remote_batches).clear();
                             log::debug!(
-                                "已写入主控端同步的富文本剪贴板（HTML={} RTF={}）",
+                                "已写入主控端同步的富文本剪贴板（HTML={} RTF={} SVG={} Excel={}）",
                                 msg.html.is_some(),
-                                msg.rtf.is_some()
+                                msg.rtf.is_some(),
+                                msg.svg.is_some(),
+                                msg.excel_xml.is_some()
                             );
                         } else {
                             log::warn!("写入富文本剪贴板失败");
@@ -1707,7 +1725,7 @@ fn clipboard_loop(
         if !permission_enabled(permissions, PermissionKind::Clipboard) {
             continue;
         }
-        let (files, image_png, html, rtf, text) = {
+        let (files, image_png, html, rtf, text, svg, excel_xml) = {
             let mut cb = lock_clip(clipboard);
             let seq = cb.sequence_number();
             if seq == last_seq {
@@ -1720,6 +1738,8 @@ fn clipboard_loop(
                 cb.get_html(),
                 cb.get_rtf(),
                 cb.get_text(),
+                cb.get_svg(),
+                cb.get_excel_xml(),
             )
         };
 
@@ -1787,15 +1807,27 @@ fn clipboard_loop(
             continue;
         }
 
-        // 3. 富文本（HTML / RTF），优先于纯文本以保留格式
+        // 3. 富文本（HTML / RTF / SVG / Excel XML），优先于纯文本以保留格式
         let rich = ClipboardRichMsg {
             html: html.filter(|s| !s.is_empty()),
             rtf: rtf.filter(|s| !s.is_empty()),
             text: text.clone().filter(|s| !s.is_empty()),
+            svg: svg.filter(|s| !s.is_empty()),
+            excel_xml: excel_xml.filter(|s| !s.is_empty()),
         };
-        // 仅当确实带有 HTML/RTF 时才走富文本帧；只有纯文本仍走 Clipboard 帧保持兼容
-        if rich.html.is_some() || rich.rtf.is_some() {
-            let sig = rich_hash(&rich.html, &rich.rtf, &rich.text);
+        // 仅当确实带有扩展富文本格式时才走富文本帧；只有纯文本仍走 Clipboard 帧保持兼容
+        if rich.html.is_some()
+            || rich.rtf.is_some()
+            || rich.svg.is_some()
+            || rich.excel_xml.is_some()
+        {
+            let sig = rich_hash(
+                &rich.html,
+                &rich.rtf,
+                &rich.text,
+                &rich.svg,
+                &rich.excel_xml,
+            );
             if *lock_mutex(last_rich) == sig {
                 continue;
             }
@@ -1847,9 +1879,15 @@ fn clipboard_loop(
 }
 
 /// 计算富文本剪贴板内容的指纹；没有任何富文本格式时返回 `None`。
-fn rich_hash(html: &Option<String>, rtf: &Option<String>, text: &Option<String>) -> Option<u64> {
+fn rich_hash(
+    html: &Option<String>,
+    rtf: &Option<String>,
+    text: &Option<String>,
+    svg: &Option<String>,
+    excel_xml: &Option<String>,
+) -> Option<u64> {
     let has = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
-    if !has(html) && !has(rtf) {
+    if !has(html) && !has(rtf) && !has(svg) && !has(excel_xml) {
         return None;
     }
     let mut data = Vec::new();
@@ -1867,6 +1905,16 @@ fn rich_hash(html: &Option<String>, rtf: &Option<String>, text: &Option<String>)
         data.extend_from_slice(b"T");
         data.extend_from_slice(&(text.len() as u64).to_be_bytes());
         data.extend_from_slice(text.as_bytes());
+    }
+    if let Some(svg) = svg.as_deref().filter(|s| !s.is_empty()) {
+        data.extend_from_slice(b"S");
+        data.extend_from_slice(&(svg.len() as u64).to_be_bytes());
+        data.extend_from_slice(svg.as_bytes());
+    }
+    if let Some(xml) = excel_xml.as_deref().filter(|s| !s.is_empty()) {
+        data.extend_from_slice(b"X");
+        data.extend_from_slice(&(xml.len() as u64).to_be_bytes());
+        data.extend_from_slice(xml.as_bytes());
     }
     Some(content_hash(&data))
 }

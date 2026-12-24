@@ -1269,7 +1269,7 @@ fn 会话权限限制键鼠与剪贴板并可实时恢复() {
     // 禁用剪贴板：主控端写入被忽略
     session.send_clipboard("blocked").unwrap();
     session
-        .send_clipboard_rich(Some("<b>blocked</b>"), None, Some("blocked"))
+        .send_clipboard_rich(Some("<b>blocked</b>"), None, Some("blocked"), None, None)
         .unwrap();
     sleep(Duration::from_millis(250));
     assert_eq!(
@@ -1369,44 +1369,70 @@ fn 富文本剪贴板可双向同步html与rtf() {
     let mut session =
         ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
 
-    // 主控端 -> 被控端：HTML + RTF + 纯文本回退一次性写入
+    // 主控端 -> 被控端：HTML + RTF + 纯文本 + SVG + Excel XML 一次性写入
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>"#;
+    let excel = r#"<?xml version="1.0"?><Workbook><Worksheet><Row><Cell><Data>1</Data></Cell></Row></Worksheet></Workbook>"#;
     session
         .send_clipboard_rich(
             Some("<p><b>主控端</b></p>"),
             Some(r"{\rtf1\b 主控端}"),
             Some("主控端"),
+            Some(svg),
+            Some(excel),
         )
         .unwrap();
     assert!(wait_until(Duration::from_secs(3), || {
         let cb = backend.clipboard();
-        let cb = cb.lock().unwrap();
-        let mut cb = cb;
+        let mut cb = cb.lock().unwrap();
         cb.get_html().as_deref() == Some("<p><b>主控端</b></p>")
             && cb.get_rtf().as_deref() == Some(r"{\rtf1\b 主控端}")
             && cb.get_text().as_deref() == Some("主控端")
+            && cb.get_svg().as_deref() == Some(svg)
+            && cb.get_excel_xml().as_deref() == Some(excel)
     }));
 
-    // 被控端 -> 主控端：被控端复制富文本后应推送 ClipboardRich 事件
+    // 被控端 -> 主控端：被控端复制富文本（含 SVG/Excel）后应推送 ClipboardRich 事件
     {
         let cb = backend.clipboard();
         let mut cb = cb.lock().unwrap();
-        assert!(cb.set_rich(
+        assert!(cb.set_rich_ext(
             Some("<i>被控端</i>"),
             Some(r"{\rtf1\i 被控端}"),
-            Some("被控端")
+            Some("被控端"),
+            Some("<svg><circle r=\"2\"/></svg>"),
+            Some("<Workbook><Worksheet/></Workbook>")
         ));
     }
     let got = wait_for(&session, Duration::from_secs(3), |e| {
         matches!(
             e,
-            ClientEvent::ClipboardRich { html: Some(h), rtf: Some(r), text: Some(t) }
-                if h == "<i>被控端</i>" && r == r"{\rtf1\i 被控端}" && t == "被控端"
+            ClientEvent::ClipboardRich { html: Some(h), rtf: Some(r), text: Some(t), svg: Some(s), excel_xml: Some(x) }
+                if h == "<i>被控端</i>"
+                    && r == r"{\rtf1\i 被控端}"
+                    && t == "被控端"
+                    && s == r#"<svg><circle r="2"/></svg>"#
+                    && x == "<Workbook><Worksheet/></Workbook>"
         )
     });
-    assert!(got.is_some(), "应收到被控端富文本剪贴板事件");
+    assert!(
+        got.is_some(),
+        "应收到被控端富文本剪贴板事件（含 SVG/Excel）"
+    );
+
+    // 仅 SVG 也属于有效富文本
+    session
+        .send_clipboard_rich(None, None, None, Some("<svg/>"), None)
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        backend.clipboard().lock().unwrap().get_svg().as_deref() == Some("<svg/>")
+    }));
 
     // 空富文本不允许发送
-    assert!(session.send_clipboard_rich(None, None, None).is_err());
+    assert!(
+        session
+            .send_clipboard_rich(None, None, None, None, None)
+            .is_err()
+    );
     session.close();
     assert!(wait_until(Duration::from_secs(4), || !_state.is_busy()));
     host.stop();

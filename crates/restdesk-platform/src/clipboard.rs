@@ -44,6 +44,32 @@ pub trait ClipboardAccess: Send {
     fn set_rich(&mut self, _html: Option<&str>, _rtf: Option<&str>, _text: Option<&str>) -> bool {
         false
     }
+    /// 一次性写入扩展富文本剪贴板：在 HTML/RTF/纯文本之外还包含 SVG 与 Excel `XML Spreadsheet`。
+    fn set_rich_ext(
+        &mut self,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        text: Option<&str>,
+        _svg: Option<&str>,
+        _excel_xml: Option<&str>,
+    ) -> bool {
+        if html.is_none() && rtf.is_none() && text.is_none() {
+            return false;
+        }
+        self.set_rich(html, rtf, text)
+    }
+    /// 读取剪贴板中的 SVG 矢量图文本，没有时返回 `None`。
+    fn get_svg(&mut self) -> Option<String> {
+        None
+    }
+    /// 将 SVG 文本作为图片写入剪贴板，成功返回 `true`。
+    fn set_image_svg(&mut self, _svg: &str) -> bool {
+        false
+    }
+    /// 读取剪贴板中的 Excel `XML Spreadsheet` 数据，没有时返回 `None`。
+    fn get_excel_xml(&mut self) -> Option<String> {
+        None
+    }
     /// 剪贴板序列号：内容每变化一次系统会使其递增，可用于轮询检测变化。
     fn sequence_number(&self) -> u32;
 }
@@ -56,6 +82,8 @@ pub struct MemoryClipboard {
     image: Mutex<Option<Vec<u8>>>,
     html: Mutex<Option<String>>,
     rtf: Mutex<Option<String>>,
+    svg: Mutex<Option<String>>,
+    excel_xml: Mutex<Option<String>>,
     seq: AtomicU32,
 }
 
@@ -79,6 +107,8 @@ impl ClipboardAccess for MemoryClipboard {
         *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.svg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.excel_xml.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -97,6 +127,8 @@ impl ClipboardAccess for MemoryClipboard {
         *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.svg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.excel_xml.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -114,6 +146,8 @@ impl ClipboardAccess for MemoryClipboard {
         self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.svg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.excel_xml.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -127,21 +161,63 @@ impl ClipboardAccess for MemoryClipboard {
     }
 
     fn set_rich(&mut self, html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> bool {
+        self.set_rich_ext(html, rtf, text, None, None)
+    }
+
+    fn set_rich_ext(
+        &mut self,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        text: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
+    ) -> bool {
         let html = html.filter(|s| !s.is_empty());
         let rtf = rtf.filter(|s| !s.is_empty());
         let text = text.filter(|s| !s.is_empty());
-        if html.is_none() && rtf.is_none() && text.is_none() {
+        let svg = svg.filter(|s| !s.is_empty());
+        let excel_xml = excel_xml.filter(|s| !s.is_empty());
+        if html.is_none() && rtf.is_none() && text.is_none() && svg.is_none() && excel_xml.is_none()
+        {
             return false;
         }
         *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html.map(str::to_string);
         *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = rtf.map(str::to_string);
         *self.text.lock().unwrap_or_else(|e| e.into_inner()) =
             text.map(str::to_string).unwrap_or_default();
+        *self.svg.lock().unwrap_or_else(|e| e.into_inner()) = svg.map(str::to_string);
+        *self.excel_xml.lock().unwrap_or_else(|e| e.into_inner()) = excel_xml.map(str::to_string);
         // 富文本 / 图片 / 文件列表互斥
         self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.seq.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    fn get_svg(&mut self) -> Option<String> {
+        self.svg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_image_svg(&mut self, svg: &str) -> bool {
+        if svg.is_empty() {
+            return false;
+        }
+        *self.svg.lock().unwrap_or_else(|e| e.into_inner()) = Some(svg.to_string());
+        self.text.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.image.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.excel_xml.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn get_excel_xml(&mut self) -> Option<String> {
+        self.excel_xml
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn sequence_number(&self) -> u32 {
@@ -291,5 +367,35 @@ mod tests {
         assert!(cb.set_rich(None, Some(r"{\rtf1 x}"), None));
         assert!(cb.set_files(&[PathBuf::from("b.txt")]));
         assert!(cb.get_rtf().is_none());
+    }
+
+    #[test]
+    fn 内存剪贴板扩展支持svg与excel_xml() {
+        let mut cb = MemoryClipboard::new();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="2" height="2"/></svg>"#;
+        let xml = r#"<?xml version="1.0"?><Workbook><Worksheet/></Workbook>"#;
+        assert!(cb.set_rich_ext(Some("<b>x</b>"), None, Some("x"), Some(svg), Some(xml)));
+        assert_eq!(cb.get_svg().as_deref(), Some(svg));
+        assert_eq!(cb.get_excel_xml().as_deref(), Some(xml));
+        assert_eq!(cb.get_html().as_deref(), Some("<b>x</b>"));
+
+        // 仅 SVG 也可作为富文本写入；写入普通图片 SVG 会清空 HTML/Excel
+        assert!(!cb.set_image_svg(""));
+        assert!(cb.set_image_svg("<svg/>"));
+        assert_eq!(cb.get_svg().as_deref(), Some("<svg/>"));
+        assert!(cb.get_html().is_none());
+        assert!(cb.get_excel_xml().is_none());
+
+        // 写入纯文本清空 SVG 与 Excel XML
+        assert!(cb.set_rich_ext(
+            None,
+            None,
+            Some("plain"),
+            Some("<svg/>"),
+            Some("<Workbook/>")
+        ));
+        assert!(cb.set_text("plain"));
+        assert!(cb.get_svg().is_none());
+        assert!(cb.get_excel_xml().is_none());
     }
 }

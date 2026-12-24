@@ -878,13 +878,23 @@ pub struct ClipboardRichMsg {
     pub rtf: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// SVG 矢量图文本（参照 RustDesk 的 ImageSvg 剪贴板格式）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<String>,
+    /// Excel 专用 `XML Spreadsheet` 数据（保留单元格格式/公式）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excel_xml: Option<String>,
 }
 
 impl ClipboardRichMsg {
     /// 是否没有携带任何有效内容。
     pub fn is_empty(&self) -> bool {
         let empty = |v: &Option<String>| v.as_deref().is_none_or(str::is_empty);
-        empty(&self.html) && empty(&self.rtf) && empty(&self.text)
+        empty(&self.html)
+            && empty(&self.rtf)
+            && empty(&self.text)
+            && empty(&self.svg)
+            && empty(&self.excel_xml)
     }
 }
 
@@ -1851,23 +1861,42 @@ mod tests {
             html: Some("<b>你好</b>".into()),
             rtf: Some(r"{\rtf1\ansi 你好}".into()),
             text: Some("你好".into()),
+            svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()),
+            excel_xml: Some("<?xml version=\"1.0\"?><Workbook/>".into()),
         };
         assert!(!msg.is_empty());
         let back: ClipboardRichMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
         assert_eq!(back, msg);
+        // 仅 Excel XML 或仅 SVG 也算非空
+        assert!(
+            !ClipboardRichMsg {
+                excel_xml: Some("<Workbook/>".into()),
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !ClipboardRichMsg {
+                svg: Some("<svg/>".into()),
+                ..Default::default()
+            }
+            .is_empty()
+        );
 
         let only_html = ClipboardRichMsg {
             html: Some("<i>x</i>".into()),
-            rtf: None,
-            text: None,
+            ..Default::default()
         };
         let json = String::from_utf8(encode_json(&only_html).unwrap()).unwrap();
         assert!(!json.contains("rtf"));
         assert!(!json.contains("text"));
+        assert!(!json.contains("svg"));
+        assert!(!json.contains("excel_xml"));
         // 旧报文缺省字段解析为 None
         let legacy: ClipboardRichMsg = decode_json(br#"{"html":"<p>a</p>"}"#).unwrap();
         assert_eq!(legacy.html.as_deref(), Some("<p>a</p>"));
         assert!(legacy.rtf.is_none() && legacy.text.is_none());
+        assert!(legacy.svg.is_none() && legacy.excel_xml.is_none());
         assert!(ClipboardRichMsg::default().is_empty());
         assert!(
             ClipboardRichMsg {

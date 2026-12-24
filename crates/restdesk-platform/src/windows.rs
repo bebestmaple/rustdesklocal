@@ -706,6 +706,38 @@ fn rtf_format() -> u32 {
     unsafe { RegisterClipboardFormatW(wide_null("Rich Text Format").as_ptr()) }
 }
 
+/// 注册的剪贴板 SVG 格式号（浏览器/Office 常用的 `image/svg+xml` 与兼容名 `SVG Image`）。
+fn svg_formats() -> [u32; 2] {
+    unsafe {
+        [
+            RegisterClipboardFormatW(wide_null("image/svg+xml").as_ptr()),
+            RegisterClipboardFormatW(wide_null("SVG Image").as_ptr()),
+        ]
+    }
+}
+
+/// 注册的剪贴板 Excel `XML Spreadsheet` 格式号（参照 RustDesk 的 Excel 专用格式）。
+fn excel_xml_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(wide_null("XML Spreadsheet").as_ptr()) }
+}
+
+/// 将剪贴板原始字节解码为文本：兼容 UTF-16LE BOM 与 UTF-8，并去掉末尾 NUL。
+pub(crate) fn decode_clipboard_text(bytes: &[u8]) -> String {
+    let mut raw = bytes;
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_string();
+    }
+    String::from_utf8_lossy(raw)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
 /// 用 HTML 片段构造 Windows `CF_HTML` 负载（含 10 位偏移量的文本头与片段标记）。
 ///
 /// 偏移量按 UTF-8 字节计算；头部的数字宽度固定为 10，因此先以 0 占位计算长度即可得到稳定偏移。
@@ -1126,10 +1158,24 @@ impl ClipboardAccess for WindowsClipboard {
     }
 
     fn set_rich(&mut self, html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> bool {
+        self.set_rich_ext(html, rtf, text, None, None)
+    }
+
+    fn set_rich_ext(
+        &mut self,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        text: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
+    ) -> bool {
         let html = html.filter(|s| !s.is_empty());
         let rtf = rtf.filter(|s| !s.is_empty());
         let text = text.filter(|s| !s.is_empty());
-        if html.is_none() && rtf.is_none() && text.is_none() {
+        let svg = svg.filter(|s| !s.is_empty());
+        let excel_xml = excel_xml.filter(|s| !s.is_empty());
+        if html.is_none() && rtf.is_none() && text.is_none() && svg.is_none() && excel_xml.is_none()
+        {
             return false;
         }
         unsafe {
@@ -1158,6 +1204,28 @@ impl ClipboardAccess for WindowsClipboard {
                         return false;
                     }
                 }
+                if let Some(svg) = svg {
+                    let fmts = svg_formats();
+                    if fmts.iter().any(|f| *f == 0) {
+                        return false;
+                    }
+                    let mut bytes = svg.as_bytes().to_vec();
+                    bytes.push(0);
+                    if fmts.iter().any(|f| !set_clipboard_bytes(*f, &bytes)) {
+                        return false;
+                    }
+                }
+                if let Some(xml) = excel_xml {
+                    let fmt = excel_xml_format();
+                    if fmt == 0 {
+                        return false;
+                    }
+                    let mut bytes = xml.as_bytes().to_vec();
+                    bytes.push(0);
+                    if !set_clipboard_bytes(fmt, &bytes) {
+                        return false;
+                    }
+                }
                 if let Some(text) = text {
                     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                     let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
@@ -1169,6 +1237,54 @@ impl ClipboardAccess for WindowsClipboard {
             })();
             CloseClipboard();
             ok
+        }
+    }
+
+    fn get_svg(&mut self) -> Option<String> {
+        let fmts = svg_formats();
+        if fmts.iter().all(|f| *f == 0) {
+            return None;
+        }
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return None;
+            }
+            let bytes = fmts
+                .iter()
+                .find(|f| **f != 0 && IsClipboardFormatAvailable(**f) != 0)
+                .and_then(|f| read_clipboard_bytes(*f));
+            CloseClipboard();
+            let bytes = bytes?;
+            let svg = decode_clipboard_text(&bytes);
+            if svg.is_empty() { None } else { Some(svg) }
+        }
+    }
+
+    fn set_image_svg(&mut self, svg: &str) -> bool {
+        if svg.is_empty() {
+            return false;
+        }
+        self.set_rich_ext(None, None, None, Some(svg), None)
+    }
+
+    fn get_excel_xml(&mut self) -> Option<String> {
+        let fmt = excel_xml_format();
+        if fmt == 0 {
+            return None;
+        }
+        unsafe {
+            if !open_clipboard_with_retry() {
+                return None;
+            }
+            let bytes = if IsClipboardFormatAvailable(fmt) != 0 {
+                read_clipboard_bytes(fmt)
+            } else {
+                None
+            };
+            CloseClipboard();
+            let bytes = bytes?;
+            let xml = decode_clipboard_text(&bytes);
+            if xml.is_empty() { None } else { Some(xml) }
         }
     }
 
@@ -1512,5 +1628,40 @@ mod tests {
         assert!(cb.set_text("clean"));
         assert!(cb.get_html().is_none());
         assert!(cb.get_rtf().is_none());
+    }
+
+    #[test]
+    fn windows_剪贴板svg与excel_xml写入读回() {
+        let _guard = CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cb = create_clipboard();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><circle cx="2" cy="2" r="2"/></svg>"#;
+        let xml = r#"<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet/></Workbook>"#;
+        assert!(
+            cb.set_rich_ext(
+                Some("<p>表格</p>"),
+                None,
+                Some("1\t2"),
+                Some(svg),
+                Some(xml)
+            ),
+            "写入 SVG/Excel 扩展富文本剪贴板失败"
+        );
+        assert_eq!(cb.get_svg().as_deref(), Some(svg));
+        assert_eq!(cb.get_excel_xml().as_deref(), Some(xml));
+        assert_eq!(cb.get_html().as_deref(), Some("<p>表格</p>"));
+        assert_eq!(cb.get_text().as_deref(), Some("1\t2"));
+
+        // 单独写入 SVG 图片
+        assert!(cb.set_image_svg("<svg/>"));
+        assert_eq!(cb.get_svg().as_deref(), Some("<svg/>"));
+        assert!(cb.get_html().is_none());
+        assert!(cb.get_excel_xml().is_none());
+
+        // 普通文本清空扩展格式
+        assert!(cb.set_text("clean"));
+        assert!(cb.get_svg().is_none());
+        assert!(cb.get_excel_xml().is_none());
     }
 }

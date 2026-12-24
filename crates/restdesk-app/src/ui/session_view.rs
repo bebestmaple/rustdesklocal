@@ -196,12 +196,20 @@ pub fn image_signature(png: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// 富文本剪贴板签名（HTML / RTF / 纯文本回退），用于避免已同步的富文本又被传回被控端。
-pub fn rich_signature(html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> u64 {
+/// 富文本剪贴板签名（HTML / RTF / 纯文本回退 / SVG / Excel XML），用于避免已同步的富文本又被传回被控端。
+pub fn rich_signature(
+    html: Option<&str>,
+    rtf: Option<&str>,
+    text: Option<&str>,
+    svg: Option<&str>,
+    excel_xml: Option<&str>,
+) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     html.hash(&mut hasher);
     rtf.hash(&mut hasher);
     text.hash(&mut hasher);
+    svg.hash(&mut hasher);
+    excel_xml.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -816,12 +824,20 @@ impl SessionView {
             }
             return;
         }
-        // 富文本（HTML / RTF）优先于纯文本，保留字体、颜色、链接等格式
+        // 富文本（HTML / RTF / SVG / Excel XML）优先于纯文本，保留字体、颜色、链接、矢量图与表格格式
         let html = self.local_clipboard.get_html();
         let rtf = self.local_clipboard.get_rtf();
+        let svg = self.local_clipboard.get_svg();
+        let excel_xml = self.local_clipboard.get_excel_xml();
         let fallback_text = self.local_clipboard.get_text();
-        if html.is_some() || rtf.is_some() {
-            let sig = rich_signature(html.as_deref(), rtf.as_deref(), fallback_text.as_deref());
+        if html.is_some() || rtf.is_some() || svg.is_some() || excel_xml.is_some() {
+            let sig = rich_signature(
+                html.as_deref(),
+                rtf.as_deref(),
+                fallback_text.as_deref(),
+                svg.as_deref(),
+                excel_xml.as_deref(),
+            );
             if self.last_synced_rich == Some(sig) {
                 return;
             }
@@ -829,6 +845,8 @@ impl SessionView {
                 html.as_deref(),
                 rtf.as_deref(),
                 fallback_text.as_deref(),
+                svg.as_deref(),
+                excel_xml.as_deref(),
             ) {
                 Ok(()) => {
                     self.last_synced_rich = Some(sig);
@@ -836,7 +854,11 @@ impl SessionView {
                     self.last_synced_files = None;
                     self.last_synced_image = None;
                     self.clipboard_flash = Some(Instant::now());
-                    self.set_notice(if html.is_some() {
+                    self.set_notice(if svg.is_some() {
+                        "已同步本机剪贴板矢量图（SVG）"
+                    } else if excel_xml.is_some() {
+                        "已同步本机剪贴板表格（Excel XML）"
+                    } else if html.is_some() {
                         "已同步本机剪贴板富文本（HTML）"
                     } else {
                         "已同步本机剪贴板富文本（RTF）"
@@ -2098,12 +2120,20 @@ impl SessionView {
                         self.clipboard_flash = Some(Instant::now());
                     }
                 }
-                Ok(ClientEvent::ClipboardRich { html, rtf, text }) => {
+                Ok(ClientEvent::ClipboardRich {
+                    html,
+                    rtf,
+                    text,
+                    svg,
+                    excel_xml,
+                }) => {
                     if self.clipboard_sync {
-                        let ok = self.local_clipboard.set_rich(
+                        let ok = self.local_clipboard.set_rich_ext(
                             html.as_deref(),
                             rtf.as_deref(),
                             text.as_deref(),
+                            svg.as_deref(),
+                            excel_xml.as_deref(),
                         );
                         if ok {
                             self.last_clip_seq = self.local_clipboard.sequence_number();
@@ -2112,13 +2142,19 @@ impl SessionView {
                             html.as_deref(),
                             rtf.as_deref(),
                             text.as_deref(),
+                            svg.as_deref(),
+                            excel_xml.as_deref(),
                         ));
                         self.last_synced_clip = text;
                         self.last_synced_files = None;
                         self.last_synced_image = None;
                         self.record_clipboard_seq();
                         self.clipboard_flash = Some(Instant::now());
-                        self.set_notice(if html.is_some() {
+                        self.set_notice(if svg.is_some() {
+                            "已同步被控端剪贴板矢量图（SVG）"
+                        } else if excel_xml.is_some() {
+                            "已同步被控端剪贴板表格（Excel XML）"
+                        } else if html.is_some() {
                             "已同步被控端剪贴板富文本（HTML）"
                         } else {
                             "已同步被控端剪贴板富文本（RTF）"
@@ -3202,19 +3238,43 @@ mod tests {
         assert!(s.contains("4480×1640"));
         assert!(!s.contains("主屏"));
 
-        let base = rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"));
+        let base = rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None);
         assert_eq!(
             base,
-            rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"))
+            rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None)
         );
         assert_ne!(
             base,
-            rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x"))
+            rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None)
         );
-        assert_ne!(base, rich_signature(Some("<b>x</b>"), None, Some("x")));
         assert_ne!(
             base,
-            rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("y"))
+            rich_signature(Some("<b>x</b>"), None, Some("x"), None, None)
+        );
+        assert_ne!(
+            base,
+            rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("y"), None, None)
+        );
+        // SVG 与 Excel XML 参与签名
+        assert_ne!(
+            base,
+            rich_signature(
+                Some("<b>x</b>"),
+                Some(r"{\rtf1 x}"),
+                Some("x"),
+                Some("<svg/>"),
+                None
+            )
+        );
+        assert_ne!(
+            base,
+            rich_signature(
+                Some("<b>x</b>"),
+                Some(r"{\rtf1 x}"),
+                Some("x"),
+                None,
+                Some("<Workbook/>")
+            )
         );
     }
 
