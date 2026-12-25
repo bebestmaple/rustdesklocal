@@ -56,6 +56,7 @@ pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBu
     hc.fps = cfg.fps;
     hc.quality = cfg.quality;
     hc.dxgi_capture = cfg.dxgi_capture;
+    hc.adaptive_bitrate = cfg.adaptive_bitrate;
     hc.encryption = cfg.encryption_mode;
     hc.password = cfg.fixed_password.clone();
     hc.totp_secret = cfg.totp_secret.clone();
@@ -75,6 +76,7 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_fps(cfg.fps);
     st.set_quality(cfg.quality);
     st.set_dxgi_capture(cfg.dxgi_capture);
+    st.set_adaptive_bitrate(cfg.adaptive_bitrate);
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
     st.set_trusted_clients(cfg.trusted_clients.clone());
@@ -199,9 +201,12 @@ mod tests {
         cfg.device_id = "123456789".into();
         let mut hc = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
         assert!(hc.dxgi_capture, "默认配置应开启 DirectX 采集");
+        assert!(hc.adaptive_bitrate, "默认配置应开启自适应码率");
         cfg.dxgi_capture = false;
+        cfg.adaptive_bitrate = false;
         let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
         assert!(!hc_off.dxgi_capture);
+        assert!(!hc_off.adaptive_bitrate);
 
         // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
         hc.control_port = 0;
@@ -209,8 +214,11 @@ mod tests {
             HostService::start(hc, std::sync::Arc::new(restdesk_host::SystemBackend)).unwrap();
         apply_live_settings(&svc.state(), &cfg);
         assert!(!svc.state().dxgi_capture());
+        assert!(!svc.state().adaptive_bitrate());
         cfg.dxgi_capture = true;
+        cfg.adaptive_bitrate = true;
         apply_live_settings(&svc.state(), &cfg);
         assert!(svc.state().dxgi_capture());
+        assert!(svc.state().adaptive_bitrate());
     }
 }

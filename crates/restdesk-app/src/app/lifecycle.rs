@@ -484,6 +484,7 @@ impl RustDeskLocalApp {
         new_cfg.fps = self.settings_fps.clamp(1, 60);
         new_cfg.quality = self.settings_quality.clamp(10, 95);
         new_cfg.dxgi_capture = self.settings_dxgi_capture;
+        new_cfg.adaptive_bitrate = self.settings_adaptive_bitrate;
         new_cfg.encryption_mode = self.settings_encryption;
         new_cfg.privacy_lock_input = self.settings_privacy_lock;
         new_cfg.keyboard_mode = self.settings_keyboard_mode;

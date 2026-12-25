@@ -930,6 +930,26 @@ pub struct PongMsg {
     pub host_ts_ms: u64,
 }
 
+/// 双向：延迟探针（对应 RustDesk 的 `TestDelay`）。
+///
+/// 被控端与视频帧走同一条连接发送探针，主控端收到后原样回显；
+/// 被控端用“发送到收到回显”的耗时衡量视频帧之前的队列延迟。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TestDelayMsg {
+    /// 探针发起时间（仅作透传字段，兼容 RustDesk 消息结构）
+    #[serde(default)]
+    pub time: i64,
+    /// 是否由主控端发起；被控端发起的为 false，主控端只回显 `false` 的探针
+    #[serde(default)]
+    pub from_client: bool,
+    /// 最近一次测得的延迟（毫秒）
+    #[serde(default)]
+    pub last_delay: u32,
+    /// 当前码率（kbps）
+    #[serde(default)]
+    pub target_bitrate: u32,
+}
+
 /// 双向：主动断开通知。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ByeMsg {
@@ -2214,5 +2234,21 @@ mod tests {
             assert_eq!(back, msg);
         }
         assert_eq!(PermissionKind::Audio.zh_name(), "远程音频");
+    }
+
+    #[test]
+    fn 延迟探针报文编解码且缺省字段可兼容() {
+        let msg = TestDelayMsg {
+            time: 0,
+            from_client: false,
+            last_delay: 35,
+            target_bitrate: 1200,
+        };
+        let back: TestDelayMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+        // 旧版或省略字段的探针按默认值解析，不因缺少可选字段失败。
+        let legacy: TestDelayMsg = decode_json(br#"{"from_client":false}"#).unwrap();
+        assert_eq!(legacy.last_delay, 0);
+        assert_eq!(legacy.target_bitrate, 0);
     }
 }

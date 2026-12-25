@@ -236,6 +236,8 @@ pub struct HostConfig {
     pub quality: u8,
     /// 是否优先使用 DXGI 桌面复制采集（失败自动回退 GDI）
     pub dxgi_capture: bool,
+    /// 是否启用自适应码率（对应 RustDesk 的 `enable-abr` 选项，默认开启）
+    pub adaptive_bitrate: bool,
     /// 初始访问密码（沿用旧字段名：作为永久密码；为空表示未设置永久密码）
     pub password: String,
     /// 一次性密码长度（6/8/10）
@@ -274,6 +276,7 @@ impl HostConfig {
             fps: DEFAULT_FPS,
             quality: DEFAULT_QUALITY,
             dxgi_capture: true,
+            adaptive_bitrate: true,
             password: String::new(),
             one_time_password_len: 6,
             verification: VerificationMethod::Both,
@@ -549,6 +552,8 @@ pub struct HostState {
     quality: AtomicU8,
     /// 是否优先使用 DXGI 桌面复制采集
     dxgi_capture: AtomicBool,
+    /// 是否启用自适应码率（视频 QoS 的 ABR 开关）
+    adaptive_bitrate: AtomicBool,
     active: Mutex<Option<ActiveClient>>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_approval_token: AtomicU64,
@@ -605,6 +610,7 @@ impl HostState {
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
             dxgi_capture: AtomicBool::new(true),
+            adaptive_bitrate: AtomicBool::new(true),
             active: Mutex::new(None),
             pending_approval: Mutex::new(None),
             next_approval_token: AtomicU64::new(1),
@@ -1104,6 +1110,16 @@ impl HostState {
         }
     }
 
+    /// 是否启用自适应码率（对之后打开的会话生效）。
+    pub fn adaptive_bitrate(&self) -> bool {
+        self.adaptive_bitrate.load(Ordering::Relaxed)
+    }
+
+    /// 设置是否启用自适应码率（对之后打开的会话生效）。
+    pub fn set_adaptive_bitrate(&self, enabled: bool) {
+        self.adaptive_bitrate.store(enabled, Ordering::Relaxed);
+    }
+
     /// 实际监听的控制端口。
     pub fn control_port(&self) -> u16 {
         self.control_port.load(Ordering::Relaxed)
@@ -1242,6 +1258,7 @@ impl HostService {
         ));
         state.set_control_port(local_addr.port());
         state.set_dxgi_capture(config.dxgi_capture);
+        state.set_adaptive_bitrate(config.adaptive_bitrate);
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);
         state.set_trusted_clients(config.trusted_clients.clone());
@@ -1880,5 +1897,18 @@ mod tests {
         let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
         assert!(!svc.state().dxgi_capture());
         assert!(!svc.state().screen_capture_options().prefer_dxgi);
+    }
+
+    #[test]
+    fn 被控端启动时应用自适应码率开关() {
+        let cfg = HostConfig::new("123456789", "PC", 0);
+        assert!(cfg.adaptive_bitrate, "默认应开启自适应码率");
+        let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
+        assert!(svc.state().adaptive_bitrate());
+
+        let mut cfg = HostConfig::new("123456789", "PC", 0);
+        cfg.adaptive_bitrate = false;
+        let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
+        assert!(!svc.state().adaptive_bitrate());
     }
 }

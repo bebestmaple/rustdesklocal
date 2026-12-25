@@ -110,11 +110,6 @@ impl SessionView {
                     {
                         self.quality_panel = !self.quality_panel;
                     }
-                    let mut adaptive = self.adaptive;
-                    if ui.checkbox(&mut adaptive, "自适应").changed() {
-                        self.adaptive = adaptive;
-                        self.last_adaptive = Instant::now();
-                    }
 
                     ui.separator();
                     ui.label(theme::muted(format!(

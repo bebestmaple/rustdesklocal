@@ -27,7 +27,7 @@ use restdesk_protocol::message::{
     FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
     OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TrustGrant, decode_file_chunk,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant, decode_file_chunk,
     decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
     encode_image_payload, encode_json, is_valid_switch_uuid,
 };
@@ -1785,6 +1785,16 @@ fn reader_loop(
                         if let Ok(pong) = decode_json::<PongMsg>(&payload) {
                             let rtt = now_ms().saturating_sub(pong.ts_ms) as u32;
                             let _ = tx.send(ClientEvent::Latency(rtt));
+                        }
+                    }
+                    FrameKind::TestDelay => {
+                        // 被控端发来的延迟探针立即原样回显，使其能测量视频帧之前的队列延迟。
+                        if let Ok(probe) = decode_json::<TestDelayMsg>(&payload) {
+                            if !probe.from_client {
+                                if let Ok(bytes) = encode_json(&probe) {
+                                    let _ = write_locked(&writer, FrameKind::TestDelay, &bytes);
+                                }
+                            }
                         }
                     }
                     FrameKind::Privacy => {

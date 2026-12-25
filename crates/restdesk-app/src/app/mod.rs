@@ -162,6 +162,8 @@ pub struct RustDeskLocalApp {
     settings_quality: u8,
     /// 设置页：优先使用 DirectX（DXGI）捕获屏幕
     settings_dxgi_capture: bool,
+    /// 设置页：启用自适应码率（视频 QoS）
+    settings_adaptive_bitrate: bool,
     settings_fixed_pwd: String,
     /// 设置页：是否启用双重认证（2FA）
     settings_totp_enabled: bool,
@@ -257,6 +259,7 @@ impl RustDeskLocalApp {
             settings_privacy_lock: cfg.privacy_lock_input,
             settings_keyboard_mode: cfg.keyboard_mode,
             settings_dxgi_capture: cfg.dxgi_capture,
+            settings_adaptive_bitrate: cfg.adaptive_bitrate,
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
             settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,

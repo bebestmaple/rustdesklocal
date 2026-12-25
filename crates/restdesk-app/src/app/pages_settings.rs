@@ -43,6 +43,16 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
 
+                        ui.label("自适应码率");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.settings_adaptive_bitrate, "根据网络延迟自动调整");
+                            theme::help_icon(
+                                ui,
+                                "每秒发送延迟探针，网络拥塞时自动降低帧率与 JPEG 质量，网络恢复后逐步回升。对之后打开的会话生效。",
+                            );
+                        });
+                        ui.end_row();
+
                         ui.label("传输加密");
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut self.settings_encryption, EncryptionMode::Off, "关闭（明文）");

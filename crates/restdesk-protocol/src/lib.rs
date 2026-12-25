@@ -34,7 +34,7 @@ pub use message::{
     PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen,
     PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
     SUPPORTED_AUDIO_SAMPLE_RATES, SWITCH_UUID_LEN, SessionInfo, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TrustGrant, TrustedClient, VerificationMethod, VideoFrameData,
+    SystemActionMsg, TestDelayMsg, TrustGrant, TrustedClient, VerificationMethod, VideoFrameData,
     decode_file_chunk, decode_image_payload, decode_json, decode_port_forward_data,
     decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
     encode_port_forward_data, encode_video_payload, generate_switch_uuid, is_valid_switch_uuid,

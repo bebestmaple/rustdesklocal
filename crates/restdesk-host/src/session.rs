@@ -34,7 +34,7 @@ use restdesk_protocol::message::{
     FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SwitchSidesMsg, SystemActionMsg, decode_file_chunk,
+    RemoteFileEntry, SessionInfo, SwitchSidesMsg, SystemActionMsg, TestDelayMsg, decode_file_chunk,
     decode_image_payload, decode_json, decode_port_forward_data, encode_file_chunk,
     encode_image_payload, encode_json, encode_port_forward_data, encode_video_payload,
 };
@@ -48,6 +48,7 @@ use crate::encode::{downscale_rgb, encode_jpeg};
 use crate::file_rx::FileReceiver;
 use crate::service::{ActiveClient, HostBackend, HostState, PasswordKind};
 use crate::switch::SwitchOutboundRequest;
+use crate::video_qos::VideoQoS;
 
 /// 等待被控端操作者点击同意的超时时间。
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -70,6 +71,39 @@ const DOWNLOAD_CHUNK: usize = 128 * 1024;
 const MAX_REMOTE_FILES: usize = 2000;
 /// 保留的远端剪贴板文件批次数。
 const MAX_REMOTE_BATCHES: usize = 8;
+/// 视频 QoS 的观看者编号（本服务单会话单观看者）。
+const QOS_VIEWER_ID: i32 = 1;
+/// 视频 QoS 的显示源名称。
+const QOS_DISPLAY: &str = "main";
+/// 视频 QoS 的探针与统计节拍（与 RustDesk 的 `TEST_DELAY_TIMEOUT` 一致）。
+const QOS_TICK: Duration = Duration::from_secs(1);
+
+/// 视频 QoS 运行时状态：读线程收到 TestDelay 回显后更新延迟，推流线程发送探针并取用帧率/质量。
+struct QosRuntime {
+    qos: VideoQoS,
+    last_test_delay: Option<Instant>,
+    network_delay: u32,
+}
+
+impl QosRuntime {
+    /// 构造会话级 QoS：默认档位取配置的帧率上限与基准 JPEG 质量。
+    fn new(adaptive_bitrate: bool, fps: u8, quality: u8) -> Self {
+        let mut qos = VideoQoS::default();
+        qos.set_abr(adaptive_bitrate);
+        qos.on_connection_open(QOS_VIEWER_ID);
+        qos.user_custom_fps(QOS_VIEWER_ID, u32::from(fps.max(1)));
+        qos.user_custom_quality(QOS_VIEWER_ID, quality);
+        qos.new_display(QOS_DISPLAY.to_string());
+        qos.set_support_changing_quality(QOS_DISPLAY, true);
+        // 触发一次帧率收敛：新会话首秒保持 INIT_FPS。
+        qos.update_display_data(QOS_DISPLAY, 0);
+        Self {
+            qos,
+            last_test_delay: None,
+            network_delay: 0,
+        }
+    }
+}
 
 /// 会话内可动态调整的推流参数（由主控端 Quality 消息更新）。
 #[derive(Debug)]
@@ -407,6 +441,11 @@ pub fn handle_connection(
         ..cur_display
     };
     let ctl = Arc::new(StreamControl::new(state.fps(), state.quality()));
+    let qos = Arc::new(Mutex::new(QosRuntime::new(
+        state.adaptive_bitrate(),
+        state.fps(),
+        state.quality(),
+    )));
     let info = SessionInfo {
         device_id: state.device_id.clone(),
         hostname: state.hostname.clone(),
@@ -520,10 +559,11 @@ pub fn handle_connection(
         let stop = Arc::clone(&stop);
         let screen_slot = Arc::clone(&screen_slot);
         let client_info = client_info.clone();
+        let qos = Arc::clone(&qos);
         thread::Builder::new()
             .name("restdesk-host-stream".to_string())
             .spawn(move || {
-                stream_loop(&screen_slot, &writer, &ctl, &stop, &client_info);
+                stream_loop(&screen_slot, &writer, &ctl, &qos, &stop, &client_info);
             })
     };
     let clip_thread = {
@@ -687,6 +727,25 @@ pub fn handle_connection(
                         };
                         if let Ok(bytes) = encode_json(&pong) {
                             let _ = write_locked(&writer, FrameKind::Pong, &bytes);
+                        }
+                    }
+                }
+                FrameKind::TestDelay => {
+                    if let Ok(probe) = decode_json::<TestDelayMsg>(&payload) {
+                        if probe.from_client {
+                            // 主控端发起的探针原样回显，与 RustDesk 保持一致。
+                            if let Ok(bytes) = encode_json(&probe) {
+                                let _ = write_locked(&writer, FrameKind::TestDelay, &bytes);
+                            }
+                        } else {
+                            // 被控端自己发出的探针被回显：计算含视频排队在内的往返延迟并交给 QoS。
+                            let mut runtime = lock_mutex(&qos);
+                            if let Some(sent) = runtime.last_test_delay.take() {
+                                let delay =
+                                    sent.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                                runtime.network_delay = delay;
+                                runtime.qos.user_network_delay(QOS_VIEWER_ID, delay);
+                            }
                         }
                     }
                 }
@@ -1727,11 +1786,12 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
-/// 推流线程主循环（支持显示器切换与缩放）。
+/// 推流线程主循环（支持显示器切换、缩放与视频 QoS 自适应）。
 fn stream_loop(
     slot: &Mutex<ScreenSlot>,
     writer: &Mutex<Conn>,
     ctl: &StreamControl,
+    qos: &Mutex<QosRuntime>,
     stop: &AtomicBool,
     client: &ActiveClient,
 ) {
@@ -1744,12 +1804,87 @@ fn stream_loop(
     let start = Instant::now();
     let mut window_start = Instant::now();
     let mut window_frames: u32 = 0;
+    let mut last_fps_cap: Option<u32> = None;
+    let mut last_base_quality: Option<u8> = None;
+    let mut qos_window_start = Instant::now();
+    let mut qos_frames: u32 = 0;
+    let mut qos_bytes: u64 = 0;
+    let mut last_qos_tick = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        // 0. 视频 QoS 节拍：每秒更新实际码率与编码帧数，发送 TestDelay 探针或检查探针超时。
+        if last_qos_tick.elapsed() >= QOS_TICK {
+            last_qos_tick = Instant::now();
+            let elapsed = qos_window_start.elapsed().as_secs_f64().max(0.001);
+            let bitrate_kbps = ((qos_bytes as f64 * 8.0 / 1000.0) / elapsed)
+                .round()
+                .min(f64::from(u32::MAX)) as u32;
+            let encoded_frames = qos_frames as usize;
+            qos_frames = 0;
+            qos_bytes = 0;
+            qos_window_start = Instant::now();
+            let probe = {
+                let mut runtime = lock_mutex(qos);
+                runtime.qos.store_bitrate(bitrate_kbps);
+                runtime.qos.update_display_data(QOS_DISPLAY, encoded_frames);
+                if runtime.last_test_delay.is_none() {
+                    let msg = TestDelayMsg {
+                        time: 0,
+                        from_client: false,
+                        last_delay: runtime.network_delay,
+                        target_bitrate: runtime.qos.bitrate(),
+                    };
+                    match encode_json(&msg) {
+                        Ok(bytes) => {
+                            runtime.last_test_delay = Some(Instant::now());
+                            Some(bytes)
+                        }
+                        Err(e) => {
+                            log::debug!("编码延迟探针失败: {e}");
+                            None
+                        }
+                    }
+                } else if let Some(sent) = runtime.last_test_delay {
+                    runtime
+                        .qos
+                        .user_delay_response_elapsed(QOS_VIEWER_ID, sent.elapsed().as_millis());
+                    None
+                } else {
+                    None
+                }
+            };
+            if let Some(bytes) = probe {
+                if let Err(e) = write_locked(writer, FrameKind::TestDelay, &bytes) {
+                    log::info!("发送延迟探针失败（主控端已断开）: {e}");
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+
         let frame_start = Instant::now();
-        let fps = u32::from(ctl.fps.load(Ordering::Relaxed).max(1));
-        let quality = ctl.quality.load(Ordering::Relaxed);
+        let requested_fps = u32::from(ctl.fps.load(Ordering::Relaxed).max(1));
+        let requested_quality = ctl.quality.load(Ordering::Relaxed);
         let scale = ctl.scale.load(Ordering::Relaxed).clamp(25, 100);
+        // 主控端的画质/帧率设置同步给 QoS，取当前实际推流帧率与按比例映射后的 JPEG 质量。
+        let (fps, quality) = {
+            let mut runtime = lock_mutex(qos);
+            if last_fps_cap != Some(requested_fps) {
+                runtime.qos.user_custom_fps(QOS_VIEWER_ID, requested_fps);
+                runtime.qos.update_display_data(QOS_DISPLAY, 0);
+                last_fps_cap = Some(requested_fps);
+            }
+            if last_base_quality != Some(requested_quality) {
+                runtime
+                    .qos
+                    .user_custom_quality(QOS_VIEWER_ID, requested_quality);
+                last_base_quality = Some(requested_quality);
+            }
+            (
+                runtime.qos.fps(),
+                runtime.qos.jpeg_quality(requested_quality),
+            )
+        };
 
         // 1. 采集（持有插槽锁只做采集，切换显示器时整体替换采集源）
         let mut capture_err: Option<String> = None;
@@ -1822,6 +1957,8 @@ fn stream_loop(
         client
             .bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        qos_frames = qos_frames.saturating_add(1);
+        qos_bytes = qos_bytes.saturating_add(payload.len() as u64);
 
         // 5. 每秒统计一次实时帧率
         window_frames += 1;
@@ -2064,6 +2201,25 @@ fn rich_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 会话_qos_首秒保持初始帧率且关闭自适应码率后不进入可变码率状态() {
+        let runtime = QosRuntime::new(true, 30, 80);
+        assert!(runtime.qos.abr());
+        assert!(runtime.qos.in_vbr_state());
+        assert_eq!(runtime.qos.fps(), 15, "新会话首秒保持 INIT_FPS");
+        assert_eq!(runtime.qos.jpeg_quality(80), 80);
+
+        let runtime = QosRuntime::new(false, 30, 80);
+        assert!(!runtime.qos.abr());
+        assert!(!runtime.qos.in_vbr_state());
+        assert_eq!(runtime.qos.fps(), 15);
+
+        // 自定义帧率上限低于初始帧率时直接按上限推流
+        let runtime = QosRuntime::new(true, 5, 70);
+        assert_eq!(runtime.qos.fps(), 5);
+        assert_eq!(runtime.qos.jpeg_quality(70), 70);
+    }
 
     #[test]
     fn 内容哈希对数据变化敏感() {

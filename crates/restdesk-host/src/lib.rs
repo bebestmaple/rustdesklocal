@@ -15,6 +15,7 @@ pub mod service;
 pub mod session;
 pub mod switch;
 pub mod testing;
+pub mod video_qos;
 
 pub use encode::{EncodeError, downscale_rgb, encode_jpeg};
 pub use file_rx::FileReceiver;

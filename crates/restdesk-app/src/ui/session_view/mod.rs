@@ -622,9 +622,6 @@ pub struct SessionView {
     scale: u8,
     /// 画质预设匹配序号
     preset: usize,
-    /// 自适应画质（根据延迟/帧率自动微调 JPEG 质量）
-    adaptive: bool,
-    last_adaptive: Instant,
     /// 是否展开画质微调面板
     quality_panel: bool,
     /// 远端剪贴板文件批次
@@ -744,8 +741,6 @@ impl SessionView {
             quality,
             scale: 100,
             preset: preset_index(fps, quality, 100),
-            adaptive: false,
-            last_adaptive: Instant::now(),
             quality_panel: false,
             remote_clipboard: None,
             pending_clipboard_dl: HashSet::new(),
@@ -833,7 +828,7 @@ impl SessionView {
         &self.info.hostname
     }
 
-    /// 后台轮询：消费会话事件、刷新纹理、结算统计、同步剪贴板、自适应画质。
+    /// 后台轮询：消费会话事件、刷新纹理、结算统计、同步剪贴板。
     pub fn poll(&mut self, ctx: &egui::Context) {
         // 1. 消费会话事件
         loop {
@@ -1125,29 +1120,7 @@ impl SessionView {
             })
         });
 
-        // 4. 自适应画质：延迟偏高或帧率明显偏低时降低 JPEG 质量，网络良好时逐步恢复
-        if self.adaptive
-            && now.saturating_duration_since(self.last_adaptive) >= Duration::from_secs(3)
-        {
-            self.last_adaptive = now;
-            let slow = self.stats.latency_ms > 150
-                || (self.stats.fps > 0.0 && self.stats.fps < self.fps as f32 * 0.5);
-            let good = self.stats.latency_ms > 0 && self.stats.latency_ms < 60;
-            let old = self.quality;
-            if slow && self.quality > 30 {
-                self.quality = self.quality.saturating_sub(5).max(30);
-            } else if good && self.quality < 92 {
-                self.quality = (self.quality + 5).min(92);
-            }
-            if self.quality != old {
-                self.preset = preset_index(self.fps, self.quality, self.scale);
-                let _ = self
-                    .session
-                    .send_quality(self.fps, self.quality, self.scale);
-            }
-        }
-
-        // 5. 本机剪贴板变化 -> 发送到被控端（400ms 防抖；优先文件列表，其次图片，最后文本）
+        // 4. 本机剪贴板变化 -> 发送到被控端（400ms 防抖；优先文件列表，其次图片，最后文本）
         if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
             self.last_clip_poll = now;
             let seq = self.local_clipboard.sequence_number();
@@ -1162,7 +1135,7 @@ impl SessionView {
             }
         }
 
-        // 6. 画面静止时也保持定时重绘（刷新统计、自适应画质与剪贴板轮询）
+        // 5. 画面静止时也保持定时重绘（刷新统计与剪贴板轮询）
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 }
