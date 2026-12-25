@@ -18,6 +18,7 @@ lcov.info
 
 # 第三方源码与依赖缓存
 /vendor/
+/research/
 .cargo/registry/
 .cargo/git/
 

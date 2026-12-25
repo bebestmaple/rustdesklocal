@@ -788,6 +788,17 @@ impl SessionView {
                     }
                     self.set_notice("收到被控端发来的聊天消息");
                 }
+                Ok(ClientEvent::SystemAction { action, ok, error }) => {
+                    if ok {
+                        self.set_notice(format!("已执行：{}", action.label()));
+                    } else {
+                        self.set_notice(format!(
+                            "{} 失败：{}",
+                            action.label(),
+                            error.unwrap_or_else(|| "被控端拒绝".to_string())
+                        ));
+                    }
+                }
                 Ok(ClientEvent::Clipboard(text)) => {
                     if self.clipboard_sync {
                         let ok = self.local_clipboard.set_text(&text);

@@ -34,8 +34,8 @@ use restdesk_protocol::message::{
     FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, decode_file_chunk, decode_image_payload, decode_json,
-    decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
+    RemoteFileEntry, SessionInfo, SystemActionMsg, decode_file_chunk, decode_image_payload,
+    decode_json, decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
     encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
@@ -826,6 +826,23 @@ pub fn handle_connection(
                         };
                         if let Ok(bytes) = encode_json(&resp) {
                             let _ = write_locked(&writer, FrameKind::Privacy, &bytes);
+                        }
+                    }
+                }
+                FrameKind::SystemAction => {
+                    if let Ok(msg) = decode_json::<SystemActionMsg>(&payload) {
+                        let result = if permission_enabled(
+                            &permissions_handle,
+                            PermissionKind::KeyboardMouse,
+                        ) {
+                            log::info!("收到主控端系统快捷动作：{}", msg.action.label());
+                            backend.perform_system_action(msg.action)
+                        } else {
+                            Err("键盘/鼠标权限未开启，拒绝系统快捷动作".to_string())
+                        };
+                        let resp = SystemActionMsg::result(msg.action, result);
+                        if let Ok(bytes) = encode_json(&resp) {
+                            let _ = write_locked(&writer, FrameKind::SystemAction, &bytes);
                         }
                     }
                 }

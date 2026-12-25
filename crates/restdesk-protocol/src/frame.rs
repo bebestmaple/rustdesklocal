@@ -90,6 +90,8 @@ pub enum FrameKind {
     PortForwardData = 30,
     /// 双向：关闭一条端口转发
     PortForwardClose = 31,
+    /// 双向：远程系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启）及其执行结果
+    SystemAction = 32,
 }
 
 impl FrameKind {
@@ -127,6 +129,7 @@ impl FrameKind {
             29 => Some(Self::PortForwardResult),
             30 => Some(Self::PortForwardData),
             31 => Some(Self::PortForwardClose),
+            32 => Some(Self::SystemAction),
             _ => None,
         }
     }
@@ -306,11 +309,12 @@ mod tests {
             FrameKind::PortForwardResult,
             FrameKind::PortForwardData,
             FrameKind::PortForwardClose,
+            FrameKind::SystemAction,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(32), None);
+        assert_eq!(FrameKind::from_u8(33), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

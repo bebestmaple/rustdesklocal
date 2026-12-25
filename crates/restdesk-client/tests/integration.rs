@@ -19,7 +19,8 @@ use restdesk_host::{HostBackend, HostConfig, HostService, HostState};
 use restdesk_platform::ClipboardAccess;
 use restdesk_protocol::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode,
-    MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, VerificationMethod,
+    MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, SystemActionKind,
+    VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -1748,5 +1749,59 @@ fn 端口转发回环回显并拒绝非局域网目标() {
 
     echo_thread.join().unwrap();
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 系统快捷动作按权限执行并回传结果() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 默认键鼠权限开启：动作到达被控端后端并回传成功
+    session
+        .send_system_action(SystemActionKind::CtrlAltDel)
+        .unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::SystemAction {
+                action: SystemActionKind::CtrlAltDel,
+                ..
+            }
+        )
+    })
+    .expect("应收到系统动作结果");
+    assert!(matches!(ev, ClientEvent::SystemAction { ok: true, .. }));
+    assert_eq!(backend.system_actions(), vec![SystemActionKind::CtrlAltDel]);
+
+    // 关闭键鼠权限后，被控端拒绝执行且不触发后端副作用
+    state
+        .active()
+        .expect("应有活跃会话")
+        .set_permission(PermissionKind::KeyboardMouse, false);
+    session.send_system_action(SystemActionKind::Lock).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::SystemAction {
+                action: SystemActionKind::Lock,
+                ..
+            }
+        )
+    })
+    .expect("应收到拒绝结果");
+    match ev {
+        ClientEvent::SystemAction { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.unwrap_or_default().contains("权限"));
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(backend.system_actions(), vec![SystemActionKind::CtrlAltDel]);
+
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
     host.stop();
 }

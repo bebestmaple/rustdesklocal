@@ -4,6 +4,7 @@
 //! - 剪贴板：`CF_UNICODETEXT` 文本、`CF_HDROP` 文件列表、`CF_DIB`/PNG 图片读写 + 变化检测
 //! - DPI：`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::mem::size_of;
@@ -12,16 +13,31 @@ use std::path::PathBuf;
 use std::ptr;
 
 use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton};
-use windows_sys::Win32::Foundation::{GlobalFree, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, LPARAM, LUID, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
     GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY,
     SelectObject,
 };
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows_sys::Win32::System::Shutdown::{
+    EWX_FORCE, EWX_FORCEIFHUNG, EWX_REBOOT, ExitWindowsEx, LockWorkStation,
+    SHTDN_REASON_MAJOR_APPLICATION,
+};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
+    GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcessToken,
 };
 
 /// `MONITORINFO::dwFlags` 中的“主显示器”标志位。
@@ -72,6 +88,171 @@ pub fn enable_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+// ============================== 输入桌面切换与系统动作 ==============================
+
+/// 线程最近一次成功绑定的输入桌面句柄：切换时关闭旧句柄，避免句柄泄漏。
+struct BoundDesktop(isize);
+
+impl Drop for BoundDesktop {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseDesktop(self.0 as _);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static BOUND_DESKTOP: RefCell<Option<BoundDesktop>> = const { RefCell::new(None) };
+}
+
+/// 读取桌面对象名称（用于判断当前线程桌面是否就是输入桌面）。
+fn desktop_name(desktop: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * size_of::<u16>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+/// 当前线程所在桌面的名称（测试与桌面切换判断使用）。
+pub fn current_thread_desktop_name() -> String {
+    unsafe {
+        let h = GetThreadDesktop(GetCurrentThreadId());
+        if h.is_null() {
+            return String::new();
+        }
+        desktop_name(h).unwrap_or_default()
+    }
+}
+
+/// 把当前线程附着到系统当前的输入桌面。
+///
+/// 锁屏/登录界面/UAC 安全桌面下，输入桌面会切换到 `Winlogon`；以 SYSTEM 在活动控制台
+/// 会话中运行时，采集线程和输入注入线程调用本函数即可跟随切换。普通权限进程调用失败时
+/// 返回 `false`，调用方保持原桌面继续工作。
+///
+/// 返回值仅表示本次是否发生了桌面切换；无权限或桌面未变化均返回 `false`。
+pub fn select_input_desktop() -> bool {
+    unsafe {
+        let input = OpenInputDesktop(
+            0,
+            0,
+            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP,
+        );
+        if input.is_null() {
+            return false;
+        }
+        let current = GetThreadDesktop(GetCurrentThreadId());
+        let same = match (desktop_name(current), desktop_name(input)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            CloseDesktop(input);
+            return false;
+        }
+        if SetThreadDesktop(input) == 0 {
+            CloseDesktop(input);
+            return false;
+        }
+        // SetThreadDesktop 成功后由线程持有桌面对象；保存句柄并在下次切换时关闭旧句柄。
+        BOUND_DESKTOP.with(|cell| {
+            cell.borrow_mut().replace(BoundDesktop(input as isize));
+        });
+        log::debug!(
+            "已切换输入桌面: {}",
+            desktop_name(input).unwrap_or_default()
+        );
+        true
+    }
+}
+
+/// 启用当前进程令牌中的 `SeShutdownPrivilege`。
+fn enable_shutdown_privilege() -> Result<(), String> {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err(format!(
+                "打开进程令牌失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        if LookupPrivilegeValueW(ptr::null(), SE_SHUTDOWN_NAME, &mut luid) == 0 {
+            CloseHandle(token);
+            return Err(format!(
+                "查询关机权限失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = AdjustTokenPrivileges(token, 0, &privileges, 0, ptr::null_mut(), ptr::null_mut());
+        let err = std::io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 || err.raw_os_error() != Some(0) {
+            return Err(format!("启用关机权限失败: {err}"));
+        }
+        Ok(())
+    }
+}
+
+/// 锁定当前活动会话的工作站（需要在交互会话中执行）。
+pub fn lock_workstation() -> Result<(), String> {
+    let ok = unsafe { LockWorkStation() };
+    if ok == 0 {
+        return Err(format!(
+            "锁定工作站失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// 强制重启本机（需要管理员/SYSTEM 权限，立即重启并忽略挂起询问）。
+pub fn restart_workstation() -> Result<(), String> {
+    enable_shutdown_privilege()?;
+    let ok = unsafe {
+        ExitWindowsEx(
+            EWX_REBOOT | EWX_FORCE | EWX_FORCEIFHUNG,
+            SHTDN_REASON_MAJOR_APPLICATION,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "重启系统调用失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 // ============================== 显示器枚举与屏幕采集 ==============================
@@ -177,6 +358,8 @@ pub struct GdiScreenSource {
     /// 该显示器左上角在虚拟桌面中的坐标（BitBlt 源坐标）
     origin_x: i32,
     origin_y: i32,
+    /// 创建 `screen_dc` 时线程所在的桌面名；切换输入桌面后需要重新获取屏幕 DC
+    desktop_name: String,
 }
 
 // 安全性：GDI 句柄由本结构独占持有，创建后会被移动到推流线程并只在该线程访问；
@@ -207,6 +390,9 @@ impl GdiScreenSource {
     }
 
     fn new_with_rect(m: MonitorRect) -> Result<Self, PlatformError> {
+        // 采集源可能在后端服务模式下创建于非输入桌面，先跟随当前输入桌面
+        select_input_desktop();
+        let desktop_name = current_thread_desktop_name();
         unsafe {
             let w = m.width as i32;
             let h = m.height as i32;
@@ -263,8 +449,25 @@ impl GdiScreenSource {
                 height: h as u32,
                 origin_x: m.left,
                 origin_y: m.top,
+                desktop_name,
             })
         }
+    }
+
+    /// 输入桌面切换后，在当前线程重新获取屏幕 DC（旧 DC 仍指向切换前的桌面）。
+    fn rebind_desktop(&mut self, name: String) -> Result<(), PlatformError> {
+        let new_dc = unsafe { GetDC(ptr::null_mut()) };
+        if new_dc.is_null() {
+            return Err(PlatformError::Api("GetDC(NULL) 失败".into()));
+        }
+        if !self.screen_dc.is_null() {
+            unsafe {
+                ReleaseDC(ptr::null_mut(), self.screen_dc);
+            }
+        }
+        self.screen_dc = new_dc;
+        self.desktop_name = name;
+        Ok(())
     }
 }
 
@@ -274,6 +477,12 @@ impl ScreenSource for GdiScreenSource {
     }
 
     fn capture(&mut self, out: &mut ScreenFrame) -> Result<(), PlatformError> {
+        // 锁屏/登录界面/UAC 安全桌面下跟随系统输入桌面，重新绑定屏幕 DC 再抓屏
+        select_input_desktop();
+        let name = current_thread_desktop_name();
+        if name != self.desktop_name {
+            self.rebind_desktop(name)?;
+        }
         let ok = unsafe {
             BitBlt(
                 self.mem_dc,
@@ -601,6 +810,8 @@ impl WindowsInputSink {
 
 impl InputSink for WindowsInputSink {
     fn dispatch(&mut self, event: &InputEvent) {
+        // 注入目标为调用线程桌面：锁屏/登录/UAC 时附着到当前输入桌面
+        select_input_desktop();
         match event {
             InputEvent::MouseMove { x, y } => {
                 self.mouse_abs(*x, *y, 0, 0);
@@ -723,7 +934,7 @@ fn excel_xml_format() -> u32 {
 
 /// 将剪贴板原始字节解码为文本：兼容 UTF-16LE BOM 与 UTF-8，并去掉末尾 NUL。
 pub(crate) fn decode_clipboard_text(bytes: &[u8]) -> String {
-    let mut raw = bytes;
+    let raw = bytes;
     if raw.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = raw[2..]
             .chunks_exact(2)

@@ -19,7 +19,7 @@ use restdesk_platform::{
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
     ApprovalMode, AuthFail, ChatMsg, DisplayInfo, EncryptionMode, PermissionKind, Permissions,
-    TrustedClient, VerificationMethod, is_ip_allowed,
+    SystemActionKind, TrustedClient, VerificationMethod, is_ip_allowed,
 };
 
 use crate::session::handle_connection;
@@ -63,6 +63,14 @@ pub trait HostBackend: Send + Sync {
         let _ = index;
         self.create_screen()
     }
+    /// 执行远程系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启）。
+    ///
+    /// 默认实现直接返回“不支持”，由后台服务 worker 或测试替身覆盖。
+    fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {
+        let _ = action;
+        Err("被控端未启用系统快捷动作".to_string())
+    }
+
     /// 为一次会话创建“全部显示器”合并采集源（按虚拟桌面坐标拼接）。
     fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
         let displays = self.list_displays();
@@ -105,6 +113,17 @@ impl HostBackend for SystemBackend {
 
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         create_screen_source_for(index)
+    }
+
+    fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {
+        match action {
+            // SendSAS 必须由 LocalSystem 后台服务进程调用，普通/未安装服务时明确拒绝
+            SystemActionKind::CtrlAltDel => {
+                Err("Ctrl+Alt+Del 需要被控端安装并运行后台服务".to_string())
+            }
+            SystemActionKind::Lock => restdesk_platform::system::lock_workstation(),
+            SystemActionKind::Restart => restdesk_platform::system::restart_workstation(),
+        }
     }
 }
 

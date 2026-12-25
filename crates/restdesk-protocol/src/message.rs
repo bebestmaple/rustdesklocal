@@ -1018,6 +1018,68 @@ impl PrivacyMsg {
     }
 }
 
+/// 远程系统快捷动作（参照 RustDesk 会话“安全注意序列 / 锁定 / 重启”菜单）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemActionKind {
+    /// 发送 Ctrl+Alt+Del（需要被控端安装后台服务）
+    CtrlAltDel,
+    /// 锁定被控端工作站
+    Lock,
+    /// 重启被控端
+    Restart,
+}
+
+impl SystemActionKind {
+    /// 动作的中文名称（用于界面与日志）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltDel => "Ctrl+Alt+Del",
+            Self::Lock => "锁定远端",
+            Self::Restart => "重启远端",
+        }
+    }
+}
+
+/// 双向：远程系统快捷动作请求与执行结果。
+///
+/// 主控端发送 `action`（此时忽略 `ok/error`），被控端执行后回发同一结构的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemActionMsg {
+    pub action: SystemActionKind,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl SystemActionMsg {
+    /// 主控端发起的动作请求。
+    pub fn request(action: SystemActionKind) -> Self {
+        Self {
+            action,
+            ok: false,
+            error: None,
+        }
+    }
+
+    /// 被控端回发的执行结果。
+    pub fn result(action: SystemActionKind, result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self {
+                action,
+                ok: true,
+                error: None,
+            },
+            Err(error) => Self {
+                action,
+                ok: false,
+                error: Some(error),
+            },
+        }
+    }
+}
+
 /// 文件块负载头长度：`id(4, BE)`。
 pub const FILE_CHUNK_HEADER_LEN: usize = 4;
 
@@ -1966,6 +2028,23 @@ mod tests {
         assert!(ChatMsg::sanitize("   ").is_err());
         assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS)).is_ok());
         assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn 系统动作报文与结果回传编解码() {
+        assert_eq!(
+            crate::frame::FrameKind::from_u8(32),
+            Some(crate::frame::FrameKind::SystemAction)
+        );
+        let req = SystemActionMsg::request(SystemActionKind::Restart);
+        let back: SystemActionMsg = decode_json(&encode_json(&req).unwrap()).unwrap();
+        assert_eq!(back, req);
+        let ok = SystemActionMsg::result(SystemActionKind::Lock, Ok(()));
+        assert!(ok.ok && ok.error.is_none());
+        let err = SystemActionMsg::result(SystemActionKind::CtrlAltDel, Err("需要后台服务".into()));
+        let back: SystemActionMsg = decode_json(&encode_json(&err).unwrap()).unwrap();
+        assert_eq!(back.error.as_deref(), Some("需要后台服务"));
+        assert_eq!(SystemActionKind::CtrlAltDel.label(), "Ctrl+Alt+Del");
     }
 
     #[test]

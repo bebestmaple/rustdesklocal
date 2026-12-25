@@ -9,7 +9,7 @@ use restdesk_platform::clipboard::{ClipboardAccess, MemoryClipboard};
 use restdesk_platform::input::{InputSink, RecordingInputSink};
 use restdesk_platform::screen::{ScreenSource, SyntheticScreenSource};
 use restdesk_platform::{PlatformError, PrivacyOptions, PrivacyReport};
-use restdesk_protocol::{DisplayInfo, InputEvent, PrivacyMode};
+use restdesk_protocol::{DisplayInfo, InputEvent, PrivacyMode, SystemActionKind};
 
 use crate::service::HostBackend;
 
@@ -23,6 +23,7 @@ pub struct TestBackend {
     screen_created: Arc<AtomicUsize>,
     privacy: RecordingPrivacy,
     displays: Vec<DisplayInfo>,
+    system_actions: Arc<Mutex<Vec<SystemActionKind>>>,
 }
 
 impl TestBackend {
@@ -59,7 +60,16 @@ impl TestBackend {
             screen_created: Arc::new(AtomicUsize::new(0)),
             privacy: RecordingPrivacy::new(),
             displays,
+            system_actions: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// 已执行过的远程系统快捷动作。
+    pub fn system_actions(&self) -> Vec<SystemActionKind> {
+        self.system_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 共享的隐私屏记录器（测试可读取模拟遮罩的开关状态）。
@@ -307,6 +317,14 @@ impl HostBackend for TestBackend {
 
     fn create_privacy(&self) -> Box<dyn restdesk_platform::PrivacyShield> {
         Box::new(self.privacy.clone())
+    }
+
+    fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {
+        self.system_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(action);
+        Ok(())
     }
 }
 

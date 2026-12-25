@@ -26,8 +26,9 @@ use restdesk_protocol::message::{
     FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
-    SessionInfo, TrustGrant, decode_file_chunk, decode_image_payload, decode_json,
-    decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
+    SessionInfo, SystemActionKind, SystemActionMsg, TrustGrant, decode_file_chunk,
+    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    encode_image_payload, encode_json,
 };
 use restdesk_transport::Conn;
 
@@ -375,6 +376,12 @@ pub enum ClientEvent {
     Display(DisplayInfo),
     /// 收到被控端发送的聊天消息（参照 RustDesk 文字聊天）
     Chat(String),
+    /// 被控端返回的系统快捷动作执行结果
+    SystemAction {
+        action: SystemActionKind,
+        ok: bool,
+        error: Option<String>,
+    },
     /// 文件传输进度/结果
     FileTransfer(FileTransferUpdate),
     /// 连接已断开（含原因）
@@ -844,6 +851,14 @@ impl ClientSession {
             return Err(format!("创建下载线程失败: {e}"));
         }
         Ok(id)
+    }
+
+    /// 向被控端发送系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启），结果通过事件返回。
+    pub fn send_system_action(&self, action: SystemActionKind) -> Result<(), String> {
+        let payload = encode_json(&SystemActionMsg::request(action))
+            .map_err(|e| format!("编码系统动作失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SystemAction, &payload)
+            .map_err(|e| format!("发送系统动作失败：{e}"))
     }
 
     /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。
@@ -1625,6 +1640,15 @@ fn reader_loop(
                             if let Ok(text) = ChatMsg::sanitize(&msg.text) {
                                 let _ = tx.send(ClientEvent::Chat(text));
                             }
+                        }
+                    }
+                    FrameKind::SystemAction => {
+                        if let Ok(msg) = decode_json::<SystemActionMsg>(&payload) {
+                            let _ = tx.send(ClientEvent::SystemAction {
+                                action: msg.action,
+                                ok: msg.ok,
+                                error: msg.error,
+                            });
                         }
                     }
                     FrameKind::Clipboard => {

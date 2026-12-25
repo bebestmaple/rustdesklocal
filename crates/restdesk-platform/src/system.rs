@@ -40,6 +40,55 @@ pub fn default_receive_dir() -> std::path::PathBuf {
     }
 }
 
+/// 让当前线程附着到系统当前输入桌面（锁屏/登录/UAC 安全桌面）。
+///
+/// 非 Windows 平台返回 `false`；无权限或桌面未变化也返回 `false`。
+pub fn select_input_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        crate::windows::select_input_desktop()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 锁定当前活动会话的工作站。
+pub fn lock_workstation() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::windows::lock_workstation()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台不支持锁定工作站".to_string())
+    }
+}
+
+/// 强制重启本机（需要管理员/SYSTEM 权限）。
+pub fn restart_workstation() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::windows::restart_workstation()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台不支持重启系统".to_string())
+    }
+}
+
+/// 后台服务模式下的默认接收目录。
+///
+/// SYSTEM 账户的 `USERPROFILE` 指向系统配置目录，写到公共下载目录才能被交互用户看到。
+pub fn service_receive_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("PUBLIC")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Users\Public"));
+    base.join("Downloads").join("RustDeskLocal")
+}
+
 /// 让当前进程感知高 DPI（每个显示器独立缩放）。
 ///
 /// 必须在创建任何窗口、获取屏幕尺寸之前调用。重复调用是安全的。
@@ -70,6 +119,19 @@ mod tests {
     fn dpi_初始化可重复调用() {
         enable_dpi_awareness();
         enable_dpi_awareness();
+    }
+
+    #[test]
+    fn 桌面与系统动作函数可安全调用() {
+        // 普通进程下桌面未变化，返回 false；锁屏/重启不在单测里执行
+        let _ = select_input_desktop();
+        #[cfg(not(windows))]
+        assert!(lock_workstation().is_err());
+        assert!(service_receive_dir().is_absolute());
+        assert_eq!(
+            service_receive_dir().file_name().and_then(|s| s.to_str()),
+            Some("RustDeskLocal")
+        );
     }
 
     #[test]
