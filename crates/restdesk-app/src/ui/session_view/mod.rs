@@ -16,7 +16,7 @@ use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDi
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
     DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton,
-    PrivacyMode, RemoteFileEntry, SessionInfo, merged_display_info,
+    PrivacyMode, RemoteFileEntry, SessionInfo, SystemActionKind, merged_display_info,
 };
 
 use crate::infra::file_dialog;
@@ -659,6 +659,8 @@ pub struct SessionView {
     port_forward_bindings: Vec<PortForwardBinding>,
     /// 端口转发错误提示
     port_forward_error: Option<String>,
+    /// 等待确认的高风险远程系统动作（目前仅远程重启需要二次确认）
+    system_action_confirm: Option<SystemActionKind>,
 }
 
 impl SessionView {
@@ -746,12 +748,21 @@ impl SessionView {
             port_forward_local_port: String::new(),
             port_forward_bindings: Vec::new(),
             port_forward_error: None,
+            system_action_confirm: None,
         }
     }
 
     /// 在工具条上显示一条短暂提示（4 秒后自动消失）。
     pub(super) fn set_notice(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    /// 向被控端发送远程系统动作（Ctrl+Alt+Del / 锁定 / 重启）。
+    pub(super) fn send_system_action(&mut self, action: SystemActionKind) {
+        match self.session.send_system_action(action) {
+            Ok(()) => self.set_notice(format!("已发送：{}", action.label())),
+            Err(e) => self.set_notice(format!("{} 发送失败：{e}", action.label())),
+        }
     }
 
     /// 取走会话异常结束原因（若已断开则返回 `Some`）。

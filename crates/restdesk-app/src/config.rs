@@ -15,7 +15,7 @@ use restdesk_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::infra::secret::{is_protected, protect_secret, unprotect_secret};
+use crate::infra::secret::{SecretScope, is_protected, protect_secret_scoped, unprotect_secret};
 
 /// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +193,14 @@ impl AppConfig {
 
 impl AppConfig {
     /// 从文件加载配置；文件不存在或内容损坏时返回默认配置。
+    ///
+    /// 同时兼容当前用户作用域（`dpapi:`）与本机作用域（`dpapim:`）密文。
     pub fn load(path: &Path) -> Self {
+        Self::load_scoped(path, SecretScope::User)
+    }
+
+    /// 按指定作用域从文件加载配置（读取时自动识别密文作用域）。
+    pub fn load_scoped(path: &Path, _scope: SecretScope) -> Self {
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
                 Ok(mut cfg) => {
@@ -259,8 +266,14 @@ impl AppConfig {
         }
     }
 
-    /// 保存配置（自动创建父目录；永久密码使用 DPAPI 加密后落盘，不写明文）。
+    /// 保存配置（自动创建父目录；永久密码使用当前用户 DPAPI 加密后落盘，不写明文）。
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.save_scoped(path, SecretScope::User)
+    }
+
+    /// 按指定作用域保存配置（后台服务共享配置使用本机作用域，SYSTEM 与桌面端均可解密）。
+    pub fn save_scoped(&self, path: &Path, scope: SecretScope) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -268,18 +281,18 @@ impl AppConfig {
         disk.fixed_password_protected = if self.fixed_password.is_empty() {
             String::new()
         } else {
-            protect_secret(&self.fixed_password)
+            protect_secret_scoped(&self.fixed_password, scope)
         };
         disk.totp_secret_protected = if self.totp_secret.is_empty() {
             String::new()
         } else {
-            protect_secret(&self.totp_secret)
+            protect_secret_scoped(&self.totp_secret, scope)
         };
         disk.trust_tokens_protected = if self.trust_tokens.is_empty() {
             String::new()
         } else {
             serde_json::to_string(&self.trust_tokens)
-                .map(|s| protect_secret(&s))
+                .map(|s| protect_secret_scoped(&s, scope))
                 .unwrap_or_default()
         };
         let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
@@ -385,7 +398,13 @@ impl AppConfig {
     }
 
     /// 加载配置并修复不合法字段；文件不存在或发生修复时写回磁盘。
+    #[cfg(test)]
     pub fn load_or_init(path: &Path, seed: &str) -> Self {
+        Self::load_or_init_scoped(path, seed, SecretScope::User)
+    }
+
+    /// 按指定作用域加载并初始化配置。
+    pub fn load_or_init_scoped(path: &Path, seed: &str, scope: SecretScope) -> Self {
         let existed = path.exists();
         // 旧版配置文件曾以明文字段 `fixed_password` 保存，加载后需强制重写为密文格式
         let had_legacy_plaintext = existed
@@ -395,7 +414,7 @@ impl AppConfig {
         let mut cfg = Self::load(path);
         let changed = cfg.sanitize(seed);
         if changed || !existed || had_legacy_plaintext {
-            if let Err(e) = cfg.save(path) {
+            if let Err(e) = cfg.save_scoped(path, scope) {
                 log::warn!("保存配置 {} 失败: {e}", path.display());
             }
         }
@@ -419,6 +438,37 @@ pub fn config_path() -> PathBuf {
 /// 日志目录。
 pub fn log_dir() -> PathBuf {
     data_dir().join("logs")
+}
+
+/// 后台服务共享数据目录：`%ProgramData%\RustDeskLocal`（非 Windows 回退到数据目录）。
+pub fn service_data_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("RustDeskLocal")
+}
+
+/// 后台服务共享配置文件路径。
+pub fn service_config_path() -> PathBuf {
+    service_data_dir().join("config.json")
+}
+
+/// 后台服务日志目录。
+pub fn service_log_dir() -> PathBuf {
+    service_data_dir().join("logs")
+}
+
+/// 根据当前是否已就绪后台服务配置选择配置路径与加密作用域。
+///
+/// 只要共享配置文件存在（安装服务时由安装程序写入），桌面端和服务 worker 就使用同一份
+/// 本机作用域配置，保证设备码、密码、权限和受信任设备一致。
+pub fn resolve_config_target(service_installed: bool) -> (PathBuf, SecretScope) {
+    let service_path = service_config_path();
+    if service_installed && service_path.exists() {
+        (service_path, SecretScope::Machine)
+    } else {
+        (config_path(), SecretScope::User)
+    }
 }
 
 #[cfg(test)]
@@ -717,5 +767,26 @@ mod tests {
             p.ends_with("restdesk-local/config.json") || p.ends_with("restdesk-local\\config.json")
         );
         assert!(log_dir().ends_with("logs"));
+        assert!(
+            service_config_path().ends_with("RustDeskLocal\\config.json")
+                || service_config_path().ends_with("RustDeskLocal/config.json")
+        );
+    }
+
+    #[test]
+    fn 本机作用域配置保存密文并可跨作用域读取() {
+        let path = temp_path("machine-scope");
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "123456789".into();
+        cfg.fixed_password = "ServicePass-123".into();
+        cfg.totp_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into();
+        cfg.save_scoped(&path, SecretScope::Machine).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("ServicePass-123"));
+        assert!(raw.contains("dpapim:"), "共享配置应使用本机作用域密文");
+        let loaded = AppConfig::load_scoped(&path, SecretScope::Machine);
+        assert_eq!(loaded.fixed_password, "ServicePass-123");
+        assert_eq!(loaded.totp_secret, cfg.totp_secret);
+        let _ = fs::remove_file(&path);
     }
 }

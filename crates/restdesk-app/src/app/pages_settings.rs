@@ -307,13 +307,20 @@ impl RustDeskLocalApp {
                     if i < self.cfg.trusted_clients.len() {
                         self.cfg.trusted_clients.remove(i);
                         self.cfg.trusted_clients.retain(|c| c.expires_at > Self::now_secs());
-                        if let Some(h) = &self.host {
-                            h.state().set_trusted_clients(self.cfg.trusted_clients.clone());
-                        }
-                        match self.cfg.save(&self.cfg_path) {
+                        self.host_set_trusted_clients(self.cfg.trusted_clients.clone());
+                        match self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                             Ok(()) => {
-                                self.settings_message =
-                                    Some(("已移除受信任设备".to_string(), false))
+                                if self.service_mode()
+                                    && let Err(e) = self.host_reload_config()
+                                {
+                                    self.settings_message = Some((
+                                        format!("已移除受信任设备，但后台服务应用失败：{e}"),
+                                        true,
+                                    ));
+                                } else {
+                                    self.settings_message =
+                                        Some(("已移除受信任设备".to_string(), false))
+                                }
                             }
                             Err(e) => {
                                 self.settings_message =
@@ -339,11 +346,16 @@ impl RustDeskLocalApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label(theme::muted("日志文件："));
-                    ui.monospace(crate::config::log_dir().join("restdesk.log").display().to_string());
+                    let log_path = if self.service_mode() {
+                        crate::config::service_log_dir().join("service.log")
+                    } else {
+                        crate::config::log_dir().join("restdesk.log")
+                    };
+                    ui.monospace(log_path.display().to_string());
                 });
                 ui.horizontal(|ui| {
                     ui.label(theme::muted("文件接收目录："));
-                    ui.monospace(restdesk_platform::system::default_receive_dir().display().to_string());
+                    ui.monospace(self.host_snapshot.receive_dir.clone());
                 });
             });
 
@@ -358,6 +370,50 @@ impl RustDeskLocalApp {
                 ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘");
                 ui.checkbox(&mut self.settings_start_minimized, "启动后隐藏到系统托盘");
                 ui.checkbox(&mut self.settings_autostart, "开机自动启动");
+            });
+
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("后台服务").strong().size(15.0));
+                    let state = self.service_state;
+                    let color = match state {
+                        ServiceState::Running => colors::SUCCESS,
+                        ServiceState::NotInstalled => colors::MUTED,
+                        _ => colors::WARN,
+                    };
+                    ui.label(RichText::new(format!("● {}", state.label())).color(color).size(13.0));
+                    theme::help_icon(
+                        ui,
+                        "以 Windows 服务运行被控端后，可控制锁屏、登录界面与 UAC 安全桌面，并支持 Ctrl+Alt+Del、远程锁定与重启；安装和卸载需要管理员授权。",
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let busy = self.service_busy;
+                    if !self.service_installed {
+                        if ui
+                            .add_enabled(!busy, theme::primary_button("安装后台服务"))
+                            .clicked()
+                        {
+                            self.start_service_action(true);
+                        }
+                    } else {
+                        if ui
+                            .add_enabled(!busy, theme::primary_button("重新安装并启动"))
+                            .clicked()
+                        {
+                            self.start_service_action(true);
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("卸载后台服务")).clicked() {
+                            self.start_service_action(false);
+                        }
+                    }
+                    if busy {
+                        ui.label(theme::muted("正在等待管理员授权…"));
+                    }
+                });
             });
 
             ui.add_space(14.0);

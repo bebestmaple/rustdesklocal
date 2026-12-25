@@ -20,6 +20,8 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **传输加密可设置**：支持 `关闭（明文）`、`优先加密（默认）`、`强制加密` 三档；在设置页配置被控端策略，在连接对话框选择本次主控端的加密要求。双方支持时启用 **ChaCha20-Poly1305 帧级 AEAD 加密**（所有画面、输入、剪贴板、文件帧），密钥由访问密码与双方随机数经 HKDF-SHA256 派生；任一方强制、另一方关闭时拒绝连接并给出明确提示。
 - **禁止本机连本机**：`127.0.0.1`、`localhost`、`0.0.0.0` 及本机任一网卡 IP 在提交连接前即被拒绝。
 - **单会话互斥、暴力破解限速**：同一时间只允许一个主控端；同一 IP 2 分钟内连续 5 次密码错误锁定 60 秒。
+- **Windows 后台服务（锁屏/登录/UAC 安全桌面控制）**：参照 RustDesk 的常驻服务架构，可在设置页安装后台服务（需管理员授权）。服务以 LocalSystem 在会话 0 运行，负责拉起并看护当前活动控制台会话内的 SYSTEM worker，worker 负责屏幕采集、键鼠注入、文件接收与局域网发现；因此被控端锁屏、登录界面与 UAC 安全桌面均可采集与操作。桌面端通过本地命名管道与 worker 通信，配置与一次性事件统一为快照；安装后桌面端自动切换到服务模式，卸载后自动切回本地模式。
+- **远程系统动作**：会话工具条「操作」菜单支持发送 `Ctrl+Alt+Del`（由后台服务调用 `SendSAS`）、锁定远端与重启远端（需二次确认）；动作受被控端「键鼠控制」权限约束并回传执行结果。
 - **无控制台窗口**：release 版本采用 Windows GUI 子系统（PE subsystem=2），启动不弹控制台；debug 版本保留控制台便于诊断。
 
 ### 远程会话
@@ -108,9 +110,14 @@ netsh advfirewall firewall add rule name="RustDeskLocal 远程控制 (TCP 21118)
 RustDeskLocal                              启动图形界面（默认）
 RustDeskLocal --selftest                   程序自检：真实截屏 + 本机回环连接，保存证据帧与 selftest-report.txt
 RustDeskLocal --selftest --out <目录>      指定自检证据帧输出目录（默认 selftest-output）
+RustDeskLocal --service-status          查看后台服务安装/运行状态
+RustDeskLocal --install-service [--from-config <配置>]   安装并启动后台服务（需管理员权限）
+RustDeskLocal --uninstall-service       停止并卸载后台服务（需管理员权限）
 RustDeskLocal --version / -V               打印版本号
 RustDeskLocal --help / -h                  打印帮助
 ```
+
+后台服务由 Windows 服务控制管理器调用 `--service`（会话 0，LocalSystem）与 `--service-worker --token <令牌>`（活动控制台会话，SYSTEM）运行，日常无需手动执行。发布版为 GUI 子系统，在 PowerShell 中直接运行命令行子命令时建议使用 `Start-Process ... -Wait -PassThru` 或改用调试版查看输出与退出码。
 
 `--selftest` 不注入键鼠、不读写剪贴板，验证「采集 → 编码 → 加密传输 → 解码」链路。需要在**已解锁的可见桌面会话**中运行（锁屏或不可抓屏的远程会话中 GDI `BitBlt` 会失败）。发布版为 GUI 子系统，PowerShell 中请用 `Start-Process .\RustDeskLocal.exe -ArgumentList '--selftest','--out','selftest-output' -Wait` 等待结束后查看报告文件。
 
@@ -130,12 +137,21 @@ RustDeskLocal --help / -h                  打印帮助
 
 ### 会话工具条
 
-- **第一行**：连接状态、主机名与设备码、加密状态、显示器下拉框、画质预设、画质微调面板、自适应画质、分辨率/参数/实时帧率/码率/延迟、截图、全屏、断开连接。
+- **第一行**：连接状态、主机名与设备码、加密状态、显示器下拉框、画质预设、画质微调面板、自适应画质、分辨率/参数/实时帧率/码率/延迟、截图、操作（Ctrl+Alt+Del / 锁定远端 / 重启远端）、全屏、断开连接。
 - **画质微调**：展开后可调帧率（5-60）、JPEG 质量（10-95）、缩放（25%-100%）并应用；自适应画质每 3 秒根据延迟与帧率微调 JPEG 质量。
 - **第二行**：隐私屏、锁定被控端键鼠、剪贴板同步、文本直传、Win 键粘滞、只读、聊天、发送文件、发送目录、下载远端文件、下载远端剪贴板文件。
 - **下载远端文件**：输入远端绝对路径下载到本机接收目录。
 - **远端剪贴板文件**：展示被控端剪贴板文件列表，可单个下载或“下载远端剪贴板文件”全部保存并写入本机剪贴板。
 - **传输列表**：上传显示 `↑`、下载显示 `↓`，进行中显示进度条与「取消」，完成后显示保存路径或失败原因，8 秒后自动收起。
+
+### 后台服务模式
+
+设置页「后台服务」可安装或卸载 Windows 服务（安装/卸载通过 UAC 提权，状态卡片实时显示服务状态）：
+
+- 未安装时被控端在当前桌面进程内直接运行，功能不受影响；
+- 安装后服务自动启动，桌面端自动切换到服务模式并与 worker 共用 `%ProgramData%\RustDeskLocal\config.json`（敏感字段使用本机作用域 DPAPI 加密，服务与交互用户均可解密）；
+- 服务模式下可采集并控制锁屏、登录界面与 UAC 安全桌面，并支持 `Ctrl+Alt+Del`；
+- 卸载后桌面端自动切回本地模式，并把共享配置写回当前用户配置。
 
 ### 隐私屏与锁定键鼠
 
@@ -156,7 +172,9 @@ RustDeskLocal --help / -h                  打印帮助
 | --- | --- |
 | 配置文件 | `%APPDATA%\restdesk-local\config.json`（目录名沿用旧版以兼容已有配置） |
 | 日志文件 | `%APPDATA%\restdesk-local\logs\restdesk.log`（单文件上限 2 MiB，最多保留 2 份历史备份） |
-| 文件接收目录 | `%USERPROFILE%\Downloads\RustDeskLocal`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
+| 后台服务共享配置 | `%ProgramData%\RustDeskLocal\config.json`（安装服务后使用，敏感字段为本机作用域 DPAPI 密文） |
+| 后台服务日志 | `%ProgramData%\RustDeskLocal\logs\service.log`（服务与 worker 共用） |
+| 文件接收目录 | 本地模式：`%USERPROFILE%\Downloads\RustDeskLocal`；服务模式：`%PUBLIC%\Downloads\RustDeskLocal`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
 | 自检证据帧与报告 | `--selftest` 时由 `--out` 指定，默认 `selftest-output\` |
 
 配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（DPAPI 密文，格式 `dpapi:<hex>`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`ip_whitelist`、`ip_blacklist`、`fps`、`quality`、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。永久密码不写明文；旧版明文 `fixed_password` 仍可读取，并在下次加载时自动加密迁移。旧版配置缺少新增字段时自动使用兼容默认值（权限默认全部允许）；非法字段加载时自动修正。
@@ -166,12 +184,15 @@ RustDeskLocal --help / -h                  打印帮助
 ## 安全说明与已知限制
 
 - **仅限局域网**：被控端只允许私有网段来源（`10/8`、`172.16/12`、`192.168/16`、`127/8`、链路本地及 IPv6 ULA/链路本地）；不提供公网中转、打洞或中继。
-- **传输加密**：默认「优先加密」启用 ChaCha20-Poly1305 帧级 AEAD，握手与密码校验仍为挑战-响应；选择「关闭」时数据链路为明文，仅建议在完全可信的隔离网络使用。永久密码使用 Windows DPAPI（当前用户作用域）加密后写入配置，属于本项目额外的安全加固，并非照搬 RustDesk 的密码存储实现。
+- **传输加密**：默认「优先加密」启用 ChaCha20-Poly1305 帧级 AEAD，握手与密码校验仍为挑战-响应；选择「关闭」时数据链路为明文，仅建议在完全可信的隔离网络使用。永久密码、TOTP 密钥与受信任设备令牌使用 Windows DPAPI 加密后写入配置（普通模式为当前用户作用域，后台服务共享配置为本机作用域），属于本项目额外的安全加固，并非照搬 RustDesk 的密码存储实现。
+- **后台服务与安全桌面**：服务以 LocalSystem 运行，worker 以 SYSTEM 令牌运行在活动控制台会话；服务与 worker 通过仅允许 SYSTEM 与 Administrators 访问的命名管道握手，并用一次性令牌、客户端进程 PID、会话与可执行文件路径校验身份；桌面端控制管道还要求同会话、同一可执行文件。`Ctrl+Alt+Del` 由服务临时调整 `SoftwareSASGeneration` 后调用 `SendSAS`，调用结束恢复原值；该注册表策略的修改需要服务具备管理员权限。服务共享配置通过 ACL 授权给安装用户修改，其它普通用户仅可读。
 - **隐私屏实现**：采用 RustDesk 的 `WDA_EXCLUDEFROMCAPTURE` 置顶遮罩思路（未使用虚拟显示驱动或 Windows Magnifier 方案）；锁屏/安全桌面等系统限制场景可能无法完全遮蔽。
 - **键鼠锁定钩子**：依赖低级键鼠钩子；`Ctrl+Alt+Del` 等系统安全序列无法拦截（Windows 限制）。该功能不宜在本机自动化测试中开启。
 - **系统托盘与自启**：托盘图标在部分无任务栏/资源管理器异常环境下可能创建失败，此时关闭窗口将直接退出；开机自启写入当前用户注册表 `Run` 项。
 - **非 Windows 平台**：只能编译与运行不依赖平台的单元测试，无法提供真实截屏/输入注入/隐私屏/文件对话框/托盘/自启。
 - **自动化测试范围**：核心协议、传输加密、平台、被控端、主控端与桌面端纯函数均有单元/集成测试；受「禁止本机连本机」与当前自动化环境锁屏限制，真实跨机 GUI 会话与 `--selftest` 需在已解锁的可见桌面或两台电脑上手工验证。
+- **后台服务功能验证范围**：服务安装、启动、会话 0 服务 + 会话 1 worker 拉起、控制端口/UDP 发现监听、服务重启时 worker 优雅退出与重新拉起、卸载清理已实机验证；锁屏、登录界面、UAC 安全桌面下的实际采集/注入、`Ctrl+Alt+Del`、远程锁定/重启与桌面端服务模式切换的界面交互，仍需在真实锁屏/UAC 场景下人工验证。
+- **尚未实现的 RustDesk 功能**：切换控制端（Switch Sides）等功能未纳入本轮，详见后续计划。
 
 ---
 
@@ -192,7 +213,7 @@ RustDeskLocal --help / -h                  打印帮助
 │           ├── config.rs      应用配置
 │           ├── selftest.rs    程序自检
 │           ├── app/           主应用（状态与入口、生命周期、连接流程、页面、纯函数辅助）
-│           ├── infra/         基础设施（日志、密钥保护、系统集成、自动更新、原生对话框、按键映射）
+│           ├── infra/         基础设施（日志、密钥保护、后台服务与 IPC、系统集成、自动更新、原生对话框、按键映射）
 │           ├── session/       会话帧解码管线与端口转发
 │           └── ui/            主题与会话视图（session_view/ 按渲染、文件管理、文件传输、剪贴板与控制窗口拆分）
 ├── docs/architecture.md       架构设计文档
@@ -211,7 +232,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 63 + 传输 24 + 平台 39 + 被控端 51 + 主控端 47 + 桌面端 73 = 297 项）
+# 全量单元/集成测试（协议 64 + 传输 24 + 平台 40 + 被控端 51 + 主控端 48 + 桌面端 79 = 306 项）
 cargo test --workspace
 
 # 构建发布版

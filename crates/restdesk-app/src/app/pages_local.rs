@@ -67,12 +67,10 @@ impl RustDeskLocalApp {
 
                 // 底部状态区
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let (text, color) = match (&self.host, &self.session) {
-                        (Some(_), Some(s)) => {
-                            (format!("正在控制 {}", s.host_name()), colors::SUCCESS)
-                        }
-                        (Some(_), None) => ("本机可被控".to_string(), colors::SUCCESS),
-                        (None, _) => ("被控端未启动".to_string(), colors::DANGER),
+                    let (text, color) = match (self.host_snapshot.running, &self.session) {
+                        (true, Some(s)) => (format!("正在控制 {}", s.host_name()), colors::SUCCESS),
+                        (true, None) => ("本机可被控".to_string(), colors::SUCCESS),
+                        (false, _) => ("被控端未启动".to_string(), colors::DANGER),
                     };
                     ui.label(RichText::new(format!("● {text}")).color(color).size(12.5));
                     ui.label(
@@ -109,16 +107,13 @@ impl RustDeskLocalApp {
             ui.heading("本机");
             ui.add_space(4.0);
 
-            if let Some(err) = &self.host_error {
+            if let Some(err) = &self.host_snapshot.error {
                 error_banner(ui, err);
                 ui.add_space(12.0);
             }
 
             // ---- 待审批的点击同意请求（参照 RustDesk 的连接确认弹窗） ----
-            let pending = self
-                .host
-                .as_ref()
-                .and_then(|h| h.state().pending_approval());
+            let pending = self.host_snapshot.pending_approval.clone();
             if let Some(req) = pending {
                 Frame::NONE
                     .fill(Color32::from_rgb(66, 45, 12))
@@ -137,7 +132,7 @@ impl RustDeskLocalApp {
                         ui.label(
                             theme::muted(format!(
                                 "已等待 {} 秒（60 秒内未操作将自动拒绝）",
-                                req.requested_at.elapsed().as_secs()
+                                req.waited_secs
                             ))
                             .small(),
                         );
@@ -152,9 +147,7 @@ impl RustDeskLocalApp {
                             }
                             if let Some(accept) = decided {
                                 let ok = self
-                                    .host
-                                    .as_ref()
-                                    .map(|h| h.state().respond_approval(req.token, accept))
+                                    .host_respond_approval(req.token, accept)
                                     .unwrap_or(false);
                                 if ok {
                                     self.push_toast(
@@ -192,26 +185,15 @@ impl RustDeskLocalApp {
                     });
                     ui.add_space(40.0);
                     // 右：一次性密码与永久密码
-                    let one_time = self
-                        .host
-                        .as_ref()
-                        .map(|h| h.state().one_time_password())
-                        .unwrap_or_else(|| "------".to_string());
-                    let permanent = self
-                        .host
-                        .as_ref()
-                        .map(|h| h.state().permanent_password())
-                        .unwrap_or_default();
-                    let verification = self
-                        .host
-                        .as_ref()
-                        .map(|h| h.state().verification())
-                        .unwrap_or(self.cfg.verification_method);
-                    let approval = self
-                        .host
-                        .as_ref()
-                        .map(|h| h.state().approval_mode())
-                        .unwrap_or(self.cfg.approval_mode);
+                    let running = self.host_snapshot.running;
+                    let one_time = if running {
+                        self.host_snapshot.one_time_password.clone()
+                    } else {
+                        "------".to_string()
+                    };
+                    let permanent = self.host_snapshot.permanent_password.clone();
+                    let verification = self.host_snapshot.verification_method;
+                    let approval = self.host_snapshot.approval_mode;
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("一次性密码").color(colors::MUTED).size(13.0));
@@ -248,20 +230,15 @@ impl RustDeskLocalApp {
                             {
                                 self.password_visible = !self.password_visible;
                             }
-                            if ui.small_button("复制").clicked() && self.host.is_some() {
+                            if ui.small_button("复制").clicked() && running {
                                 self.copy_text(&one_time, "一次性密码已复制到剪贴板");
                             }
                             if ui.small_button("刷新").clicked() {
-                                let refreshed = if let Some(h) = &self.host {
-                                    h.state().refresh_password();
-                                    true
-                                } else {
-                                    false
-                                };
-                                if refreshed {
-                                    self.push_toast("已生成新的一次性密码", false);
-                                } else {
-                                    self.push_toast("被控端未启动，无法刷新密码", true);
+                                match self.host_refresh_password() {
+                                    Ok(()) => self.push_toast("已生成新的一次性密码", false),
+                                    Err(_) => {
+                                        self.push_toast("被控端未启动，无法刷新密码", true)
+                                    }
                                 }
                             }
                         });
@@ -294,14 +271,10 @@ impl RustDeskLocalApp {
 
                 // 被控开关与状态
                 ui.horizontal(|ui| {
-                    let mut allow = self
-                        .host
-                        .as_ref()
-                        .map(|h| !h.state().is_paused())
-                        .unwrap_or(false);
+                    let mut allow = self.host_snapshot.running && !self.host_snapshot.paused;
                     let changed = ui
                         .add_enabled(
-                            self.host.is_some(),
+                            self.host_snapshot.running,
                             egui::Checkbox::new(
                                 &mut allow,
                                 RichText::new("允许局域网内的其它设备控制本机").strong(),
@@ -309,16 +282,15 @@ impl RustDeskLocalApp {
                         )
                         .changed();
                     if changed {
-                        if let Some(h) = &self.host {
-                            h.state().set_paused(!allow);
-                            log::info!("允许被控：{allow}");
+                        match self.host_set_paused(!allow) {
+                            Ok(()) => log::info!("允许被控：{allow}"),
+                            Err(e) => self.push_toast(format!("切换被控状态失败：{e}"), true),
                         }
                     }
-                    if let Some(h) = &self.host {
-                        let st = h.state();
-                        if st.is_paused() {
-                            ui.label(RichText::new("已暂停：拒绝新的远程控制连接").color(colors::WARN));
-                        } else if st.is_busy() {
+                    if self.host_snapshot.running {
+                        if self.host_snapshot.paused {
+                            ui.label(RichText::new("已暂停").color(colors::WARN));
+                        } else if self.host_snapshot.busy {
                             ui.label(RichText::new("● 正在被远程控制").color(colors::PRIMARY));
                         } else {
                             ui.label(theme::muted("● 等待主控端连接"));
@@ -337,11 +309,7 @@ impl RustDeskLocalApp {
                         ui.set_min_height(140.0);
                         ui.label(RichText::new("连接地址").strong().size(15.0));
                         ui.add_space(4.0);
-                        let port = self
-                            .host
-                            .as_ref()
-                            .map(|h| h.local_addr().port())
-                            .unwrap_or(self.cfg.control_port);
+                        let port = self.host_snapshot.control_port;
                         let ips = discovery::local_ipv4_addresses();
                         if ips.is_empty() {
                             ui.label(theme::muted("未检测到局域网 IPv4 地址，请检查网卡连接"));
@@ -363,7 +331,7 @@ impl RustDeskLocalApp {
                         ui.set_min_height(140.0);
                         ui.label(RichText::new("当前状态").strong().size(15.0));
                         ui.add_space(4.0);
-                        match self.host.as_ref().and_then(|h| h.state().active()) {
+                        match self.host_snapshot.active.clone() {
                             Some(client) => {
                                 ui.label(
                                     RichText::new(format!("正在被控：{}", client.name))
@@ -373,31 +341,35 @@ impl RustDeskLocalApp {
                                 ui.label(theme::muted(format!("来源地址：{}", client.addr)));
                                 ui.label(theme::muted(format!(
                                     "已持续：{} 秒",
-                                    client.since.elapsed().as_secs()
+                                    client.elapsed_secs
                                 )));
                                 ui.label(theme::muted(format!(
                                     "已推送：{} 帧 · {} · {:.1} fps",
-                                    client.frames.load(Ordering::Relaxed),
-                                    theme::format_bytes(client.bytes.load(Ordering::Relaxed)),
-                                    client.fps()
+                                    client.frames,
+                                    theme::format_bytes(client.bytes),
+                                    client.fps
                                 )));
                                 ui.label(theme::muted(format!(
                                     "隐私屏：{}",
-                                    if client.is_privacy_on() { "已开启" } else { "未开启" }
+                                    if client.privacy_on { "已开启" } else { "未开启" }
                                 )));
                                 ui.label(theme::muted(format!(
                                     "传输加密：{} · 本机键鼠锁定：{}",
-                                    if client.is_encrypted() { "加密" } else { "明文" },
-                                    if client.is_privacy_locked() { "已锁定" } else { "未锁定" }
+                                    if client.encrypted { "加密" } else { "明文" },
+                                    if client.privacy_locked { "已锁定" } else { "未锁定" }
                                 )));
                                 ui.add_space(4.0);
                                 ui.label(RichText::new("本次会话权限").size(13.0));
-                                let mut perms = client.permissions();
+                                let mut perms = client.permissions;
                                 for kind in PermissionKind::ALL {
                                     let mut enabled = perms.get(kind);
                                     if ui.checkbox(&mut enabled, kind.zh_name()).changed() {
-                                        if let Some(h) = &self.host {
-                                            h.state().set_active_permission(kind, enabled);
+                                        if let Err(e) = self.host_set_active_permission(kind, enabled)
+                                        {
+                                            self.push_toast(
+                                                format!("切换会话权限失败：{e}"),
+                                                true,
+                                            );
                                         }
                                     }
                                     perms.set(kind, enabled);
@@ -408,10 +380,10 @@ impl RustDeskLocalApp {
                             }
                             None => {
                                 ui.label(theme::muted("当前没有主控端连接本机"));
-                                if let Some(h) = &self.host {
+                                if self.host_snapshot.running {
                                     ui.label(theme::muted(format!(
                                         "累计被控会话：{} 次",
-                                        h.state().sessions_total()
+                                        self.host_snapshot.sessions_total
                                     )));
                                 }
                             }
@@ -432,19 +404,12 @@ impl RustDeskLocalApp {
                     );
                 });
                 ui.add_space(4.0);
-                let receive_dir = self
-                    .host
-                    .as_ref()
-                    .map(|h| h.state().receive_dir().display().to_string())
-                    .unwrap_or_else(|| restdesk_platform::system::default_receive_dir().display().to_string());
+                let receive_dir = self.host_snapshot.receive_dir.clone();
                 ui.horizontal(|ui| {
                     ui.label(theme::muted("文件接收目录："));
                     ui.monospace(receive_dir);
                 });
-                let last = self
-                    .host
-                    .as_ref()
-                    .and_then(|h| h.state().last_received_file());
+                let last = self.host_snapshot.last_received_file.clone();
                 match last {
                     Some(path) => {
                         ui.horizontal(|ui| {
@@ -481,14 +446,14 @@ impl RustDeskLocalApp {
                 self.cfg.discovery_port
             )));
             ui.add_space(8.0);
-            let can_refresh = self.cfg.discovery_enabled && self.discovery.is_some();
+            let can_refresh = self.cfg.discovery_enabled && self.host_snapshot.discovery_running;
             if ui
                 .add_enabled(can_refresh, egui::Button::new("刷新"))
                 .clicked()
             {
-                if let Some(d) = &self.discovery {
-                    let n = d.query();
-                    self.push_toast(format!("已发送发现查询（{n} 个广播目标）"), false);
+                match self.host_discover_refresh() {
+                    Ok(n) => self.push_toast(format!("已发送发现查询（{n} 个广播目标）"), false),
+                    Err(e) => self.push_toast(e, true),
                 }
             }
             if ui.button("手动输入地址连接").clicked() {
@@ -517,14 +482,8 @@ impl RustDeskLocalApp {
                             match validate_target_not_self(addr, &discovery::local_ipv4_addresses())
                             {
                                 Err(msg) => self.push_toast(msg, true),
-                                Ok(()) => {
-                                    let added = if let Some(d) = &self.discovery {
-                                        d.add_target(addr);
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if added {
+                                Ok(()) => match self.host_discover_add_target(addr) {
+                                    Ok(()) => {
                                         self.manual_addr.clear();
                                         self.push_toast(
                                             format!(
@@ -532,10 +491,11 @@ impl RustDeskLocalApp {
                                             ),
                                             false,
                                         );
-                                    } else {
-                                        self.push_toast("局域网发现服务未启动，无法添加", true);
                                     }
-                                }
+                                    Err(e) => {
+                                        self.push_toast(format!("无法添加发现目标：{e}"), true)
+                                    }
+                                },
                             }
                         }
                         Err(msg) => self.push_toast(msg, true),
@@ -545,8 +505,8 @@ impl RustDeskLocalApp {
         });
         ui.add_space(10.0);
 
-        let devices: Vec<DeviceEntry> = self.book.list();
-        let discovery_running = self.discovery.is_some();
+        let devices = self.host_snapshot.devices.clone();
+        let discovery_running = self.host_snapshot.discovery_running;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if !self.cfg.discovery_enabled {
@@ -610,7 +570,7 @@ impl RustDeskLocalApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(theme::primary_button("连接")).clicked() {
                                     connect_request = Some((
-                                        format!("{} ({})", dev.hostname, dev.ip),
+                                        format!("{} ({})", dev.hostname, dev.socket_addr().ip()),
                                         dev.socket_addr().to_string(),
                                     ));
                                 }
@@ -647,7 +607,7 @@ impl RustDeskLocalApp {
         });
         ui.add_space(10.0);
         let favorites = self.cfg.favorites.clone();
-        let devices = self.book.list();
+        let devices = self.host_snapshot.devices.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             if favorites.is_empty() {
                 theme::card().show(ui, |ui| {
@@ -764,7 +724,7 @@ impl RustDeskLocalApp {
         });
         if clear_recent {
             self.cfg.recent.clear();
-            if let Err(e) = self.cfg.save(&self.cfg_path) {
+            if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                 self.push_toast(format!("保存配置失败：{e}"), true);
             } else {
                 self.push_toast("已清空最近连接记录", false);

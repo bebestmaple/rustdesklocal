@@ -2,28 +2,30 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke};
 use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
-use restdesk_host::{ChatLogEntry, HostConfig, HostService, SystemBackend};
+use restdesk_host::{HostService, SystemBackend};
 use restdesk_protocol::{
     ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, KeyboardMode, PermissionKind,
     Permissions, VerificationMethod,
 };
 use restdesk_transport::discovery::{
-    self, DeviceBook, DeviceEntry, DiscoveryConfig, DiscoveryHandle, start_discovery,
+    self, DeviceBook, DiscoveryConfig, DiscoveryHandle, start_discovery,
 };
 
 use crate::config::AppConfig;
+use crate::infra::secret::SecretScope;
+use crate::infra::service::{self, ChatEntryView, HostSnapshot, ServiceHostClient, ServiceState};
 use crate::infra::system_integration::{self, Tray, TrayCommand};
 use crate::infra::updater::{self, UpdateInfo};
 use crate::ui::session_view::{SessionAction, SessionView};
 use crate::ui::theme::{self, colors};
 
 mod connect;
+mod host_link;
 mod lifecycle;
 mod pages_local;
 mod pages_settings;
@@ -86,6 +88,15 @@ struct PendingConnect {
     addr: String,
 }
 
+/// 安装/卸载后台服务完成后需要切换的运行模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceOutcome {
+    /// 已安装并启动后台服务：切换到服务模式
+    Installed,
+    /// 已卸载后台服务：切回本地模式
+    Uninstalled,
+}
+
 /// 底部短暂提示。
 struct Toast {
     text: String,
@@ -97,14 +108,32 @@ struct Toast {
 pub struct RustDeskLocalApp {
     cfg: AppConfig,
     cfg_path: PathBuf,
+    /// 当前配置文件的加密作用域（本地模式为用户作用域，服务模式为本机作用域）
+    cfg_scope: SecretScope,
     hostname: String,
-    /// 本机被控端服务
+    /// 本地模式下的本机被控端服务（服务模式下为 None）
     host: Option<HostService>,
-    /// 被控端启动失败原因
+    /// 本地模式下被控端启动失败原因
     host_error: Option<String>,
-    /// 局域网发现服务
+    /// 服务模式下的 worker 控制客户端
+    service_client: Option<ServiceHostClient>,
+    /// 后台服务是否已安装
+    service_installed: bool,
+    /// 最近一次查询到的后台服务状态
+    service_state: ServiceState,
+    /// 后台服务安装/卸载（UAC 提权）进行中
+    service_busy: bool,
+    /// 后台服务安装/卸载结果通道
+    service_action_rx: Option<Receiver<Result<ServiceOutcome, String>>>,
+    /// 最近一次查询服务状态的时间
+    service_state_checked_at: Instant,
+    /// 统一的被控端状态快照（本地模式由内存构建，服务模式由 IPC 拉取）
+    host_snapshot: HostSnapshot,
+    /// 最近一次拉取快照的时间
+    last_host_poll: Instant,
+    /// 局域网发现服务（仅本地模式）
     discovery: Option<DiscoveryHandle>,
-    /// 发现到的设备簿（与发现服务共享）
+    /// 发现到的设备簿（仅本地模式，与发现服务共享）
     book: Arc<DeviceBook>,
     tab: Tab,
     /// 当前远程控制会话（主控端）
@@ -176,12 +205,18 @@ pub struct RustDeskLocalApp {
     /// 被控端聊天输入框
     host_chat_input: String,
     /// 被控端聊天记录
-    host_chat_log: Vec<ChatLogEntry>,
+    host_chat_log: Vec<ChatEntryView>,
 }
 
 impl RustDeskLocalApp {
-    /// 创建主应用：加载主题、启动被控端、局域网发现服务与系统托盘。
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, cfg_path: PathBuf) -> Self {
+    /// 创建主应用：加载主题、按配置启动本地被控端或接入后台服务、系统托盘。
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg: AppConfig,
+        cfg_path: PathBuf,
+        cfg_scope: SecretScope,
+        service_installed: bool,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         let hostname = restdesk_platform::system::hostname();
         let autostart_current = system_integration::autostart_enabled();
@@ -192,6 +227,8 @@ impl RustDeskLocalApp {
                 None
             }
         };
+        let service_state = service::query_state();
+        let service_mode = cfg_scope == SecretScope::Machine;
         let mut app = Self {
             settings_port: cfg.control_port.to_string(),
             settings_fps: cfg.fps,
@@ -230,9 +267,22 @@ impl RustDeskLocalApp {
             host_chat_log: Vec::new(),
             cfg,
             cfg_path,
+            cfg_scope,
             hostname,
             host: None,
             host_error: None,
+            service_client: if service_mode {
+                Some(ServiceHostClient::new())
+            } else {
+                None
+            },
+            service_installed,
+            service_state,
+            service_busy: false,
+            service_action_rx: None,
+            service_state_checked_at: Instant::now(),
+            host_snapshot: HostSnapshot::default(),
+            last_host_poll: Instant::now() - Duration::from_secs(1),
             discovery: None,
             book: Arc::new(DeviceBook::new()),
             tab: Tab::Local,
@@ -244,26 +294,27 @@ impl RustDeskLocalApp {
             clipboard: restdesk_platform::create_clipboard(),
             toast: None,
         };
-        app.start_host();
-        if app.cfg.discovery_enabled {
-            app.start_discovery();
+        if service_mode {
+            log::info!("后台服务模式：通过本地控制管道接入被控端 worker");
         } else {
-            log::info!("局域网自动发现已在配置中关闭，启动时不监听 UDP 发现端口");
+            app.start_host();
+            if app.cfg.discovery_enabled {
+                app.start_discovery();
+            } else {
+                log::info!("局域网自动发现已在配置中关闭，启动时不监听 UDP 发现端口");
+            }
         }
+        app.refresh_host_snapshot(true);
         app
     }
 }
 
 impl Drop for RustDeskLocalApp {
     fn drop(&mut self) {
-        // 先断开远程会话，再停止被控端与发现服务，释放端口
+        // 先断开远程会话，再停止本地被控端与发现服务，释放端口
         self.session = None;
-        if let Some(mut d) = self.discovery.take() {
-            d.stop();
-        }
-        if let Some(mut h) = self.host.take() {
-            h.stop();
-        }
+        self.stop_local_discovery();
+        self.stop_local_host();
         // 退出时恢复系统电源/屏幕空闲策略
         if self.keep_awake_active {
             system_integration::set_keep_awake(false);

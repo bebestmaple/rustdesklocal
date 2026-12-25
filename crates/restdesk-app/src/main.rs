@@ -24,6 +24,16 @@ use std::process::ExitCode;
 pub enum Cli {
     /// 启动图形界面（默认）
     Gui,
+    /// 以 Windows 服务（LocalSystem）身份运行被控端服务分发器
+    Service,
+    /// 在活动控制台会话内运行服务 worker
+    ServiceWorker { token: String },
+    /// 安装并启动后台服务（需管理员权限，可选从指定配置复制）
+    InstallService { from_config: Option<PathBuf> },
+    /// 停止并卸载后台服务（需管理员权限）
+    UninstallService,
+    /// 查询后台服务安装与运行状态
+    ServiceStatus,
     /// 运行程序自检，并把证据帧保存到指定目录
     SelfTest { out_dir: PathBuf },
     /// 打印版本号
@@ -38,6 +48,10 @@ pub enum Cli {
 pub fn parse_args(args: &[String]) -> Cli {
     let mut selftest = false;
     let mut out_dir: Option<PathBuf> = None;
+    let mut service_worker = false;
+    let mut token: Option<String> = None;
+    let mut install_service = false;
+    let mut from_config: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -45,6 +59,32 @@ pub fn parse_args(args: &[String]) -> Cli {
             "-h" | "--help" => return Cli::Help,
             "-V" | "--version" => return Cli::Version,
             "--selftest" => selftest = true,
+            "--service" => return Cli::Service,
+            "--service-worker" => service_worker = true,
+            "--install-service" => install_service = true,
+            "--uninstall-service" => return Cli::UninstallService,
+            "--service-status" => return Cli::ServiceStatus,
+            "--token" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) if !v.is_empty() => token = Some(v.clone()),
+                    _ => return Cli::Error("--token 需要指定 worker 令牌".to_string()),
+                }
+            }
+            "--from-config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) if !v.is_empty() => from_config = Some(PathBuf::from(v)),
+                    _ => return Cli::Error("--from-config 需要指定配置文件路径".to_string()),
+                }
+            }
+            other if other.starts_with("--from-config=") => {
+                let value = &other["--from-config=".len()..];
+                if value.is_empty() {
+                    return Cli::Error("--from-config 需要指定配置文件路径".to_string());
+                }
+                from_config = Some(PathBuf::from(value));
+            }
             "--out" => {
                 i += 1;
                 match args.get(i) {
@@ -63,6 +103,15 @@ pub fn parse_args(args: &[String]) -> Cli {
         }
         i += 1;
     }
+    if service_worker {
+        return match token {
+            Some(token) => Cli::ServiceWorker { token },
+            None => Cli::Error("--service-worker 需要配合 --token 使用".to_string()),
+        };
+    }
+    if install_service {
+        return Cli::InstallService { from_config };
+    }
     if selftest {
         Cli::SelfTest {
             out_dir: out_dir.unwrap_or_else(|| PathBuf::from("selftest-output")),
@@ -80,8 +129,15 @@ fn print_help() {
          \x20 RustDeskLocal                 启动图形界面（默认）\n\
          \x20 RustDeskLocal --selftest      运行程序自检：真实截屏 + 本机回环连接，保存证据帧\n\
          \x20 RustDeskLocal --selftest --out <目录>   指定自检证据帧输出目录（默认 selftest-output）\n\
+         \x20 RustDeskLocal --service-status          查看后台服务安装/运行状态\n\
+         \x20 RustDeskLocal --install-service [--from-config <配置>]   安装并启动后台服务（需管理员权限）\n\
+         \x20 RustDeskLocal --uninstall-service       停止并卸载后台服务（需管理员权限）\n\
          \x20 RustDeskLocal --version         打印版本号\n\
          \x20 RustDeskLocal --help            打印本帮助\n\
+         \n\
+         后台服务模式（由 Windows 服务控制管理器调用）:\n\
+         \x20 --service                     服务主进程（LocalSystem）\n\
+         \x20 --service-worker --token <令牌> 活动会话内的被控端 worker\n\
          \n\
          网络端口:\n\
          \x20 UDP 21117  局域网设备发现（广播/查询）\n\
@@ -171,7 +227,53 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Cli::SelfTest { out_dir } => run_selftest_cli(&out_dir),
+        Cli::Service => ExitCode::from(infra::service::daemon::run_service_dispatcher() as u8),
+        Cli::ServiceWorker { token } => {
+            ExitCode::from(infra::service::worker::run_worker(token) as u8)
+        }
+        Cli::InstallService { from_config } => run_install_service_cli(from_config.as_deref()),
+        Cli::UninstallService => run_uninstall_service_cli(),
+        Cli::ServiceStatus => {
+            let state = infra::service::query_state();
+            println!("后台服务状态：{}", state.label());
+            ExitCode::SUCCESS
+        }
         Cli::Gui => run_gui(),
+    }
+}
+
+/// 命令行安装/更新后台服务（由桌面端通过 UAC 提权调用）。
+fn run_install_service_cli(from_config: Option<&Path>) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("无法确定当前程序路径: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match infra::service::win::install_service(&exe, from_config) {
+        Ok(()) => {
+            println!("后台服务已安装并启动");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("安装后台服务失败: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 命令行卸载后台服务（由桌面端通过 UAC 提权调用）。
+fn run_uninstall_service_cli() -> ExitCode {
+    match infra::service::win::uninstall_service() {
+        Ok(()) => {
+            println!("后台服务已卸载");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("卸载后台服务失败: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -252,7 +354,6 @@ fn run_selftest_cli(out_dir: &Path) -> ExitCode {
 fn run_gui() -> ExitCode {
     // 清理上次自动更新留下的旧程序备份
     infra::updater::cleanup_old_exe();
-    let cfg_path = config::config_path();
     let hostname = restdesk_platform::system::hostname();
     let username = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -264,12 +365,20 @@ fn run_gui() -> ExitCode {
         config::log_dir().join("restdesk.log"),
         log::LevelFilter::Info,
     );
-    let cfg = config::AppConfig::load_or_init(&cfg_path, &seed);
+    // 已安装后台服务且共享配置存在时，桌面端与服务 worker 共用同一份配置
+    let service_installed = infra::service::is_installed();
+    let (cfg_path, cfg_scope) = config::resolve_config_target(service_installed);
+    let cfg = config::AppConfig::load_or_init_scoped(&cfg_path, &seed, cfg_scope);
     log::info!(
-        "RustDeskLocal {} 启动：设备码 {}，配置 {}",
+        "RustDeskLocal {} 启动：设备码 {}，配置 {}（{}）",
         env!("CARGO_PKG_VERSION"),
         cfg.device_id,
-        cfg_path.display()
+        cfg_path.display(),
+        if cfg_scope == infra::secret::SecretScope::Machine {
+            "后台服务模式"
+        } else {
+            "本地模式"
+        }
     );
 
     let viewport = eframe::egui::ViewportBuilder::default()
@@ -284,7 +393,15 @@ fn run_gui() -> ExitCode {
     let result = eframe::run_native(
         "RustDeskLocal",
         options,
-        Box::new(move |cc| Ok(Box::new(app::RustDeskLocalApp::new(cc, cfg, cfg_path)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::RustDeskLocalApp::new(
+                cc,
+                cfg,
+                cfg_path,
+                cfg_scope,
+                service_installed,
+            )))
+        }),
     );
     match result {
         Ok(()) => {
@@ -342,6 +459,46 @@ mod tests {
                 out_dir: PathBuf::from("d:/evidence")
             }
         );
+    }
+
+    #[test]
+    fn 后台服务相关参数() {
+        assert_eq!(parse_args(&args(&["--service"])), Cli::Service);
+        assert_eq!(
+            parse_args(&args(&["--service-worker", "--token", "abcd"])),
+            Cli::ServiceWorker {
+                token: "abcd".to_string()
+            }
+        );
+        assert!(matches!(
+            parse_args(&args(&["--service-worker"])),
+            Cli::Error(_)
+        ));
+        assert_eq!(
+            parse_args(&args(&["--install-service"])),
+            Cli::InstallService { from_config: None }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "--install-service",
+                "--from-config",
+                "d:/cfg.json"
+            ])),
+            Cli::InstallService {
+                from_config: Some(PathBuf::from("d:/cfg.json"))
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--install-service", "--from-config=d:/cfg.json"])),
+            Cli::InstallService {
+                from_config: Some(PathBuf::from("d:/cfg.json"))
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--uninstall-service"])),
+            Cli::UninstallService
+        );
+        assert_eq!(parse_args(&args(&["--service-status"])), Cli::ServiceStatus);
     }
 
     #[test]

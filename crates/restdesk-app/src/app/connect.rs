@@ -30,7 +30,7 @@ impl RustDeskLocalApp {
                         self.cfg.trust_tokens.insert(info.device_id.clone(), grant);
                     }
                 }
-                if let Err(e) = self.cfg.save(&self.cfg_path) {
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                     log::warn!("保存最近连接失败: {e}");
                 }
                 self.connecting = None;

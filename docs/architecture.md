@@ -211,9 +211,11 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `main.rs` | 命令行解析（`Cli::{Gui, SelfTest, Version, Help, Error}`）、DPI 感知、日志初始化、`eframe::run_native` 启动 1120×760（最小 960×640）窗口；发布版通过 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` 使用 GUI 子系统不弹控制台，`attach_parent_console()` 在命令行启动时附加父控制台并绑定 `CONOUT$/CONIN$` 标准句柄，自检报告同时写入 `<输出目录>\selftest-report.txt` |
-| `config.rs` | `AppConfig{device_id, control_port, discovery_port, discovery_enabled, fixed_password_protected, one_time_password_len, verification_method, approval_mode, host_permissions, ip_whitelist, ip_blacklist, fps, quality, ...}`，`%APPDATA%\restdesk-local\config.json` 读写、字段修复（`sanitize`）与首次生成；永久密码经 `infra/secret.rs` DPAPI 加密为 `dpapi:<hex>`，旧版明文 `fixed_password` 兼容读取并自动迁移重写；旧配置缺少 `discovery_enabled` 时为 `true`，缺少权限字段时默认全部允许 |
-| `infra/secret.rs` | Windows DPAPI（`CryptProtectData`/`CryptUnprotectData`，当前用户作用域，`CRYPTPROTECT_UI_FORBIDDEN`）加解密永久密码，落盘格式 `dpapi:<hex>`；非 Windows 平台提供可逆的占位编码仅供测试，不提供真实保护 |
+| `main.rs` | 命令行解析（`Cli::{Gui, Service, ServiceWorker, InstallService, UninstallService, ServiceStatus, SelfTest, Version, Help, Error}`）、DPI 感知、日志初始化、`eframe::run_native` 启动 1120×760（最小 960×640）窗口；发布版通过 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` 使用 GUI 子系统不弹控制台，`attach_parent_console()` 在命令行启动时附加父控制台并绑定 `CONOUT$/CONIN$` 标准句柄，自检报告同时写入 `<输出目录>\selftest-report.txt` |
+| `config.rs` | `AppConfig{device_id, control_port, discovery_port, discovery_enabled, fixed_password_protected, one_time_password_len, verification_method, approval_mode, host_permissions, ip_whitelist, ip_blacklist, fps, quality, ...}`，`%APPDATA%\restdesk-local\config.json` 读写、字段修复（`sanitize`）与首次生成；永久密码经 `infra/secret.rs` DPAPI 加密为 `dpapi:<hex>`（服务共享配置为 `dpapim:<hex>`），旧版明文 `fixed_password` 兼容读取并自动迁移重写；旧配置缺少 `discovery_enabled` 时为 `true`，缺少权限字段时默认全部允许；`resolve_config_target` 决定本地/服务模式配置路径与作用域 |
+| `infra/secret.rs` | Windows DPAPI（`CryptProtectData`/`CryptUnprotectData`，`CRYPTPROTECT_UI_FORBIDDEN`）加解密永久密码、TOTP 密钥与受信任设备令牌；普通模式 `SecretScope::User`（`dpapi:<hex>`），后台服务共享配置 `SecretScope::Machine`（`CRYPTPROTECT_LOCAL_MACHINE`，`dpapim:<hex>`），读取时同时兼容两种前缀；非 Windows 平台提供可逆的占位编码仅供测试，不提供真实保护 |
+| `infra/service/` | 后台服务与本地 IPC：`win.rs`（SCM 安装/卸载/状态、活动会话 worker 拉起、命名管道、`SendSAS`、远程锁定/重启）、`daemon.rs`（LocalSystem 服务主循环与 worker 看护）、`worker.rs`（活动会话 SYSTEM worker 被控端与发现、`HostCommand` 处理）、`client.rs`（桌面端短连接管道客户端）、`ipc.rs`（长度前缀 JSON 帧、命令/回复/`HostSnapshot`）、`mod.rs`（统一快照构建、配置热更新与公共服务函数） |
+| `app/host_link.rs` | 本地/服务模式统一被控端访问层：快照刷新（服务模式 IPC `poll` / 本地模式内存构建）、聊天与受信任设备一次性事件消费、服务安装/卸载提权编排与模式切换、被控端命令（刷新密码/暂停/审批/权限/聊天/重载配置/发现刷新与添加目标） |
 | `infra/logger.rs` | 自实现 `log::Log` 的文件日志器：UTC 时间戳、模块路径、2 MiB 轮转、最多 2 份历史备份 |
 | `session/manager.rs` | `DecodedFrame`、`decode_jpeg_frame`、`FramePipeline`：有界通道（容量 2）+ 独立解码线程，解码「最新帧覆盖旧帧」语义，解码完成请求重绘 |
 | `infra/keymap_egui.rs` | egui 按键/鼠标按键 → 协议 `KeyCode` / `MouseButton` 映射 |
@@ -243,7 +245,11 @@ GUI 主线程（eframe/egui 事件循环）
   ├─ 解码线程 restdesk-app-decode：FramePipeline，JPEG → ColorImage（最新帧优先）
   ├─ 被控端 accept 线程 + 每会话推流/读线程（restdesk-host）
   │     └─ 被控端会话内：隐私屏遮罩线程（restdesk-platform）、FileReceiver（复用会话读线程）
-  └─ 发现线程（restdesk-transport discovery，单 socket 收发；关闭自动发现时停止并丢弃句柄）
+  ├─ 发现线程（restdesk-transport discovery，单 socket 收发；关闭自动发现时停止并丢弃句柄）
+  └─ 后台服务模式（安装服务后替代本地被控端线程）：
+        SCM 服务进程（会话 0，LocalSystem）── 看护 worker、处理 SendSAS 管道
+          └─ worker 进程（活动控制台会话，SYSTEM）── HostService、发现线程、控制管道
+                └─ 桌面端 GUI 每 200ms 经 HOST_CONTROL_PIPE 发送 HostCommand/Poll 并获取 HostSnapshot
 ```
 
 ### 6.3 会话视图关键逻辑（ui/session_view/）
@@ -256,9 +262,20 @@ GUI 主线程（eframe/egui 事件循环）
 - **文件传输与展示**：工具栏「发送文件 / 发送目录」分别调用 `pick_files`/`pick_folder`，也支持把文件与目录拖入窗口；`transfers` 按编号合并上传/下载进度，显示方向箭头、进度条、「取消」按钮与最终保存路径/失败原因，结束 8 秒后移除；支持远端绝对路径下载与断点续传。
 - **隐私屏与提示**：勾选「隐私屏」与「锁定被控端键鼠」发送 `send_privacy(enabled, lock_input, PrivacyMode::Auto)`；以 `ClientEvent::PrivacyState`（含 `input_locked` 与 `message`）为准确认状态并提示，`ClientEvent::Privacy(bool)` 作为兼容回退。`notice` 在工具条显示 4 秒短暂提示。
 - **界面与系统集成**：左侧边栏导航（本机 / 局域网设备 / 收藏 / 最近连接 / 设置）；收藏与最近连接持久化到配置；`infra/system_integration.rs` 通过 `tray-icon` 提供托盘图标与菜单回调（回调写通道并 `request_repaint` 唤醒隐藏窗口），通过 `winreg` 写当前用户 Run 项实现开机自启，通过隐藏窗口方式调用 `netsh` 一键添加防火墙规则。
+- **系统动作**：工具条「操作」菜单发送 `SystemActionMsg`（`CtrlAltDel` / `Lock` / `Restart`），`Restart` 需二次确认；被控端要求 `KeyboardMouse` 权限，完成后回发 `SystemActionMsg{ok,error}` 并以工具条提示显示结果。
 - **统计与重绘**：`SessionStats` 每满 1 秒结算一次 fps 与 kbps；延迟来自 `ClientEvent::Latency`；会话期间 `request_repaint_after(200ms)`，主界面 `request_repaint_after(300ms)` 以便隐藏到托盘时仍能同步后台状态与托盘事件。
 
-### 6.4 自检（`--selftest`）
+### 6.4 后台服务模式（Windows）
+
+参照 RustDesk 的常驻服务架构，把「高权限特权动作」与「会话内桌面能力」解耦：
+
+1. **服务进程**（`--service`，由 SCM 以 LocalSystem 启动，会话 0）：`daemon.rs` 运行 `StartServiceCtrlDispatcherW`，主循环轮询 `WTSGetActiveConsoleSessionId`；发现活动会话变化或 worker 退出时，复制 `winlogon.exe` 令牌并通过 `CreateProcessAsUserW` 在活动会话拉起 `--service-worker --token <hex>`；停止时通过命名管道下发 `Stop`，超时 3 秒强制结束。
+2. **worker 进程**（运行在活动控制台会话，SYSTEM 令牌）：启动控制管道服务线程、与本地模式相同的 `HostService` 与局域网发现，使用 `%ProgramData%\RustDeskLocal\config.json`（本机作用域 DPAPI）与 `%PUBLIC%\Downloads\RustDeskLocal` 接收目录；控制端口被占用导致启动失败时每 2 秒重试，直到绑定成功。
+3. **安全管道与身份校验**：服务/worker 管道 SDDL 仅允许 SYSTEM 与 Administrators；worker 握手需携带一次性令牌，服务校验管道客户端 PID、会话、可执行文件镜像路径与令牌；桌面端控制管道允许已登录用户读写，但 worker 仅接受同会话、同一可执行文件镜像的客户端。
+4. **桌面端接入**：`ServiceHostClient` 以短连接发送 `HostCommand`（`Poll`/`RefreshPassword`/`SetPaused`/`RespondApproval`/`SetActivePermission`/`SendChat`/`ReloadConfig`/`Discover*`）并读取 `HostReply`；`HostSnapshot` 统一承载文本型本机页、设备页、审批、活跃会话、聊天、受信任设备等状态。安装/卸载通过 `ShellExecuteExW(runas)` 提权执行，安装前先停止本地被控端与发现以让出端口，失败时恢复本地模式。
+5. **安全桌面与 Ctrl+Alt+Del**：`restdesk-platform::windows` 在采集与输入注入前调用 `OpenInputDesktop`/`SetThreadDesktop` 跟随当前输入桌面，线程桌面变化后重新绑定屏幕 DC；`SendSAS(FALSE)` 由会话 0 的服务调用，临时把 `SoftwareSASGeneration` 设为 1 并在调用后恢复原值。
+
+### 6.5 自检（`--selftest`）
 
 `run_selftest(out_dir)` 用真实 `SystemBackend` 启动被控端（端口 0），再用默认 `Preferred` 加密策略的 `ClientSession` 连 `127.0.0.1`，6 秒内最多收 5 帧，逐帧 `decode_jpeg_frame` 校验并保存前 3 帧为 `selftest-frame-0N.jpg`，返回 `SelfTestReport`（屏幕尺寸、收到帧数/字节数、解码成功/失败数、是否加密、显示器数量、耗时）。它覆盖「真实截屏 → JPEG 编码 → 加密 TCP 传输 → 解码」全链路，不需要用户交互；若收不到帧会附带被控端已发出的帧数便于诊断。**必须在已解锁的可见桌面会话中运行**：锁屏或某些远程桌面断开状态下 GDI `BitBlt` 会失败（采集失败日志为“BitBlt 抓屏失败”），此时自检会明确失败并写出报告，而非伪造成功。命令行入口 `run_selftest_cli` 在打印结果的同时把同样的内容写入 `<out_dir>/selftest-report.txt`。
 
@@ -276,7 +293,8 @@ GUI 主线程（eframe/egui 事件循环）
 | 隐私屏被截屏抓到 | 每显示器置顶遮罩设置 `WDA_EXCLUDEFROMCAPTURE`；可选锁定本机键鼠：低级键鼠钩子拦截本地输入，通过 `dwExtraInfo = 0x5244534B` 放行远程注入事件，被控端 `Ctrl+P` 可强制解除。仍不防御物理摄像头、`Ctrl+Alt+Del` 安全序列等系统级绕过。 |
 | 非本机会话文件写入目标 | 仅已通过密码认证的单一主控端可在会话中触发文件接收；上传只能写到 `receive_dir` 下经清洗的相对路径；远端文件下载只能读取被控端剪贴板批次登记的文件或主控端显式输入的路径（已认证会话）。 |
 | 恶意超长帧/畸形帧 | 协议层限制 16 MiB、校验长度/类型/负载结构；剪贴板图片校验 PNG 尺寸与负载结构；非法帧断开连接。 |
-| 本地配置泄露 | 永久密码使用 Windows DPAPI（当前用户作用域）加密后保存为 `dpapi:<hex>`，配置不含明文；旧明文自动迁移；默认一次性密码不落盘。DPAPI 属于本项目安全加固，不宣称是 RustDesk 原生实现。 |
+| 本地配置泄露 | 永久密码、TOTP 密钥与受信任设备令牌使用 Windows DPAPI 加密后保存（普通配置 `dpapi:<hex>` 当前用户作用域，服务共享配置 `dpapim:<hex>` 本机作用域），配置不含明文；旧明文自动迁移；默认一次性密码不落盘。DPAPI 属于本项目安全加固，不宣称是 RustDesk 原生实现。 |
+| 后台服务权限滥用 | 服务仅通过仅允许 SYSTEM/Administrators 的管道接收 worker 握手与 `SendSAS` 请求，校验一次性令牌、客户端 PID、会话与可执行文件路径；桌面端控制管道要求同会话且同一可执行文件镜像；服务共享配置文件 ACL 仅授权安装用户修改、其它普通用户只读；`SoftwareSASGeneration` 在 `SendSAS` 调用后恢复原值。 |
 | 未授权访问 | 支持验证方式（仅随机 / 仅永久 / 两者均可）、审批方式（仅密码 / 密码+点击 / 仅点击）、IP 黑白名单；被拒绝/超时的审批返回明确 `AuthFail`。 |
 | 会话能力越权 | 键鼠、剪贴板、文件传输、隐私屏四项权限默认值由被控端配置决定，建立会话时随 `AuthResult` 下发，被控端可在会话中实时收回/恢复并立即生效。 |
 | 输入注入滥用 | 仅在一次已通过密码认证的会话中注入；文本直传经 `KEYEVENTF_UNICODE` 注入；主控端失焦自动释放按键与修饰键，避免残留按下状态。 |
@@ -284,12 +302,12 @@ GUI 主线程（eframe/egui 事件循环）
 
 ## 8. 已知限制与后续规划
 
-- **P0 尚未完成项（对照 RustDesk 清单）**：真正的 Windows Service 后台运行与锁屏/登录界面控制（RustDesk 通过系统服务 + 独立桌面进程实现）、2FA 已实现 TOTP 动态验证码（`restdesk_protocol::totp`，RFC 6238，Base32 密钥 DPAPI 加密保存；主控端缺少验证码时返回 `TotpRequired` 并在连接对话框追加输入框）与受信任设备（通过 2FA 且勾选「记住此设备（30 天）」后颁发 `TrustGrant`，被控端仅保存令牌 SHA-256 摘要，主控端令牌表经 DPAPI 加密保存；设置页支持查看与移除受信任设备）；当前仅实现 UAC 提权重启按钮。待办见 README 与任务清单。
+- **P0 进展（对照 RustDesk 清单）**：Windows 后台服务与锁屏/登录/UAC 安全桌面控制已实现（本地服务 + 活动会话 SYSTEM worker + 命名管道 IPC + `SendSAS`，支持远程 `Ctrl+Alt+Del`/锁定/重启），服务安装、启动、重启时 worker 优雅重建与卸载已实机验证；锁屏/登录/UAC 安全桌面与远程快捷动作需在真实锁屏/UAC 场景人工复验。2FA 已实现 TOTP 动态验证码（`restdesk_protocol::totp`，RFC 6238，Base32 密钥 DPAPI 加密保存；主控端缺少验证码时返回 `TotpRequired` 并在连接对话框追加输入框）与受信任设备（通过 2FA 且勾选「记住此设备（30 天）」后颁发 `TrustGrant`，被控端仅保存令牌 SHA-256 摘要，主控端令牌表经 DPAPI 加密保存；设置页支持查看与移除受信任设备）。**尚未实现**：切换控制端（Switch Sides）等。
 - **P1 / P2 尚未开始**：DXGI 采集与硬件编解码/视频 QoS、每显示器独立窗口、隐私屏放大镜/虚拟显示降级、键盘模式已实现（`KeyboardMode`：`Map` 1:1 传输/扫描码注入、`Translate` 翻译模式/Unicode 字符直传、`Legacy` 传统模式/虚拟键码注入）、阻止本机输入已由隐私屏锁定键鼠实现。P1 已完成「全部显示器合并视图」「剪贴板 HTML/RTF/SVG/Excel XML」「独立远程文件管理器（本地/远端双栏）」，并参照 RustDesk 实现了「流内文字聊天」（`Chat=27` 帧、`ChatMsg` 去空白与 4000 字符上限、双向消息窗口）、「只读模式」（主控端停止发送键鼠/文本并释放已按键，仍保留画面/剪贴板/文件/聊天）、「会话期间保持屏幕常亮」、「自动更新」（`infra/updater.rs`：GitHub Releases API 解析、版本比较、WinHTTP 下载、SHA256 校验、替换当前 exe 并重启，CI release 额外附带 `RustDeskLocal.exe` 与 `.exe.sha256`）与「本地端口转发」（`PortForwardOpen/Result/Data/Close` 帧、客户端 `PortForwardClient` 与本地监听桥接、被控端仅允许连接私有/回环目标、会话内端口转发窗口）。剩余未实现见 README 与任务清单。
 - **隐私屏实现深度**：当前为 `WDA_EXCLUDEFROMCAPTURE` 多屏置顶遮罩 + 可选低级键鼠钩子；未实现 RustDesk 的 Windows Magnifier 方案或虚拟显示驱动降级方案；锁屏/安全桌面等系统限制场景无法完全遮蔽；键鼠锁定无法拦截 `Ctrl+Alt+Del`，且自动化测试不适合开启 `lock_input=true`。
 - **传输加密边界**：帧级加密已覆盖全部业务帧，但握手阶段 `Challenge`/`Auth`/`AuthResult` 为明文（密码仍走挑战-响应，不泄露密码）；未做前向保密（会话密钥由密码 + 双方随机数派生，固定密码泄露可解密历史抓包）；未做证书/身份固定，无法防御同网段中间人主动篡改握手（会表现为密钥不一致而断线）。
 - **文件传输**：已支持目录递归、断点续传（文件级 `.part` 指纹）、取消、双向与剪贴板文件拉取；未做分块级哈希校验与多文件并发压缩；远端目录条目在剪贴板批次中会跳过（仅文件条目可下载）。独立远程文件管理器已实现本地/远端双栏窗口（`DirRequest`/`DirResponse` 帧，支持主目录/列目录/新建目录/删除/重命名、隐藏文件过滤、下载选中文件或目录到左栏当前本地目录并保留结构、上传选中本地条目/文件对话框/文件夹对话框到当前远端目录；`FileOffer.dest_dir` 指定上传目标目录，受文件传输权限约束，被控端要求绝对路径并拒绝覆盖已有目标与删除根目录）。
-- **多显示器与采集**：支持枚举全部显示器并切换；`DisplayMsg.index = ALL_DISPLAYS_INDEX (u32::MAX)` 请求“全部显示器”合并视图，`HostBackend::create_all_screens` 用 `CompositeScreenSource` 按虚拟桌面坐标拼接各 GDI 采集源（空隙填黑、支持负坐标），输入视口同步设为合并后的虚拟桌面边界。采集仍使用 GDI `BitBlt`，锁屏/断开 RDP 等不可见桌面会失败；未支持动态热插拔后自动刷新显示器列表。
+- **多显示器与采集**：支持枚举全部显示器并切换；`DisplayMsg.index = ALL_DISPLAYS_INDEX (u32::MAX)` 请求“全部显示器”合并视图，`HostBackend::create_all_screens` 用 `CompositeScreenSource` 按虚拟桌面坐标拼接各 GDI 采集源（空隙填黑、支持负坐标），输入视口同步设为合并后的虚拟桌面边界。采集仍使用 GDI `BitBlt`；本地模式下锁屏/断开 RDP 等不可见桌面会失败，安装后台服务后 worker 以 SYSTEM 运行并跟随当前输入桌面，可采集锁屏/登录/UAC 安全桌面（需实机复验）；未支持动态热插拔后自动刷新显示器列表。
 - **剪贴板**：支持文本、富文本 HTML/RTF、SVG 矢量图与 Excel `XML Spreadsheet`（`ClipboardRich` 帧，Windows 下 `HTML Format`/`Rich Text Format`/`image/svg+xml`+`SVG Image`/`XML Spreadsheet`/`CF_UNICODETEXT` 同批写入，读取时解析 `CF_HTML` 偏移提取片段并兼容 UTF-16LE BOM）、图片（PNG/CF_DIB）与文件列表（`CF_HDROP`）；优先级为文件 > 图片 > 富文本 > 文本。多内容同时复制（MultiClipboards）与安卓 FileUrl 暂未处理。
 - **输入与键位**：Unicode/输入法文本直传与 Win/Meta 粘滞已实现；`AltGr`、部分 OEM 键与多媒体键未覆盖；自编译版本在部分 Windows 环境可能拦截系统级 Win 组合键，故同时提供粘滞按钮。
 - **系统集成**：托盘/开机自启/防火墙一键放行仅 Windows；托盘创建失败时关闭窗口直接退出；一键防火墙规则需要管理员权限。
@@ -301,15 +319,15 @@ GUI 主线程（eframe/egui 事件循环）
 
 | 层级 | 内容 | 数量（当前） |
 | --- | --- | --- |
-| 协议单测 | 分帧/拆包、上限与畸形帧、消息 JSON/二进制往返、HMAC 向量、加密协商与 HKDF 密钥派生、审批/验证/权限报文兼容性、IP 规则、合并显示器边界、富文本剪贴板报文、文件管理器请求响应报文、聊天消息校验、TOTP 标准向量与时间漂移校验、端口转发报文编码、受信任设备授权报文、文件名与相对路径清洗、设备码派生与 LAN 地址判断 | 63 |
+| 协议单测 | 分帧/拆包、上限与畸形帧、消息 JSON/二进制往返、HMAC 向量、加密协商与 HKDF 密钥派生、审批/验证/权限报文兼容性、IP 规则、合并显示器边界、富文本剪贴板报文、文件管理器请求响应报文、聊天消息校验、TOTP 标准向量与时间漂移校验、端口转发报文编码、受信任设备授权报文、系统动作报文、文件名与相对路径清洗、设备码派生与 LAN 地址判断 | 64 |
 | 传输单测 | `Conn` 读写与超时、帧级 `FrameCipher` AEAD 加解密与篡改检测、发现报文解析、`DeviceBook` 去重与超时、主动查询回复、单播目标 | 24 |
-| 平台单测 | 键码映射、Unicode 文本注入与修饰键/坐标归一化、多显示器枚举与按序号采集、合成/合并屏幕源、记录型输入、内存剪贴板（文本/富文本/图片/文件互斥，SVG 与 Excel XML 扩展）、真实剪贴板 CF_HDROP 与图片/HTML/RTF/SVG/Excel XML 读写、`CF_HTML` 头偏移、隐私屏、系统辅助与默认接收目录 | 39 |
-| 被控端单测 | `AuthGuard` 限速、`HostState` 双密码/验证方式/审批/默认权限/IP 规则/加密模式/占位/隐私标志/受信任设备校验与过期清理、`SessionGuard`、`encode_jpeg` 与 `downscale_rgb`、`FileReceiver`、目录操作（列目录排序与隐藏项、新建校验、递归删除、根目录与相对路径防护、权限拒绝响应）、测试替身后端双显示器与隐私记录、完整会话流程 | 51 |
-| 主控端单测 + 集成 | `ConnectError` 文案、`FileTransferUpdate`、文件回复等待表分发、端口转发结果/数据分发；集成：连接/认证失败、双重认证验证码校验与受信任设备免验证码/错误令牌拒绝、审批接受/拒绝/密码+审批、一次性密码轮换、验证方式、权限拦截与实时切换、IP 黑名单、加密模式冲突与强制加密、合并显示器切换、富文本剪贴板双向、文件管理器列目录/新建/删除/重命名/上传到指定目录与权限限制、文字聊天双向与空消息校验、端口转发回显与非局域网目标拒绝、回环完整流程、隐私屏+锁定回退、目录递归发送、断点续传、取消、剪贴板图片双向、远端剪贴板文件拉取与按路径下载 | 12 + 35 |
-| 桌面程序单测 | 参数解析、配置读写与 DPAPI 迁移/修复、IP 规则文本解析、日志轮转、键码映射、JPEG 解码与会话视图纯函数（坐标/滚轮/修饰键/画质预设/显示器标签含全部显示器/富文本与图片与文件签名/远程文件管理器状态过滤与重置/本地目录列表排序与隐藏过滤/统计）、目标地址解析、禁连本机、文件对话框缓冲解析、防火墙命令、系统集成与托盘图标、时间格式化、自动更新版本比较与校验和、远端截图保存 PNG 与最新帧缓存、截图路径扩展名规范 | 73 |
-| 实机 | 全工作区 297 项自动化测试全绿；release 构建 PE subsystem=2；GUI 冒烟（侧边栏/本机/设备/收藏/最近/设置/连接对话框/设置持久化）截图验证；`--selftest` 在解锁可见桌面需复验（当前环境因 BitBlt 抓屏失败未通过） | 手工 |
+| 平台单测 | 键码映射、Unicode 文本注入与修饰键/坐标归一化、多显示器枚举与按序号采集、合成/合并屏幕源、记录型输入、内存剪贴板（文本/富文本/图片/文件互斥，SVG 与 Excel XML 扩展）、真实剪贴板 CF_HDROP 与图片/HTML/RTF/SVG/Excel XML 读写、`CF_HTML` 头偏移、隐私屏、输入桌面切换与桌面名、系统辅助与默认接收目录与服务接收目录 | 40 |
+| 被控端单测 | `AuthGuard` 限速、`HostState` 双密码/验证方式/审批/默认权限/IP 规则/加密模式/占位/隐私标志/受信任设备校验与过期清理、`SessionGuard`、`encode_jpeg` 与 `downscale_rgb`、`FileReceiver`、目录操作（列目录排序与隐藏项、新建校验、递归删除、根目录与相对路径防护、权限拒绝响应）、测试替身后端双显示器/隐私/系统动作记录、完整会话流程 | 51 |
+| 主控端单测 + 集成 | `ConnectError` 文案、`FileTransferUpdate`、文件回复等待表分发、端口转发结果/数据分发；集成：连接/认证失败、双重认证验证码校验与受信任设备免验证码/错误令牌拒绝、审批接受/拒绝/密码+审批、一次性密码轮换、验证方式、权限拦截与实时切换、IP 黑名单、加密模式冲突与强制加密、合并显示器切换、富文本剪贴板双向、文件管理器列目录/新建/删除/重命名/上传到指定目录与权限限制、文字聊天双向与空消息校验、系统快捷动作权限与结果回传、端口转发回显与非局域网目标拒绝、回环完整流程、隐私屏+锁定回退、目录递归发送、断点续传、取消、剪贴板图片双向、远端剪贴板文件拉取与按路径下载 | 12 + 36 |
+| 桌面程序单测 | 参数解析（含后台服务参数）、配置读写与 DPAPI 迁移/修复与本机作用域密文、服务 IPC 帧编解码与快照/回复往返、IP 规则文本解析、日志轮转、键码映射、JPEG 解码与会话视图纯函数（坐标/滚轮/修饰键/画质预设/显示器标签含全部显示器/富文本与图片与文件签名/远程文件管理器状态过滤与重置/本地目录列表排序与隐藏过滤/统计）、目标地址解析、禁连本机、文件对话框缓冲解析、防火墙命令、系统集成与托盘图标、时间格式化、自动更新版本比较与校验和、远端截图保存 PNG 与最新帧缓存、截图路径扩展名规范 | 79 |
+| 实机 | 全工作区 306 项自动化测试全绿；release 构建 PE subsystem=2；GUI 冒烟（侧边栏/本机/设备/收藏/最近/设置/连接对话框/设置持久化）截图验证；后台服务安装/启动/会话 0 服务 + 会话 1 worker/端口监听/重启时 worker 优雅重建/卸载均已实机验证；`--selftest`、锁屏/UAC 安全桌面与 Ctrl+Alt+Del 需在真实锁屏/UAC 场景复验 | 手工 |
 
-合计 **297 项**自动化测试，`cargo test --workspace` 全绿。
+合计 **306 项**自动化测试，`cargo test --workspace` 全绿。
 
 ## 10. 持续集成与发布
 

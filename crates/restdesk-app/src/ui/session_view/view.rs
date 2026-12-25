@@ -32,6 +32,7 @@ impl SessionView {
         let mut toggle_sticky_meta = false;
         let mut pull_one: Option<(u32, u32)> = None;
         let mut open_file_manager = false;
+        let mut system_action: Option<SystemActionKind> = None;
 
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
@@ -151,6 +152,20 @@ impl SessionView {
                         if ui.button("截图").clicked() {
                             self.save_screenshot();
                         }
+                        ui.menu_button("操作", |ui| {
+                            if ui.button("Ctrl+Alt+Del").clicked() {
+                                system_action = Some(SystemActionKind::CtrlAltDel);
+                                ui.close();
+                            }
+                            if ui.button("锁定远端").clicked() {
+                                system_action = Some(SystemActionKind::Lock);
+                                ui.close();
+                            }
+                            if ui.button("重启远端…").clicked() {
+                                self.system_action_confirm = Some(SystemActionKind::Restart);
+                                ui.close();
+                            }
+                        });
                     });
                 });
 
@@ -447,6 +462,9 @@ impl SessionView {
         if let Some((batch, index)) = pull_one {
             self.pull_remote_clipboard_one(batch, index);
         }
+        if let Some(action) = system_action {
+            self.send_system_action(action);
+        }
         if open_file_manager {
             self.open_file_manager();
         }
@@ -646,6 +664,24 @@ impl SessionView {
         // 文字聊天窗口
         self.show_chat_window(ui.ctx());
         self.show_port_forward_window(ui.ctx());
+        if self.system_action_confirm == Some(SystemActionKind::Restart) {
+            egui::Window::new("远程重启")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label("确定重启远端电脑？");
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary_button("重启")).clicked() {
+                            self.system_action_confirm = None;
+                            self.send_system_action(SystemActionKind::Restart);
+                        }
+                        if ui.button("取消").clicked() {
+                            self.system_action_confirm = None;
+                        }
+                    });
+                });
+        }
 
         action
     }

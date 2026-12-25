@@ -1,0 +1,181 @@
+//! Windows 后台服务模式：服务进程（LocalSystem）、活动会话 worker、本地 IPC 与安装卸载。
+//!
+//! 参考 RustDesk 的常驻服务架构：
+//! - 服务常驻会话 0，负责拉起/看护活动控制台会话内的 SYSTEM worker，并代为执行 `SendSAS`；
+//! - worker 负责屏幕采集、输入注入与文件接收，因此锁屏、登录界面与 UAC 安全桌面均可控制；
+//! - 桌面端通过本地命名管道向 worker 发送控制命令，并轮询统一的 [`HostSnapshot`]。
+//! - 未安装服务时，桌面端仍在进程内直接运行被控端（局域网普通场景）。
+
+pub mod client;
+pub mod daemon;
+pub mod ipc;
+pub mod win;
+pub mod worker;
+
+use std::path::PathBuf;
+
+use restdesk_host::{ActiveClient, HostConfig, HostService, HostState};
+use restdesk_transport::discovery::DeviceBook;
+
+use crate::config::AppConfig;
+
+use self::ipc::ActiveClientView;
+
+pub use client::ServiceHostClient;
+pub use ipc::{ApprovalView, ChatEntryView, DeviceView, HostSnapshot};
+pub use win::ServiceState;
+
+/// Windows 服务名（SCM 内部名称）。
+pub const SERVICE_NAME: &str = "RustDeskLocal";
+/// Windows 服务显示名。
+pub const SERVICE_DISPLAY_NAME: &str = "RustDeskLocal Service";
+/// 服务与 worker 之间通信的命名管道。
+pub const SERVICE_WORKER_PIPE: &str = r"\\.\pipe\RustDeskLocalServiceWorker";
+/// worker 与桌面端之间通信的命名管道。
+pub const HOST_CONTROL_PIPE: &str = r"\\.\pipe\RustDeskLocalHostControl";
+/// 桌面端控制管道安全描述符：SYSTEM、管理员与已登录交互用户可读写。
+pub const HOST_CONTROL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+
+/// 后台服务是否已安装（不区分是否正在运行）。
+pub fn is_installed() -> bool {
+    win::is_installed()
+}
+
+/// 查询后台服务当前状态。
+pub fn query_state() -> ServiceState {
+    win::query_state()
+}
+
+/// 根据应用配置构造被控端启动配置（本地模式与后台服务 worker 共用）。
+pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBuf) -> HostConfig {
+    let mut hc = HostConfig::new(
+        cfg.device_id.clone(),
+        hostname.to_string(),
+        cfg.control_port,
+    );
+    hc.fps = cfg.fps;
+    hc.quality = cfg.quality;
+    hc.encryption = cfg.encryption_mode;
+    hc.password = cfg.fixed_password.clone();
+    hc.totp_secret = cfg.totp_secret.clone();
+    hc.trusted_clients = cfg.trusted_clients.clone();
+    hc.one_time_password_len = cfg.one_time_password_len;
+    hc.verification = cfg.verification_method;
+    hc.approval_mode = cfg.approval_mode;
+    hc.permissions = cfg.host_permissions;
+    hc.ip_whitelist = cfg.ip_whitelist.clone();
+    hc.ip_blacklist = cfg.ip_blacklist.clone();
+    hc.receive_dir = receive_dir;
+    hc
+}
+
+/// 把配置中可热更新的字段应用到运行中的被控端状态（本地模式与服务模式共用）。
+pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
+    st.set_fps(cfg.fps);
+    st.set_quality(cfg.quality);
+    st.set_encryption(cfg.encryption_mode);
+    st.set_totp_secret(&cfg.totp_secret);
+    st.set_trusted_clients(cfg.trusted_clients.clone());
+    if st.one_time_password_len() != cfg.one_time_password_len {
+        st.set_one_time_password_len(cfg.one_time_password_len);
+    }
+    if st.permanent_password() != cfg.fixed_password {
+        st.set_permanent_password(&cfg.fixed_password);
+    }
+    st.set_verification(cfg.verification_method);
+    st.set_approval_mode(cfg.approval_mode);
+    st.set_default_permissions(cfg.host_permissions);
+    st.set_ip_rules(cfg.ip_whitelist.clone(), cfg.ip_blacklist.clone());
+}
+
+/// 把运行中的被控端状态写入快照。
+pub fn fill_snapshot_from_service(snap: &mut HostSnapshot, svc: &HostService, service_mode: bool) {
+    let st = svc.state();
+    snap.running = true;
+    snap.service_mode = service_mode;
+    snap.error = None;
+    snap.device_id = st.device_id.clone();
+    snap.hostname = st.hostname.clone();
+    snap.control_port = svc.local_addr().port();
+    snap.one_time_password = st.one_time_password();
+    snap.permanent_password = st.permanent_password();
+    snap.verification_method = st.verification();
+    snap.approval_mode = st.approval_mode();
+    snap.paused = st.is_paused();
+    snap.busy = st.is_busy();
+    snap.sessions_total = st.sessions_total();
+    snap.receive_dir = st.receive_dir().display().to_string();
+    snap.last_received_file = st.last_received_file();
+    snap.active = st.active().map(active_client_view);
+    snap.pending_approval = st.pending_approval().map(|req| ApprovalView {
+        token: req.token,
+        client_name: req.client_name,
+        addr: req.addr.to_string(),
+        waited_secs: req.requested_at.elapsed().as_secs(),
+    });
+}
+
+/// 活跃会话转为可序列化快照。
+fn active_client_view(client: ActiveClient) -> ActiveClientView {
+    ActiveClientView {
+        name: client.name.clone(),
+        addr: client.addr.to_string(),
+        elapsed_secs: client.since.elapsed().as_secs(),
+        frames: client.frames.load(std::sync::atomic::Ordering::Relaxed),
+        bytes: client.bytes.load(std::sync::atomic::Ordering::Relaxed),
+        fps: client.fps(),
+        privacy_on: client.is_privacy_on(),
+        privacy_locked: client.is_privacy_locked(),
+        encrypted: client.is_encrypted(),
+        permissions: client.permissions(),
+    }
+}
+
+/// 聊天记录转为 IPC 快照条目。
+pub fn chat_entry_views(entries: Vec<restdesk_host::ChatLogEntry>) -> Vec<ChatEntryView> {
+    entries
+        .into_iter()
+        .map(|e| ChatEntryView {
+            from_controller: e.from_controller,
+            text: e.text,
+            time_ms: e.time_ms,
+        })
+        .collect()
+}
+
+/// 发现设备簿转为快照设备列表。
+pub fn device_views(book: &DeviceBook) -> Vec<DeviceView> {
+    book.list()
+        .into_iter()
+        .map(|d| DeviceView {
+            device_id: d.device_id,
+            hostname: d.hostname,
+            ip: d.ip.octets(),
+            port: d.port,
+            version: d.version,
+            busy: d.busy,
+            paused: d.paused,
+        })
+        .collect()
+}
+
+/// 启动/重启被控端服务，失败时返回错误文本（便于界面直接展示）。
+pub fn start_host_with_config(
+    cfg: &AppConfig,
+    hostname: &str,
+    receive_dir: PathBuf,
+    backend: std::sync::Arc<dyn restdesk_host::HostBackend>,
+) -> Result<HostService, String> {
+    let hc = host_config_from_app(cfg, hostname, receive_dir);
+    HostService::start(hc, backend).map_err(|e| {
+        format!(
+            "被控端启动失败：无法监听 TCP 端口 {}（{e}）。端口可能已被其它程序占用，可在“设置”中更换端口并重启 RustDeskLocal。",
+            cfg.control_port
+        )
+    })
+}
+
+/// 桌面端本地模式使用的默认接收目录。
+pub fn local_receive_dir() -> PathBuf {
+    restdesk_platform::system::default_receive_dir()
+}

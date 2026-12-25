@@ -3,24 +3,13 @@ use super::*;
 impl RustDeskLocalApp {
     /// 启动被控端（监听控制端口）。
     pub(super) fn start_host(&mut self) {
-        let mut hc = HostConfig::new(
-            self.cfg.device_id.clone(),
-            self.hostname.clone(),
-            self.cfg.control_port,
-        );
-        hc.fps = self.cfg.fps;
-        hc.quality = self.cfg.quality;
-        hc.encryption = self.cfg.encryption_mode;
-        hc.password = self.cfg.fixed_password.clone();
-        hc.totp_secret = self.cfg.totp_secret.clone();
-        hc.trusted_clients = self.cfg.trusted_clients.clone();
-        hc.one_time_password_len = self.cfg.one_time_password_len;
-        hc.verification = self.cfg.verification_method;
-        hc.approval_mode = self.cfg.approval_mode;
-        hc.permissions = self.cfg.host_permissions;
-        hc.ip_whitelist = self.cfg.ip_whitelist.clone();
-        hc.ip_blacklist = self.cfg.ip_blacklist.clone();
-        match HostService::start(hc, Arc::new(SystemBackend)) {
+        let backend = Arc::new(SystemBackend);
+        match service::start_host_with_config(
+            &self.cfg,
+            &self.hostname,
+            service::local_receive_dir(),
+            backend,
+        ) {
             Ok(svc) => {
                 log::info!(
                     "被控端已启动：监听 0.0.0.0:{}（设备码 {}）",
@@ -30,12 +19,9 @@ impl RustDeskLocalApp {
                 self.host = Some(svc);
                 self.host_error = None;
             }
-            Err(e) => {
-                log::error!("被控端启动失败（端口 {}）: {e}", self.cfg.control_port);
-                self.host_error = Some(format!(
-                    "被控端启动失败：无法监听 TCP 端口 {}（{e}）。端口可能已被其它程序占用，可在“设置”中更换端口并重启 RustDeskLocal。",
-                    self.cfg.control_port
-                ));
+            Err(msg) => {
+                log::error!("{msg}");
+                self.host_error = Some(msg);
                 self.host = None;
             }
         }
@@ -74,9 +60,28 @@ impl RustDeskLocalApp {
             return;
         }
         self.cfg.discovery_enabled = enabled;
-        if let Err(e) = self.cfg.save(&self.cfg_path) {
+        if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
             log::warn!("保存配置失败: {e}");
             self.push_toast(format!("保存配置失败：{e}"), true);
+        }
+        // 服务模式：通知 worker 重新加载共享配置并启停发现
+        if self.service_mode() {
+            match self.host_reload_config() {
+                Ok(()) => {
+                    if enabled {
+                        log::info!("局域网自动发现已开启（后台服务）");
+                        self.push_toast("已开启局域网自动发现", false);
+                    } else {
+                        log::info!("局域网自动发现已关闭（后台服务）");
+                        self.push_toast("已关闭局域网自动发现，仍可通过输入 IP 直接连接", false);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("后台服务重载发现配置失败: {e}");
+                    self.push_toast("局域网自动发现配置生效失败", true);
+                }
+            }
+            return;
         }
         if enabled {
             // 重新开启时换一本空的设备簿，避免展示关闭前的过期设备
@@ -89,10 +94,7 @@ impl RustDeskLocalApp {
                 self.push_toast("局域网自动发现启动失败（UDP 端口可能被占用）", true);
             }
         } else {
-            if let Some(mut d) = self.discovery.take() {
-                d.stop();
-            }
-            self.book = Arc::new(DeviceBook::new());
+            self.stop_local_discovery();
             log::info!("局域网自动发现已关闭");
             self.push_toast("已关闭局域网自动发现，仍可通过输入 IP 直接连接", false);
         }
@@ -144,11 +146,12 @@ impl RustDeskLocalApp {
         }
     }
 
-    /// 每帧的后台推进：连接结果、会话事件、发现状态同步、系统托盘命令。
+    /// 每帧的后台推进：连接结果、会话事件、发现状态同步、后台服务状态与系统托盘命令。
     pub(super) fn tick(&mut self, ctx: &egui::Context) {
         self.poll_tray(ctx);
         self.poll_update(ctx);
         self.drain_connect_result(ctx);
+        self.poll_service_status();
         if !self.startup_update_checked {
             self.startup_update_checked = true;
             if self.cfg.auto_update_check && !self.update_busy {
@@ -158,48 +161,13 @@ impl RustDeskLocalApp {
         if let Some(session) = &mut self.session {
             session.poll(ctx);
         }
-        // 收取被控端聊天消息（主控端发来的消息自动打开聊天窗口）
-        if let Some(host) = &self.host {
-            let entries = host.state().take_chat_entries();
-            if !entries.is_empty() {
-                if entries.iter().any(|e| e.from_controller) {
-                    self.host_chat_open = true;
-                }
-                self.host_chat_log.extend(entries);
-                if self.host_chat_log.len() > 500 {
-                    let drop_n = self.host_chat_log.len() - 500;
-                    self.host_chat_log.drain(..drop_n);
-                }
-                ctx.request_repaint();
-            }
-            // 保存被控端新授予的受信任设备记录
-            let pending_trusted = host.state().take_pending_trusted_clients();
-            if !pending_trusted.is_empty() {
-                let mut changed = false;
-                for rec in pending_trusted {
-                    self.cfg
-                        .trusted_clients
-                        .retain(|c| c.device_id != rec.device_id);
-                    self.cfg.trusted_clients.push(rec);
-                    changed = true;
-                }
-                if changed {
-                    let now = Self::now_secs();
-                    self.cfg.trusted_clients.retain(|c| c.expires_at > now);
-                    if let Err(e) = self.cfg.save(&self.cfg_path) {
-                        log::warn!("保存受信任设备失败: {e}");
-                    }
-                }
-            }
-        }
         self.sync_discovery();
+        // 刷新统一状态快照：本地模式直接构建，服务模式经 IPC 拉取；
+        // 快照中的聊天记录与受信任设备事件在这里被消费
+        self.refresh_host_snapshot(false);
         // 根据当前是否有传入/传出会话同步系统“保持常亮”状态
         let outgoing = self.session.is_some();
-        let incoming = self
-            .host
-            .as_ref()
-            .map(|h| h.state().is_busy())
-            .unwrap_or(false);
+        let incoming = self.host_snapshot.busy;
         let want_awake = (outgoing && self.cfg.keep_awake_outgoing)
             || (incoming && self.cfg.keep_awake_incoming);
         if want_awake != self.keep_awake_active {
@@ -213,11 +181,7 @@ impl RustDeskLocalApp {
         if !self.host_chat_open {
             return;
         }
-        let connected = self
-            .host
-            .as_ref()
-            .map(|h| h.state().is_busy())
-            .unwrap_or(false);
+        let connected = self.host_snapshot.busy;
         let mut open = true;
         let mut send = false;
         egui::Window::new("文字聊天（被控端）")
@@ -227,9 +191,9 @@ impl RustDeskLocalApp {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(theme::muted(if connected {
-                    "主控端已连接，可直接收发消息"
+                    "主控端已连接"
                 } else {
-                    "当前没有主控端连接，连接后可收发消息"
+                    "当前没有主控端连接"
                 }));
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -275,13 +239,8 @@ impl RustDeskLocalApp {
         }
         if send {
             let text = self.host_chat_input.clone();
-            let result = self
-                .host
-                .as_ref()
-                .map(|h| h.state().send_chat(&text))
-                .unwrap_or_else(|| Err("被控端未启动".to_string()));
-            match result {
-                Ok(_) => self.host_chat_input.clear(),
+            match self.host_send_chat(&text) {
+                Ok(()) => self.host_chat_input.clear(),
                 Err(e) => self.push_toast(format!("发送聊天消息失败：{e}"), true),
             }
         }
@@ -324,7 +283,7 @@ impl RustDeskLocalApp {
     /// 切换收藏并保存配置。
     pub(super) fn toggle_favorite(&mut self, addr: &str) {
         let added = self.cfg.toggle_favorite(addr);
-        if let Err(e) = self.cfg.save(&self.cfg_path) {
+        if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
             log::warn!("保存收藏失败: {e}");
             self.push_toast(format!("保存收藏失败：{e}"), true);
         } else if added {
@@ -544,29 +503,41 @@ impl RustDeskLocalApp {
         }
 
         let port_changed = new_cfg.control_port != self.cfg.control_port;
-        if let Err(e) = new_cfg.save(&self.cfg_path) {
+        if let Err(e) = new_cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
             self.settings_message = Some((format!("保存配置失败: {e}"), true));
+            return;
+        }
+
+        // 服务模式：把配置提交给 worker 重新加载，由 worker 热应用或重建监听
+        if let Some(client) = &self.service_client {
+            self.cfg = new_cfg;
+            match client.reload_config() {
+                Ok(()) => {
+                    let msg = format!(
+                        "设置已保存并生效{}{}",
+                        if port_changed {
+                            "（控制端口已更新）"
+                        } else {
+                            ""
+                        },
+                        autostart_note
+                    );
+                    self.settings_message = Some((msg, false));
+                    self.push_toast("设置已保存", false);
+                }
+                Err(e) => {
+                    self.settings_message =
+                        Some((format!("设置已保存，但后台服务应用失败：{e}"), true));
+                    self.push_toast("后台服务应用设置失败", true);
+                }
+            }
+            self.refresh_host_snapshot(true);
             return;
         }
 
         // 无需重启即可生效的项：帧率、质量、密码验证/审批、权限、IP 规则、传输加密
         if let Some(h) = &self.host {
-            let st = h.state();
-            st.set_fps(new_cfg.fps);
-            st.set_quality(new_cfg.quality);
-            st.set_encryption(new_cfg.encryption_mode);
-            st.set_totp_secret(&new_cfg.totp_secret);
-            st.set_trusted_clients(new_cfg.trusted_clients.clone());
-            if st.one_time_password_len() != new_cfg.one_time_password_len {
-                st.set_one_time_password_len(new_cfg.one_time_password_len);
-            }
-            if st.permanent_password() != new_cfg.fixed_password {
-                st.set_permanent_password(&new_cfg.fixed_password);
-            }
-            st.set_verification(new_cfg.verification_method);
-            st.set_approval_mode(new_cfg.approval_mode);
-            st.set_default_permissions(new_cfg.host_permissions);
-            st.set_ip_rules(new_cfg.ip_whitelist.clone(), new_cfg.ip_blacklist.clone());
+            service::apply_live_settings(&h.state(), &new_cfg);
         }
         self.cfg = new_cfg;
         let msg = format!(
@@ -585,6 +556,7 @@ impl RustDeskLocalApp {
         );
         self.settings_message = Some((msg, false));
         self.push_toast("设置已保存", false);
+        self.refresh_host_snapshot(true);
     }
 
     /// 底部悬浮提示条。
