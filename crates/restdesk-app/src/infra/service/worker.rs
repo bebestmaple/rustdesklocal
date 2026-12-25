@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use restdesk_host::{HostBackend, HostService, SystemBackend};
 use restdesk_platform::{
-    ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield, ScreenSource,
+    AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
+    ScreenSource,
 };
 use restdesk_protocol::{DisplayInfo, SystemActionKind};
 use restdesk_transport::discovery::{
@@ -183,6 +184,14 @@ impl HostBackend for ServiceBackend {
 
     fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
         SystemBackend.create_all_screens()
+    }
+
+    fn supports_audio(&self) -> bool {
+        SystemBackend.supports_audio()
+    }
+
+    fn create_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        SystemBackend.create_audio_capture()
     }
 
     fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {

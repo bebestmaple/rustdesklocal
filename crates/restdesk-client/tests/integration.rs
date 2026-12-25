@@ -12,10 +12,11 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use restdesk_client::{
-    ClientEvent, ClientSession, ConnectError, ConnectOptions, FileTransferUpdate, TransferDirection,
+    AudioPlayback, ClientEvent, ClientSession, ConnectError, ConnectOptions, FileTransferUpdate,
+    TransferDirection,
 };
 use restdesk_host::testing::TestBackend;
-use restdesk_host::{HostBackend, HostConfig, HostService, HostState};
+use restdesk_host::{HostBackend, HostConfig, HostService, HostState, SystemBackend};
 use restdesk_platform::ClipboardAccess;
 use restdesk_protocol::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode,
@@ -1804,4 +1805,208 @@ fn 系统快捷动作按权限执行并回传结果() {
     session.close();
     wait_until(Duration::from_secs(4), || !state.is_busy());
     host.stop();
+}
+
+#[test]
+fn 远程音频采集发送与开关和权限控制() {
+    let backend = TestBackend::new(64, 48).with_audio();
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    assert!(session.permissions().audio, "默认应授予远程音频权限");
+
+    // 首次连接：被控端立即下发音频格式并持续发送 Opus 音频帧
+    let fmt = wait_for(&session, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientEvent::AudioFormat { .. })
+    })
+    .expect("应收到音频格式");
+    match fmt {
+        ClientEvent::AudioFormat {
+            sample_rate,
+            channels,
+        } => {
+            assert_eq!(sample_rate, 48_000);
+            assert_eq!(channels, 2);
+        }
+        _ => unreachable!(),
+    }
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(5),
+        |ev| matches!(ev, ClientEvent::AudioFrame(data) if !data.is_empty()),
+    )
+    .expect("应收到音频帧");
+    match frame {
+        ClientEvent::AudioFrame(data) => {
+            assert!(data.len() <= 16 * 1024, "单个音频包不应超过协议上限");
+        }
+        _ => unreachable!(),
+    }
+
+    // 主控端关闭声音：不再收到音频帧
+    session.send_audio_control(false).unwrap();
+    sleep(Duration::from_millis(450));
+    while session.events().try_recv().is_ok() {}
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut got_audio = false;
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::AudioFrame(_)) => {
+                got_audio = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(!got_audio, "关闭声音后不应继续收到音频帧");
+
+    // 重新开启声音：被控端重新下发格式并恢复音频帧
+    session.send_audio_control(true).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientEvent::AudioFormat { .. })
+        })
+        .is_some(),
+        "恢复声音后应重新收到音频格式"
+    );
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientEvent::AudioFrame(data) if !data.is_empty())
+        })
+        .is_some(),
+        "恢复声音后应重新收到音频帧"
+    );
+
+    // 被控端实时关闭“远程音频”权限：暂停采集
+    state
+        .active()
+        .expect("应有活跃会话")
+        .set_permission(PermissionKind::Audio, false);
+    sleep(Duration::from_millis(450));
+    while session.events().try_recv().is_ok() {}
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut got_audio = false;
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::AudioFrame(_)) | Ok(ClientEvent::AudioFormat { .. }) => {
+                got_audio = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(!got_audio, "被控端关闭音频权限后不应再发送音频");
+
+    // 被控端重新开启权限：恢复音频
+    state
+        .active()
+        .expect("应有活跃会话")
+        .set_permission(PermissionKind::Audio, true);
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientEvent::AudioFormat { .. })
+        })
+        .is_some(),
+        "重新授予音频权限后应恢复音频格式"
+    );
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientEvent::AudioFrame(data) if !data.is_empty())
+        })
+        .is_some(),
+        "重新授予音频权限后应恢复音频帧"
+    );
+
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+#[test]
+fn 被控端未授予音频权限时不发送音频() {
+    let backend = TestBackend::new(64, 48).with_audio();
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::Audio, false);
+    state.set_default_permissions(perms);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    assert!(!session.permissions().audio);
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let mut got_audio = false;
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::AudioFrame(_)) | Ok(ClientEvent::AudioFormat { .. }) => {
+                got_audio = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(!got_audio, "未授予音频权限时不应发送音频");
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+/// 手动冒烟测试：使用真实 Windows 系统后端（真实屏幕 + WASAPI 环回采集）验证远程音频端到端链路。
+/// 运行方式：`cargo test -p restdesk-client --test integration -- --ignored --nocapture 真实系统后端音频`
+#[test]
+#[ignore = "需要真实屏幕与音频设备，手动执行"]
+fn 真实系统后端音频端到端冒烟() {
+    let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let recv_dir =
+        std::env::temp_dir().join(format!("restdesk-real-audio-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&recv_dir);
+    std::fs::create_dir_all(&recv_dir).unwrap();
+    let mut cfg = HostConfig::new("123456789", "REAL-HOST", 0);
+    cfg.password = "880012".to_string();
+    cfg.fps = 2;
+    cfg.quality = 30;
+    cfg.receive_dir = recv_dir.clone();
+    let backend: Arc<dyn HostBackend> = Arc::new(SystemBackend);
+    let mut host = HostService::start(cfg, backend).expect("启动真实被控端失败");
+    let addr = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        host.local_addr().port(),
+    );
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "真实音频冒烟")).unwrap();
+    let fmt = wait_for(&session, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientEvent::AudioFormat { .. })
+    })
+    .expect("真实系统后端应在 5 秒内下发音频格式");
+    let (sample_rate, channels) = match fmt {
+        ClientEvent::AudioFormat {
+            sample_rate,
+            channels,
+        } => (sample_rate, channels),
+        _ => unreachable!(),
+    };
+    println!("真实系统音频格式: {sample_rate} Hz / {channels} 声道");
+    let packet = wait_for(
+        &session,
+        Duration::from_secs(5),
+        |ev| matches!(ev, ClientEvent::AudioFrame(data) if !data.is_empty()),
+    )
+    .expect("真实系统后端应在 5 秒内发送音频帧");
+    let data = match packet {
+        ClientEvent::AudioFrame(data) => data,
+        _ => unreachable!(),
+    };
+    println!("收到真实音频包: {} 字节", data.len());
+    // 走一遍真实输出设备的解码播放（播放当前系统声音，若系统静音则为静音）
+    let mut playback = AudioPlayback::new();
+    playback.set_format(sample_rate, channels);
+    playback.handle_frame(&data);
+    session.close();
+    wait_until(Duration::from_secs(4), || !host.state().is_busy());
+    host.stop();
+    let _ = std::fs::remove_dir_all(&recv_dir);
 }

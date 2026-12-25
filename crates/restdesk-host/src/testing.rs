@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use restdesk_platform::clipboard::{ClipboardAccess, MemoryClipboard};
 use restdesk_platform::input::{InputSink, RecordingInputSink};
 use restdesk_platform::screen::{ScreenSource, SyntheticScreenSource};
-use restdesk_platform::{PlatformError, PrivacyOptions, PrivacyReport};
+use restdesk_platform::{
+    AudioCapture, PlatformError, PrivacyOptions, PrivacyReport, SyntheticAudioCapture,
+};
 use restdesk_protocol::{DisplayInfo, InputEvent, PrivacyMode, SystemActionKind};
 
 use crate::service::HostBackend;
@@ -24,6 +26,7 @@ pub struct TestBackend {
     privacy: RecordingPrivacy,
     displays: Vec<DisplayInfo>,
     system_actions: Arc<Mutex<Vec<SystemActionKind>>>,
+    audio: bool,
 }
 
 impl TestBackend {
@@ -61,7 +64,14 @@ impl TestBackend {
             privacy: RecordingPrivacy::new(),
             displays,
             system_actions: Arc::new(Mutex::new(Vec::new())),
+            audio: false,
         }
+    }
+
+    /// 启用合成音频采集源（默认关闭，避免普通会话测试产生额外音频事件）。
+    pub fn with_audio(mut self) -> Self {
+        self.audio = true;
+        self
     }
 
     /// 已执行过的远程系统快捷动作。
@@ -325,6 +335,18 @@ impl HostBackend for TestBackend {
             .unwrap_or_else(|e| e.into_inner())
             .push(action);
         Ok(())
+    }
+
+    fn supports_audio(&self) -> bool {
+        self.audio
+    }
+
+    fn create_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        if self.audio {
+            Ok(Box::new(SyntheticAudioCapture::stereo_48k()))
+        } else {
+            Err(PlatformError::Unsupported("系统音频采集"))
+        }
     }
 }
 

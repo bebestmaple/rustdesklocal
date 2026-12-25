@@ -6,8 +6,8 @@
 
 **目标**：在同一个本地局域网内，用两台 Windows 电脑互相远程查看并操作桌面；单文件、免安装、免服务器、免账号，交互体验参考 RustDesk（设备码 + 一次性/固定密码 + 设备列表 + 会话视图）。
 
-**明确的非目标（本期不做）**：公网穿透 / 中继服务器 / 打洞、音频、账号体系与权限分级、非 Windows 平台的真实采集与注入、虚拟显示驱动式隐私屏（Magnifier 方案未实现）、文件分块级校验与全球 Seed 发现服务器。
-**本期已实现（相对初版的扩展）**：可设置的帧级链路加密（ChaCha20-Poly1305）、多显示器采集与切换、隐私屏全屏多显示器遮罩 + 可选低级键鼠钩子锁定、剪贴板文本/图片/文件双向同步、目录递归上传与远端文件/剪贴板文件双向下载、断点续传与取消、会话内画质/帧率/缩放微调与自适应、Unicode/输入法文本直传、Win/Meta 键转发与粘滞、仿 RustDesk 侧边栏/收藏/最近连接、系统托盘、开机自启与防火墙一键放行。
+**明确的非目标（本期不做）**：公网穿透 / 中继服务器 / 打洞、账号体系与权限分级、非 Windows 平台的真实采集、注入与音频、虚拟显示驱动式隐私屏（Magnifier 方案未实现）、文件分块级校验与全球 Seed 发现服务器。
+**本期已实现（相对初版的扩展）**：可设置的帧级链路加密（ChaCha20-Poly1305）、多显示器采集与切换、隐私屏全屏多显示器遮罩 + 可选低级键鼠钩子锁定、剪贴板文本/图片/文件双向同步、目录递归上传与远端文件/剪贴板文件双向下载、断点续传与取消、会话内画质/帧率/缩放微调与自适应、Unicode/输入法文本直传、Win/Meta 键转发与粘滞、仿 RustDesk 侧边栏/收藏/最近连接、系统托盘、开机自启与防火墙一键放行、Windows 后台服务与安全桌面控制、**远程音频（WASAPI 环回系统声音 + Opus）**。
 
 **设计原则**
 
@@ -41,11 +41,11 @@
 
 | crate | 职责 | 关键公开项 |
 | --- | --- | --- |
-| `restdesk-protocol` | 纯逻辑协议，无 IO | `FrameKind`（1..=17）、`encode_frame/decode_frame`、`FrameDecoder`、`InputEvent`、`AuthFail`、`PrivacyMsg`、`FileOffer/FileAccept/FileDone/FileResult`、`encode_file_chunk/decode_file_chunk`、`compute_hmac_hex`、`generate_device_id`、`is_lan_ip`、`DEFAULT_CONTROL_PORT`、`DEFAULT_DISCOVERY_PORT` |
+| `restdesk-protocol` | 纯逻辑协议，无 IO | `FrameKind`（1..=35）、`encode_frame/decode_frame`、`FrameDecoder`、`InputEvent`、`AuthFail`、`PrivacyMsg`、`FileOffer/FileAccept/FileDone/FileResult`、`encode_file_chunk/decode_file_chunk`、`AudioFormatMsg/AudioControlMsg`、`compute_hmac_hex`、`generate_device_id`、`is_lan_ip`、`DEFAULT_CONTROL_PORT`、`DEFAULT_DISCOVERY_PORT` |
 | `restdesk-transport` | TCP 分帧连接与 UDP 发现 | `Conn`、`read_frame_from/write_frame_to`、`start_discovery`、`DiscoveryHandle`（`query/add_target/set_busy/set_paused/stop`）、`DeviceBook`、`DeviceEntry`、`local_ipv4_addresses`、`broadcast_addrs` |
-| `restdesk-platform` | 平台能力 trait 与 Windows 实现 | `ScreenSource`、`InputSink`、`ClipboardAccess`（文本 + `CF_HDROP` 文件列表）、`PrivacyShield`、`create_screen_source`、`create_input_sink`、`create_clipboard`、`create_privacy_shield`、`KeyCode` 映射、`enable_dpi_awareness`、`hostname`、`default_receive_dir` |
-| `restdesk-host` | 被控端 | `HostService`（`start/stop/state/local_addr`）、`HostConfig`（含 `receive_dir`）、`HostState`（含 `receive_dir/last_received_file/record_received_file`）、`AuthGuard`、`SessionGuard`、`handle_connection`、`encode_jpeg`、`FileReceiver`、`sanitize_file_name`、`unique_path`、`SystemBackend`、`testing::*` 替身 |
-| `restdesk-client` | 主控端 | `ClientSession`（`connect/send_input/send_clipboard/send_quality/send_privacy/send_files/close`）、`ConnectOptions`、`ClientEvent`（含 `Privacy/FileTransfer`）、`FileTransferUpdate`、`ConnectError` |
+| `restdesk-platform` | 平台能力 trait 与 Windows 实现 | `ScreenSource`、`InputSink`、`ClipboardAccess`（文本 + `CF_HDROP` 文件列表）、`PrivacyShield`、`AudioCapture`、`AudioSink`、`create_screen_source`、`create_input_sink`、`create_clipboard`、`create_privacy_shield`、`create_system_audio_capture`、`create_default_audio_sink`、`LinearResampler`、`rechannel`、`select_opus_sample_rate`、`KeyCode` 映射、`enable_dpi_awareness`、`hostname`、`default_receive_dir` |
+| `restdesk-host` | 被控端 | `HostService`（`start/stop/state/local_addr`）、`HostConfig`（含 `receive_dir`）、`HostState`（含 `receive_dir/last_received_file/record_received_file`）、`AuthGuard`、`SessionGuard`、`handle_connection`、`encode_jpeg`、`AudioEncoder`、`audio_loop`、`FileReceiver`、`sanitize_file_name`、`unique_path`、`SystemBackend`、`testing::*` 替身 |
+| `restdesk-client` | 主控端 | `ClientSession`（`connect/send_input/send_clipboard/send_quality/send_privacy/send_files/send_audio_control/close`）、`ConnectOptions`、`ClientEvent`（含 `Privacy/FileTransfer/AudioFormat/AudioFrame`）、`FileTransferUpdate`、`AudioPlayer`、`AudioPlayback`、`ConnectError` |
 | `restdesk-app` | 桌面程序 | `RustDeskLocalApp`、`SessionView`、`AppConfig`（含 `discovery_enabled`）、`FileLogger`、`run_selftest`、`parse_args`、`validate_target_not_self`、`file_dialog::pick_files`、`ui::theme` |
 
 依赖方向严格单向（上层依赖下层），不存在循环依赖。
@@ -64,8 +64,8 @@
 
 - 长度字段包含 1 字节帧类型，不含自身 4 字节；
 - 单帧上限 `MAX_FRAME_LEN = 16 MiB`，长度为 0 或超过上限立即报错并断开，防止恶意长度耗尽内存；
-- 除 `VideoFrame` 与 `FileChunk` 外，所有负载均为 UTF-8 JSON（`serde`，枚举使用 `snake_case` 标签）；
-- `FileChunk` 负载为二进制：`id(4,BE) + 数据(最多 MAX_FILE_CHUNK_DATA = 256 KiB)`，发送端每块 64 KiB。
+- 除 `VideoFrame`、`FileChunk`、`ClipboardImage`、`PortForwardData`、`AudioFrame` 等二进制负载帧外，所有负载均为 UTF-8 JSON（`serde`，枚举使用 `snake_case` 标签）；
+- `FileChunk` 负载为二进制：`id(4,BE) + 数据(最多 MAX_FILE_CHUNK_DATA = 256 KiB)`，发送端每块 64 KiB；`AudioFrame` 负载为原始 Opus 包，单包上限 `MAX_AUDIO_FRAME_DATA = 16 KiB`。
 - `FrameDecoder` 支持流式拆包，`Conn` 在其上提供阻塞读写。
 
 ### 3.2 帧类型
@@ -95,6 +95,11 @@
 | 21 | `FilePull` | 主控端 → 被控端 | `{batch, index, path?, to_clipboard}`，按远端剪贴板批次项或绝对路径请求下载（可带本地 `.part` 偏移） |
 | 22 | `DownloadStart` | 被控端 → 主控端 | `{id, ok, size?, name?, reason?}`，随后被控端以 `FileChunk`/`FileDone` 推送文件 |
 | 23 | `ClipboardRemoteFiles` | 被控端 → 主控端 | `{batch, files:[{name,size}]}`，远端剪贴板文件批次列表 |
+| 33 | `AudioFormat` | 被控端 → 主控端 | `{sample_rate, channels}`，声明后续音频帧的 Opus 采样率（8/12/16/24/48 kHz）与声道数（1/2） |
+| 34 | `AudioFrame` | 被控端 → 主控端 | 二进制 Opus 包（单包上限 `MAX_AUDIO_FRAME_DATA = 16 KiB`），10 ms 一帧 |
+| 35 | `AudioControl` | 主控端 → 被控端 | `{enabled}`，对应 RustDesk 的 `disable-audio` 开关，实时启停采集 |
+
+> 24..=32 以及更高编号的帧（富文本剪贴板、文件管理器、聊天、端口转发、系统动作等）见 `restdesk_protocol::frame::FrameKind`，本表仅展开早期帧与音频帧。
 
 协议版本 `PROTOCOL_VERSION = 1`，握手时不一致以 `protocol_mismatch` 拒绝。
 
@@ -155,7 +160,7 @@
 - `HostState`（`Arc` 共享）保存一次性密码、永久密码、fps/quality、暂停标志、验证/审批方式、默认权限、IP 规则、待审批请求、当前活动主控端、累计会话数、`AuthGuard`；当前会话权限以 `Arc<RwLock<Permissions>>` 实时共享，GUI 每帧读取以刷新「本机」页状态；
 - `HostConfig::password` 表示永久密码（默认空）；一次性密码初始由 `HostService::start` 生成后交由 `HostState::set_one_time_password_len` 维护，长度只允许 6/8/10；
 - 审批采用 `ApprovalWait`（token + 条件变量）实现：`begin_approval` 登记请求，`pending_approval` 供界面展示，`respond_approval` 提交接受/拒绝，60 秒超时返回 `ApprovalTimeout`；同一时间仅允许一个待审批请求。
-- 会话中按权限拦截：键鼠输入直接丢弃；剪贴板文本/图片/文件忽略；文件上传/下载回复明确拒绝原因；隐私屏开启请求被忽略并回报未开启。被控端可在本机界面实时切换当前会话权限。
+- 会话中按权限拦截：键鼠输入直接丢弃；剪贴板文本/图片/文件忽略；文件上传/下载回复明确拒绝原因；隐私屏开启请求被忽略并回报未开启；音频采集线程在权限关闭或主控端关闭「声音」时暂停发送并释放采集器。被控端可在本机界面实时切换当前会话权限。
 
 ### 4.2 AuthGuard 限速
 
@@ -166,7 +171,8 @@
 单连接内三个职责在同一个连接线程 + 一个读线程中协作：
 
 - **推流**：按 `fps` 节拍采集主屏（GDI `BitBlt` 到 32 位 DIB）→ JPEG 编码（`jpeg-encoder`，质量取当前 `quality`）→ 发送 `VideoFrame`。若与上一帧内容哈希相同（`content_hash`：8 字节分块 FNV-1a，全部字节参与，仅分块以降低 1080p 帧开销）则跳过编码与发送并等待一个帧间隔，显著降低静态桌面下的 CPU 与带宽；内容变化时立即出帧，帧间隔扣除本帧处理耗时。
-- **读线程**（当前连接线程）：持续读取主控端发来的 `Input / Clipboard / Ping / Quality / Privacy / FileOffer / FileChunk / FileDone / ClipboardFiles / Bye` 帧并分发：输入事件交给 `InputSink`（Windows `SendInput`），剪贴板写入 `ClipboardAccess`（文本调用 `set_text` 并记录为「最近同步内容」，`ClipboardFiles` 调用 `take_clipboard_files()` 后 `set_files` 写入 `CF_HDROP` 并清空「最近同步内容」，避免文件列表被当作文本回发），`Privacy` 调用当前会话的 `PrivacyShield::set_enabled` 并回发实际状态，文件相关帧交给 `FileReceiver`，`Ping` 回 `Pong`，`Quality` 更新 fps（夹紧 1..=60）/quality（夹紧 10..=95），`Bye` 结束会话。
+- **读线程**（当前连接线程）：持续读取主控端发来的 `Input / Clipboard / Ping / Quality / Privacy / FileOffer / FileChunk / FileDone / ClipboardFiles / AudioControl / Bye` 帧并分发：输入事件交给 `InputSink`（Windows `SendInput`），剪贴板写入 `ClipboardAccess`（文本调用 `set_text` 并记录为「最近同步内容」，`ClipboardFiles` 调用 `take_clipboard_files()` 后 `set_files` 写入 `CF_HDROP` 并清空「最近同步内容」，避免文件列表被当作文本回发），`Privacy` 调用当前会话的 `PrivacyShield::set_enabled` 并回发实际状态，文件相关帧交给 `FileReceiver`，`AudioControl` 更新主控端音频开关，`Ping` 回 `Pong`，`Quality` 更新 fps（夹紧 1..=60）/quality（夹紧 10..=95），`Bye` 结束会话。
+- **远程音频线程**：认证成功且 `backend.supports_audio()` 时启动 `restdesk-host-audio` 线程，持有 `Arc<dyn HostBackend>`、写端、停止标志、当前会话权限句柄与主控端音频开关；按 §4.7 独立采集、编码并发送。会话结束时与推流/剪贴板线程一起回收。
 - **隐私屏与文件接收生命周期**：会话循环开始前由 `backend.create_privacy()` 创建遮罩、`FileReceiver::new(state.receive_dir())` 创建文件接收器；循环结束后统一调用 `privacy.set_enabled(false)` 并 `drop(privacy)` 撤下遮罩、`file_rx.abort()` 清理未完成的 `.part` 临时文件。`FileChunk` 写入失败时仅在「此前确实处于接收状态」才回发失败 `FileResult`，避免已中止后的残余块刷屏。
 - **剪贴板线程**：每 300 ms 轮询被控端剪贴板 `sequence_number`，序列号变化且内容不同于「最近同步内容」时发送 `Clipboard` 给主控端（连接建立时以当前剪贴板内容为基准，避免一连上就推送旧内容）。
 - 写端由 `Mutex` 保护，推流线程、剪贴板线程与读线程（Pong）共用；写失败或对端断开时记录原因并结束会话，`SessionGuard` 析构时释放占位。
@@ -192,11 +198,22 @@
   - `abort()` / `Drop`：删除未完成的 `.part` 文件；任何失败（超限、写入错误）都会中止并清理，由调用方回发失败 `FileResult`。
 - `HostState::record_received_file(path)` 记录最近一次成功接收的文件路径供「本机」页展示。
 
+### 4.7 远程音频（`restdesk-host::audio`、`restdesk-platform::audio/windows_audio`）
+
+参照 RustDesk 的 `audio_service`（Windows 默认用 cpal 对默认输出设备调用 `build_input_stream` 开启 WASAPI 环回）实现，仅采集系统声音，不采集麦克风：
+
+- **平台抽象**：`AudioCapture`（`format()` / `recv_timeout(Duration)`，按 10 ms 一块返回交错 PCM 采样）、`AudioSink`（`format()` / `write()` / `clear()` / `buffered_samples()`）、`SyntheticAudioCapture`（测试用 440 Hz 正弦、48 kHz 立体声）、`MemoryAudioSink`。Windows 实现 `windows_audio.rs`：默认输出设备 + `default_output_config`，环回输入流支持 F32/F64/I16/U16/I32/U32/I8/U8/I64/U64 采样格式，采集队列上限 200 块；播放用默认输出流，内部 `VecDeque` 缓冲上限 3000 ms。非 Windows 返回 `Unsupported`。
+- **格式映射**：与 RustDesk 一致，`select_opus_sample_rate` 按采集采样率映射为 `<12000→8000、<16000→12000、<24000→16000、<48000→24000、≥48000→48000`（44.1 kHz 映射为 24 kHz）；声道 `>1` 映射为立体声，否则单声道。`SUPPORTED_AUDIO_SAMPLE_RATES = [8000, 12000, 16000, 24000, 48000]`，`AudioFormatMsg::is_supported()` 校验采样率与 1/2 声道。
+- **编码与分帧**：`AudioEncoder` 用 `opus-pure` 的 `OpusEncoder`（`RestrictedLowDelay`，默认 64 kbps），把采集数据经 `rechannel`（1↔2 声道，多声道偶/奇下混）与 `LinearResampler`（跨块绝对帧坐标，避免分块丢失）转换后攒成 10 ms 帧（每秒 100 包）编码；单包不超过 16 KiB。编码前先下发 `AudioFormat`。
+- **静音门限**：连续约 800 个全零包（约 8 秒）后暂停编码，检测到非零立即恢复并重发 `AudioFormat`，降低静音时带宽。
+- **线程与开关**：`audio_loop` 每 50 ms 轮询，仅当 `permissions[PermissionKind::Audio] && controller_audio_on` 时采集；暂停时释放采集器，恢复时重建并先发 `AudioFormat`。`apply_audio_control` 解析 `AudioControlMsg{enabled}` 更新开关。采集不可用时每 2 秒重试并每 30 秒限频记录日志，不影响视频会话；发送失败退出线程。`HostBackend` 默认 `supports_audio() = false`、`create_audio_capture()` 返回 `Unsupported("系统音频采集")`，`SystemBackend` 返回真实实现，`TestBackend` 通过 `with_audio()` 注入合成采集，`ServiceBackend` 显式转发到 `SystemBackend`。
+
 ## 5. 主控端（restdesk-client）
 
 - `ClientSession::connect(ConnectOptions)`：TCP 连接（默认超时 5 秒）→ 读 `Challenge` → 计算 HMAC 发送 `Auth` → 读 `AuthResult`；失败映射为 `ConnectError::{Io, Timeout, Auth, Protocol}`，`zh_message()` 输出面向用户的中文提示；
 - 连接成功后拆分读写端：调用线程持有写端（`send_input/send_clipboard/send_quality/send_privacy/send_files` 加锁写帧），后台线程 `reader_loop` 读帧并通过 `mpsc::channel` 发出 `ClientEvent`；
-- `ClientEvent::{Frame(OwnedVideoFrame), Clipboard(String), Latency(u32), Privacy(bool), FileTransfer(FileTransferUpdate), Disconnected(String)}`；
+- `ClientEvent::{Frame(OwnedVideoFrame), Clipboard(String), Latency(u32), Privacy(bool), PrivacyState(PrivacyState), FileTransfer(FileTransferUpdate), AudioFormat{sample_rate, channels}, AudioFrame(Vec<u8>), Disconnected(String)}`（另有文本聊天、显示器、端口转发、系统动作等事件）；
+- **远程音频**：reader_loop 收到 `AudioFormat` 校验 `is_supported()` 后转发事件，收到 `AudioFrame` 忽略空包或超过 `MAX_AUDIO_FRAME_DATA` 的包，否则转发；接收端关闭时退出。`send_audio_control(enabled)` 发送 `AudioControl{enabled}`。`AudioPlayback::set_format` 按格式创建 `opus-pure` `OpusDecoder`，按本机输出设备格式准备 `LinearResampler` 与 `rechannel`；`handle_frame` 解码后重采样/声道转换并写入 `AudioSink`，非法包限频记录日志且不崩溃，格式切换时清空旧缓冲；打不开输出设备时只告警并静默降级。`AudioPlayer` 在独立线程（`restdesk-client-audio`）处理 `Format/Frame/Clear/Stop` 命令，Drop 时停止线程，不阻塞 GUI/读线程。
 - **心跳**：`PING_INTERVAL = 2s` 未收到任何数据即发送 `Ping`，收到 `Pong` 计算 RTT 并发 `Latency`；`HEARTBEAT_TIMEOUT = 12s` 未收到被控端任何数据（帧/Pong/剪贴板/文件回复）判定断线并发 `Disconnected`；
 - **隐私屏**：`send_privacy(enabled)` 发送 `Privacy` 帧；reader 线程收到被控端回发的 `Privacy` 后发出 `ClientEvent::Privacy(actual)`。
 - **文件发送**：
@@ -214,7 +231,7 @@
 | `main.rs` | 命令行解析（`Cli::{Gui, Service, ServiceWorker, InstallService, UninstallService, ServiceStatus, SelfTest, Version, Help, Error}`）、DPI 感知、日志初始化、`eframe::run_native` 启动 1120×760（最小 960×640）窗口；发布版通过 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` 使用 GUI 子系统不弹控制台，`attach_parent_console()` 在命令行启动时附加父控制台并绑定 `CONOUT$/CONIN$` 标准句柄，自检报告同时写入 `<输出目录>\selftest-report.txt` |
 | `config.rs` | `AppConfig{device_id, control_port, discovery_port, discovery_enabled, fixed_password_protected, one_time_password_len, verification_method, approval_mode, host_permissions, ip_whitelist, ip_blacklist, fps, quality, ...}`，`%APPDATA%\restdesk-local\config.json` 读写、字段修复（`sanitize`）与首次生成；永久密码经 `infra/secret.rs` DPAPI 加密为 `dpapi:<hex>`（服务共享配置为 `dpapim:<hex>`），旧版明文 `fixed_password` 兼容读取并自动迁移重写；旧配置缺少 `discovery_enabled` 时为 `true`，缺少权限字段时默认全部允许；`resolve_config_target` 决定本地/服务模式配置路径与作用域 |
 | `infra/secret.rs` | Windows DPAPI（`CryptProtectData`/`CryptUnprotectData`，`CRYPTPROTECT_UI_FORBIDDEN`）加解密永久密码、TOTP 密钥与受信任设备令牌；普通模式 `SecretScope::User`（`dpapi:<hex>`），后台服务共享配置 `SecretScope::Machine`（`CRYPTPROTECT_LOCAL_MACHINE`，`dpapim:<hex>`），读取时同时兼容两种前缀；非 Windows 平台提供可逆的占位编码仅供测试，不提供真实保护 |
-| `infra/service/` | 后台服务与本地 IPC：`win.rs`（SCM 安装/卸载/状态、活动会话 worker 拉起、命名管道、`SendSAS`、远程锁定/重启）、`daemon.rs`（LocalSystem 服务主循环与 worker 看护）、`worker.rs`（活动会话 SYSTEM worker 被控端与发现、`HostCommand` 处理）、`client.rs`（桌面端短连接管道客户端）、`ipc.rs`（长度前缀 JSON 帧、命令/回复/`HostSnapshot`）、`mod.rs`（统一快照构建、配置热更新与公共服务函数） |
+| `infra/service/` | 后台服务与本地 IPC：`win.rs`（SCM 安装/卸载/状态、活动会话 worker 拉起、命名管道、`SendSAS`、远程锁定/重启）、`daemon.rs`（LocalSystem 服务主循环与 worker 看护）、`worker.rs`（活动会话 SYSTEM worker 被控端与发现、`HostCommand` 处理，`ServiceBackend` 将 `supports_audio`/`create_audio_capture` 转发到 `SystemBackend`）、`client.rs`（桌面端短连接管道客户端，`PermissionKind::Audio` 映射 `PermissionIpc::Audio`）、`ipc.rs`（长度前缀 JSON 帧、命令/回复/`HostSnapshot`）、`mod.rs`（统一快照构建、配置热更新与公共服务函数） |
 | `app/host_link.rs` | 本地/服务模式统一被控端访问层：快照刷新（服务模式 IPC `poll` / 本地模式内存构建）、聊天与受信任设备一次性事件消费、服务安装/卸载提权编排与模式切换、被控端命令（刷新密码/暂停/审批/权限/聊天/重载配置/发现刷新与添加目标） |
 | `infra/logger.rs` | 自实现 `log::Log` 的文件日志器：UTC 时间戳、模块路径、2 MiB 轮转、最多 2 份历史备份 |
 | `session/manager.rs` | `DecodedFrame`、`decode_jpeg_frame`、`FramePipeline`：有界通道（容量 2）+ 独立解码线程，解码「最新帧覆盖旧帧」语义，解码完成请求重绘 |
@@ -222,8 +239,8 @@
 | `infra/file_dialog.rs` | Windows 多选文件对话框 `pick_files()`（`GetOpenFileNameW` + `OFN_ALLOWMULTISELECT|OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_HIDEREADONLY`，32K 宽字符缓冲）；解析逻辑为纯函数 `parse_open_file_buffer`，非 Windows 返回空 |
 | `selftest.rs` | 自检：`SystemBackend` + 端口 0 的 `HostService` + `127.0.0.1` 回环 `ClientSession`，收帧解码并保存前 3 帧，不注入输入、不发剪贴板 |
 | `ui/theme.rs` | 深色主题配色、中文字体加载（msyh/simhei/simsun/Noto/文泉驿/PingFang 依次探测，找不到时仍可运行）、卡片/按钮等公共样式函数 |
-| `ui/session_view/mod.rs` | 会话视图结构、坐标映射/签名/显示器标签等辅助函数、画质预设、统计与核心轮询 `poll`；画面渲染、文件管理器、文件传输、剪贴板同步与聊天/端口转发等按职责拆分为同目录子模块 |
-| `ui/session_view/view.rs` | 远程会话界面渲染 `show`：画面、工具栏、输入转发、修饰键与只读/隐私屏等交互 |
+| `ui/session_view/mod.rs` | 会话视图结构、坐标映射/签名/显示器标签等辅助函数、画质预设、统计、核心轮询 `poll`（含音频格式/音频帧事件接入与断开时停止播放器）以及远程音频开关 `toggle_audio`；画面渲染、文件管理器、文件传输、剪贴板同步与聊天/端口转发等按职责拆分为同目录子模块 |
+| `ui/session_view/view.rs` | 远程会话界面渲染 `show`：画面、工具栏（第二行「声音」开关，无权限时置灰并给出悬浮提示）、输入转发、修饰键与只读/隐私屏等交互 |
 | `ui/session_view/file_manager.rs`、`file_manager_ui.rs` | 远程文件管理器状态操作（列目录、新建/删除/重命名、上传下载）与本地/远端双栏窗口 |
 | `ui/session_view/file_transfer.rs`、`clipboard.rs`、`controls.rs` | 文件发送/下载与截图保存、剪贴板双向同步、聊天/端口转发/显示器/画质/隐私屏/全屏与键鼠释放控制 |
 | `app/mod.rs`、`util.rs`、`lifecycle.rs`、`connect.rs`、`pages_local.rs`、`pages_settings.rs` | `RustDeskLocalApp` 入口与结构定义、纯函数辅助（`parse_target`/`parse_rule_text`/`validate_target_not_self` 等）、被控端与发现服务生命周期/更新/托盘设置、后台连接与对话框、本机与设备/收藏/最近页面、设置页 |
@@ -235,16 +252,17 @@ GUI 主线程（eframe/egui 事件循环）
   ├─ 读 HostState（本机页状态、busy/paused 同步给发现服务）
   ├─ 读 DeviceBook（设备列表）
   ├─ tick(): 收取连接线程结果 → SessionView.poll()
-  │      ├─ 从 ClientEvent 通道取事件（帧 → FramePipeline.submit；Clipboard；Privacy；FileTransfer；Latency；Disconnected）
+  │      ├─ 从 ClientEvent 通道取事件（帧 → FramePipeline.submit；Clipboard；Privacy；FileTransfer；AudioFormat → 创建/切换解码器；AudioFrame → AudioPlayer；Latency；Disconnected → 停止播放器）
   │      ├─ take_latest() → TextureHandle::set 更新画面纹理
   │      └─ 每 400ms 检查本机剪贴板 sequence_number 变化 → 先 get_files()（非空且签名变化 → send_files(to_clipboard=true)），否则 get_text() → send_clipboard
   │
   ├─ 连接线程 restdesk-app-connect：ClientSession::connect（阻塞握手），结果经 mpsc 回传 GUI
   │     └─ 成功后启动 ClientSession 内部读线程
+  ├─ 主控端音频播放线程 restdesk-client-audio：AudioPlayer，Opus 解码 → 重采样/声道转换 → 默认输出设备
   ├─ 文件发送线程 restdesk-client-file（每个 send_files 调用一个）：分块发送并等待 FileAccept/FileResult
   ├─ 解码线程 restdesk-app-decode：FramePipeline，JPEG → ColorImage（最新帧优先）
   ├─ 被控端 accept 线程 + 每会话推流/读线程（restdesk-host）
-  │     └─ 被控端会话内：隐私屏遮罩线程（restdesk-platform）、FileReceiver（复用会话读线程）
+  │     └─ 被控端会话内：音频编码线程 restdesk-host-audio（WASAPI 环回采集 → Opus）、隐私屏遮罩线程（restdesk-platform）、FileReceiver（复用会话读线程）
   ├─ 发现线程（restdesk-transport discovery，单 socket 收发；关闭自动发现时停止并丢弃句柄）
   └─ 后台服务模式（安装服务后替代本地被控端线程）：
         SCM 服务进程（会话 0，LocalSystem）── 看护 worker、处理 SendSAS 管道
@@ -263,6 +281,7 @@ GUI 主线程（eframe/egui 事件循环）
 - **隐私屏与提示**：勾选「隐私屏」与「锁定被控端键鼠」发送 `send_privacy(enabled, lock_input, PrivacyMode::Auto)`；以 `ClientEvent::PrivacyState`（含 `input_locked` 与 `message`）为准确认状态并提示，`ClientEvent::Privacy(bool)` 作为兼容回退。`notice` 在工具条显示 4 秒短暂提示。
 - **界面与系统集成**：左侧边栏导航（本机 / 局域网设备 / 收藏 / 最近连接 / 设置）；收藏与最近连接持久化到配置；`infra/system_integration.rs` 通过 `tray-icon` 提供托盘图标与菜单回调（回调写通道并 `request_repaint` 唤醒隐藏窗口），通过 `winreg` 写当前用户 Run 项实现开机自启，通过隐藏窗口方式调用 `netsh` 一键添加防火墙规则。
 - **系统动作**：工具条「操作」菜单发送 `SystemActionMsg`（`CtrlAltDel` / `Lock` / `Restart`），`Restart` 需二次确认；被控端要求 `KeyboardMouse` 权限，完成后回发 `SystemActionMsg{ok,error}` 并以工具条提示显示结果。
+- **远程音频开关**：`SessionView` 持有 `AudioPlayer` 与 `audio_enabled/audio_allowed` 状态；`audio_allowed` 来自会话权限中的 `audio`。工具条「声音」默认开启，点击调用 `toggle_audio` 发送 `send_audio_control`：关闭时清空播放缓冲，被控端未授予权限时开关置灰；`AudioFormat` 到达即设置播放格式，`AudioFrame` 仅在开启且允许时交给播放器，断开会话时停止播放器。
 - **统计与重绘**：`SessionStats` 每满 1 秒结算一次 fps 与 kbps；延迟来自 `ClientEvent::Latency`；会话期间 `request_repaint_after(200ms)`，主界面 `request_repaint_after(300ms)` 以便隐藏到托盘时仍能同步后台状态与托盘事件。
 
 ### 6.4 后台服务模式（Windows）
@@ -270,7 +289,7 @@ GUI 主线程（eframe/egui 事件循环）
 参照 RustDesk 的常驻服务架构，把「高权限特权动作」与「会话内桌面能力」解耦：
 
 1. **服务进程**（`--service`，由 SCM 以 LocalSystem 启动，会话 0）：`daemon.rs` 运行 `StartServiceCtrlDispatcherW`，主循环轮询 `WTSGetActiveConsoleSessionId`；发现活动会话变化或 worker 退出时，复制 `winlogon.exe` 令牌并通过 `CreateProcessAsUserW` 在活动会话拉起 `--service-worker --token <hex>`；停止时通过命名管道下发 `Stop`，超时 3 秒强制结束。
-2. **worker 进程**（运行在活动控制台会话，SYSTEM 令牌）：启动控制管道服务线程、与本地模式相同的 `HostService` 与局域网发现，使用 `%ProgramData%\RustDeskLocal\config.json`（本机作用域 DPAPI）与 `%PUBLIC%\Downloads\RustDeskLocal` 接收目录；控制端口被占用导致启动失败时每 2 秒重试，直到绑定成功。
+2. **worker 进程**（运行在活动控制台会话，SYSTEM 令牌）：启动控制管道服务线程、与本地模式相同的 `HostService` 与局域网发现，使用 `%ProgramData%\RustDeskLocal\config.json`（本机作用域 DPAPI）与 `%PUBLIC%\Downloads\RustDeskLocal` 接收目录；`ServiceBackend` 把音频能力查询与采集创建转发给 `SystemBackend`，因此服务模式下会话同样支持系统声音远程播放；控制端口被占用导致启动失败时每 2 秒重试，直到绑定成功。
 3. **安全管道与身份校验**：服务/worker 管道 SDDL 仅允许 SYSTEM 与 Administrators；worker 握手需携带一次性令牌，服务校验管道客户端 PID、会话、可执行文件镜像路径与令牌；桌面端控制管道允许已登录用户读写，但 worker 仅接受同会话、同一可执行文件镜像的客户端。
 4. **桌面端接入**：`ServiceHostClient` 以短连接发送 `HostCommand`（`Poll`/`RefreshPassword`/`SetPaused`/`RespondApproval`/`SetActivePermission`/`SendChat`/`ReloadConfig`/`Discover*`）并读取 `HostReply`；`HostSnapshot` 统一承载文本型本机页、设备页、审批、活跃会话、聊天、受信任设备等状态。安装/卸载通过 `ShellExecuteExW(runas)` 提权执行，安装前先停止本地被控端与发现以让出端口，失败时恢复本地模式。
 5. **安全桌面与 Ctrl+Alt+Del**：`restdesk-platform::windows` 在采集与输入注入前调用 `OpenInputDesktop`/`SetThreadDesktop` 跟随当前输入桌面，线程桌面变化后重新绑定屏幕 DC；`SendSAS(FALSE)` 由会话 0 的服务调用，临时把 `SoftwareSASGeneration` 设为 1 并在调用后恢复原值。
@@ -296,13 +315,14 @@ GUI 主线程（eframe/egui 事件循环）
 | 本地配置泄露 | 永久密码、TOTP 密钥与受信任设备令牌使用 Windows DPAPI 加密后保存（普通配置 `dpapi:<hex>` 当前用户作用域，服务共享配置 `dpapim:<hex>` 本机作用域），配置不含明文；旧明文自动迁移；默认一次性密码不落盘。DPAPI 属于本项目安全加固，不宣称是 RustDesk 原生实现。 |
 | 后台服务权限滥用 | 服务仅通过仅允许 SYSTEM/Administrators 的管道接收 worker 握手与 `SendSAS` 请求，校验一次性令牌、客户端 PID、会话与可执行文件路径；桌面端控制管道要求同会话且同一可执行文件镜像；服务共享配置文件 ACL 仅授权安装用户修改、其它普通用户只读；`SoftwareSASGeneration` 在 `SendSAS` 调用后恢复原值。 |
 | 未授权访问 | 支持验证方式（仅随机 / 仅永久 / 两者均可）、审批方式（仅密码 / 密码+点击 / 仅点击）、IP 黑白名单；被拒绝/超时的审批返回明确 `AuthFail`。 |
-| 会话能力越权 | 键鼠、剪贴板、文件传输、隐私屏四项权限默认值由被控端配置决定，建立会话时随 `AuthResult` 下发，被控端可在会话中实时收回/恢复并立即生效。 |
+| 会话能力越权 | 键鼠、剪贴板、文件传输、隐私屏、远程音频五项权限默认值由被控端配置决定，建立会话时随 `AuthResult` 下发，被控端可在会话中实时收回/恢复并立即生效。 |
+| 远程音频越权/静默采集 | 被控端音频线程仅当「远程音频」权限开启且主控端未关闭「声音」时才采集，权限关闭立即释放采集器并停止发送；只采集系统输出环回，不提供麦克风输入；`AudioFormat` 仅接受支持的采样率/声道，`AudioControl` 只能在已认证且已授权的会话内启停；音频帧受同一帧级 AEAD 加密保护，畸形 `AudioFrame` 被主控端忽略并限频记录日志。 |
 | 输入注入滥用 | 仅在一次已通过密码认证的会话中注入；文本直传经 `KEYEVENTF_UNICODE` 注入；主控端失焦自动释放按键与修饰键，避免残留按下状态。 |
 | 恶意剪贴板文件列表 | 被控端收集远端剪贴板文件最多 2000 条、保留最多 8 个批次；主控端下载时文件名经 `unique_path` 避让。 |
 
 ## 8. 已知限制与后续规划
 
-- **P0 进展（对照 RustDesk 清单）**：Windows 后台服务与锁屏/登录/UAC 安全桌面控制已实现（本地服务 + 活动会话 SYSTEM worker + 命名管道 IPC + `SendSAS`，支持远程 `Ctrl+Alt+Del`/锁定/重启），服务安装、启动、重启时 worker 优雅重建与卸载已实机验证；锁屏/登录/UAC 安全桌面与远程快捷动作需在真实锁屏/UAC 场景人工复验。2FA 已实现 TOTP 动态验证码（`restdesk_protocol::totp`，RFC 6238，Base32 密钥 DPAPI 加密保存；主控端缺少验证码时返回 `TotpRequired` 并在连接对话框追加输入框）与受信任设备（通过 2FA 且勾选「记住此设备（30 天）」后颁发 `TrustGrant`，被控端仅保存令牌 SHA-256 摘要，主控端令牌表经 DPAPI 加密保存；设置页支持查看与移除受信任设备）。**尚未实现**：切换控制端（Switch Sides）等。
+- **P0 进展（对照 RustDesk 清单）**：Windows 后台服务与锁屏/登录/UAC 安全桌面控制已实现（本地服务 + 活动会话 SYSTEM worker + 命名管道 IPC + `SendSAS`，支持远程 `Ctrl+Alt+Del`/锁定/重启），服务安装、启动、重启时 worker 优雅重建与卸载已实机验证；锁屏/登录/UAC 安全桌面与远程快捷动作需在真实锁屏/UAC 场景人工复验。2FA 已实现 TOTP 动态验证码（`restdesk_protocol::totp`，RFC 6238，Base32 密钥 DPAPI 加密保存；主控端缺少验证码时返回 `TotpRequired` 并在连接对话框追加输入框）与受信任设备（通过 2FA 且勾选「记住此设备（30 天）」后颁发 `TrustGrant`，被控端仅保存令牌 SHA-256 摘要，主控端令牌表经 DPAPI 加密保存；设置页支持查看与移除受信任设备）。**远程音频**已实现：Windows WASAPI 环回采集系统声音 → Opus（10 ms 帧、静音门限约 8 秒）→ 主控端 Opus 解码并重采样到本机默认输出设备，接入被控端五项权限（含服务模式 `ServiceBackend` 转发）与主控端工具条「声音」开关；本机真实音频设备环回/输出冒烟与真实 `SystemBackend` 端到端音频冒烟已手动通过。**尚未实现**：切换控制端（Switch Sides）；远程音频未做麦克风输入、Voice Call/语音通话、输入/输出设备选择与音质设置，非 Windows 平台不支持，跨两台电脑听感、锁屏/服务模式音频与 GUI 开关交互仍待人工复验。
 - **P1 / P2 尚未开始**：DXGI 采集与硬件编解码/视频 QoS、每显示器独立窗口、隐私屏放大镜/虚拟显示降级、键盘模式已实现（`KeyboardMode`：`Map` 1:1 传输/扫描码注入、`Translate` 翻译模式/Unicode 字符直传、`Legacy` 传统模式/虚拟键码注入）、阻止本机输入已由隐私屏锁定键鼠实现。P1 已完成「全部显示器合并视图」「剪贴板 HTML/RTF/SVG/Excel XML」「独立远程文件管理器（本地/远端双栏）」，并参照 RustDesk 实现了「流内文字聊天」（`Chat=27` 帧、`ChatMsg` 去空白与 4000 字符上限、双向消息窗口）、「只读模式」（主控端停止发送键鼠/文本并释放已按键，仍保留画面/剪贴板/文件/聊天）、「会话期间保持屏幕常亮」、「自动更新」（`infra/updater.rs`：GitHub Releases API 解析、版本比较、WinHTTP 下载、SHA256 校验、替换当前 exe 并重启，CI release 额外附带 `RustDeskLocal.exe` 与 `.exe.sha256`）与「本地端口转发」（`PortForwardOpen/Result/Data/Close` 帧、客户端 `PortForwardClient` 与本地监听桥接、被控端仅允许连接私有/回环目标、会话内端口转发窗口）。剩余未实现见 README 与任务清单。
 - **隐私屏实现深度**：当前为 `WDA_EXCLUDEFROMCAPTURE` 多屏置顶遮罩 + 可选低级键鼠钩子；未实现 RustDesk 的 Windows Magnifier 方案或虚拟显示驱动降级方案；锁屏/安全桌面等系统限制场景无法完全遮蔽；键鼠锁定无法拦截 `Ctrl+Alt+Del`，且自动化测试不适合开启 `lock_input=true`。
 - **传输加密边界**：帧级加密已覆盖全部业务帧，但握手阶段 `Challenge`/`Auth`/`AuthResult` 为明文（密码仍走挑战-响应，不泄露密码）；未做前向保密（会话密钥由密码 + 双方随机数派生，固定密码泄露可解密历史抓包）；未做证书/身份固定，无法防御同网段中间人主动篡改握手（会表现为密钥不一致而断线）。
@@ -313,21 +333,22 @@ GUI 主线程（eframe/egui 事件循环）
 - **系统集成**：托盘/开机自启/防火墙一键放行仅 Windows；托盘创建失败时关闭窗口直接退出；一键防火墙规则需要管理员权限。
 - **被控端停止**：`HostService::stop` 不主动踢出活动会话；应用退出时统一断开。
 - **非 Windows 平台**：仅占位实现（采集/输入/隐私屏/托盘/自启不可用），用于保证代码可编译与核心逻辑可测试。
-- **自动化与实机验证缺口**：当前自动化环境处于不可抓屏的桌面会话（GDI `BitBlt` 返回失败），release `--selftest` 无法在本环境跑通（会如实报告“BitBlt 抓屏失败/未收到屏幕帧”，需在已解锁的可见桌面复验）；受“禁止本机连本机”约束，真实跨机 GUI 会话（多显示器切换、隐私屏+键鼠锁定、双向剪贴板图片/文件、Unicode 文本直传、Win 键粘滞、托盘唤醒、开机自启与防火墙规则）尚未在两台真实电脑上手工验证。
+- **远程音频**：仅 Windows 系统声音环回采集 + 默认输出设备播放；未实现输入设备（麦克风）采集、Voice Call/语音通话、输入/输出设备枚举选择、音频质量/码率用户设置；Opus 默认 64 kbps、10 ms 帧；主控端输出缓冲上限 3 秒，无设备或设备被策略禁止时静默降级并在被控端每 2 秒重试（日志每 30 秒限频）。非 Windows 平台 `supports_audio()` 为 false。
+- **自动化与实机验证缺口**：当前自动化环境处于不可抓屏的桌面会话（GDI `BitBlt` 返回失败），release `--selftest` 无法在本环境跑通（会如实报告“BitBlt 抓屏失败/未收到屏幕帧”，需在已解锁的可见桌面复验）；受“禁止本机连本机”约束，真实跨机 GUI 会话（多显示器切换、隐私屏+键鼠锁定、双向剪贴板图片/文件、Unicode 文本直传、Win 键粘滞、托盘唤醒、开机自启与防火墙规则）尚未在两台真实电脑上手工验证。远程音频方面，本机真实音频设备环回采集/默认输出测试与真实 `SystemBackend` 音频端到端冒烟测试已手动通过，但跨两台电脑的听感/延迟、锁屏或服务模式下的音频行为、GUI「声音」开关与「远程音频」权限复选框的界面交互尚未人工走查。
 
 ## 9. 测试策略
 
 | 层级 | 内容 | 数量（当前） |
 | --- | --- | --- |
-| 协议单测 | 分帧/拆包、上限与畸形帧、消息 JSON/二进制往返、HMAC 向量、加密协商与 HKDF 密钥派生、审批/验证/权限报文兼容性、IP 规则、合并显示器边界、富文本剪贴板报文、文件管理器请求响应报文、聊天消息校验、TOTP 标准向量与时间漂移校验、端口转发报文编码、受信任设备授权报文、系统动作报文、文件名与相对路径清洗、设备码派生与 LAN 地址判断 | 64 |
+| 协议单测 | 分帧/拆包、上限与畸形帧、消息 JSON/二进制往返、HMAC 向量、加密协商与 HKDF 密钥派生、审批/验证/权限报文兼容性（含 `Permissions.audio` 与 `PermissionKind::Audio`）、IP 规则、合并显示器边界、富文本剪贴板报文、文件管理器请求响应报文、聊天消息校验、TOTP 标准向量与时间漂移校验、端口转发报文编码、受信任设备授权报文、系统动作报文、音频格式校验（`AudioFormatMsg` 采样率/声道）与 `AudioControlMsg` 往返、文件名与相对路径清洗、设备码派生与 LAN 地址判断 | 65 |
 | 传输单测 | `Conn` 读写与超时、帧级 `FrameCipher` AEAD 加解密与篡改检测、发现报文解析、`DeviceBook` 去重与超时、主动查询回复、单播目标 | 24 |
-| 平台单测 | 键码映射、Unicode 文本注入与修饰键/坐标归一化、多显示器枚举与按序号采集、合成/合并屏幕源、记录型输入、内存剪贴板（文本/富文本/图片/文件互斥，SVG 与 Excel XML 扩展）、真实剪贴板 CF_HDROP 与图片/HTML/RTF/SVG/Excel XML 读写、`CF_HTML` 头偏移、隐私屏、输入桌面切换与桌面名、系统辅助与默认接收目录与服务接收目录 | 40 |
-| 被控端单测 | `AuthGuard` 限速、`HostState` 双密码/验证方式/审批/默认权限/IP 规则/加密模式/占位/隐私标志/受信任设备校验与过期清理、`SessionGuard`、`encode_jpeg` 与 `downscale_rgb`、`FileReceiver`、目录操作（列目录排序与隐藏项、新建校验、递归删除、根目录与相对路径防护、权限拒绝响应）、测试替身后端双显示器/隐私/系统动作记录、完整会话流程 | 51 |
-| 主控端单测 + 集成 | `ConnectError` 文案、`FileTransferUpdate`、文件回复等待表分发、端口转发结果/数据分发；集成：连接/认证失败、双重认证验证码校验与受信任设备免验证码/错误令牌拒绝、审批接受/拒绝/密码+审批、一次性密码轮换、验证方式、权限拦截与实时切换、IP 黑名单、加密模式冲突与强制加密、合并显示器切换、富文本剪贴板双向、文件管理器列目录/新建/删除/重命名/上传到指定目录与权限限制、文字聊天双向与空消息校验、系统快捷动作权限与结果回传、端口转发回显与非局域网目标拒绝、回环完整流程、隐私屏+锁定回退、目录递归发送、断点续传、取消、剪贴板图片双向、远端剪贴板文件拉取与按路径下载 | 12 + 36 |
+| 平台单测 | 键码映射、Unicode 文本注入与修饰键/坐标归一化、多显示器枚举与按序号采集、合成/合并屏幕源、记录型输入、内存剪贴板（文本/富文本/图片/文件互斥，SVG 与 Excel XML 扩展）、真实剪贴板 CF_HDROP 与图片/HTML/RTF/SVG/Excel XML 读写、`CF_HTML` 头偏移、隐私屏、输入桌面切换与桌面名、系统辅助与默认接收目录与服务接收目录、音频采样率/声道映射、`rechannel` 下混、`LinearResampler` 跨块重采样、合成采集与内存输出（另含 1 项需真实音频设备的 ignored 环回/输出冒烟测试，已手动通过） | 48（+1 ignored） |
+| 被控端单测 | `AuthGuard` 限速、`HostState` 双密码/验证方式/审批/默认权限/IP 规则/加密模式/占位/隐私标志/受信任设备校验与过期清理、`SessionGuard`、`encode_jpeg` 与 `downscale_rgb`、`FileReceiver`、目录操作（列目录排序与隐藏项、新建校验、递归删除、根目录与相对路径防护、权限拒绝响应）、测试替身后端双显示器/隐私/系统动作/音频记录、音频编码器（档位与声道、合法 Opus 包、静音门限、重采样到 10 ms 帧、开关解析）、完整会话流程 | 56 |
+| 主控端单测 + 集成 | `ConnectError` 文案、`FileTransferUpdate`、文件回复等待表分发、端口转发结果/数据分发、音频播放（同格式解码出声、24 kHz 单声道→48 kHz 立体声重采样与声道转换、非法包与不支持格式不崩溃、格式切换清缓冲、播放线程异步启停）；集成：连接/认证失败、双重认证验证码校验与受信任设备免验证码/错误令牌拒绝、审批接受/拒绝/密码+审批、一次性密码轮换、验证方式、权限拦截与实时切换、IP 黑名单、加密模式冲突与强制加密、合并显示器切换、富文本剪贴板双向、文件管理器列目录/新建/删除/重命名/上传到指定目录与权限限制、文字聊天双向与空消息校验、系统快捷动作权限与结果回传、端口转发回显与非局域网目标拒绝、回环完整流程、隐私屏+锁定回退、目录递归发送、断点续传、取消、剪贴板图片双向、远端剪贴板文件拉取与按路径下载、远程音频采集发送与开关/权限控制、未授予音频权限不发送（另含 1 项真实 `SystemBackend` 音频端到端 ignored 冒烟测试，已手动通过） | 17 + 38（+1 ignored） |
 | 桌面程序单测 | 参数解析（含后台服务参数）、配置读写与 DPAPI 迁移/修复与本机作用域密文、服务 IPC 帧编解码与快照/回复往返、IP 规则文本解析、日志轮转、键码映射、JPEG 解码与会话视图纯函数（坐标/滚轮/修饰键/画质预设/显示器标签含全部显示器/富文本与图片与文件签名/远程文件管理器状态过滤与重置/本地目录列表排序与隐藏过滤/统计）、目标地址解析、禁连本机、文件对话框缓冲解析、防火墙命令、系统集成与托盘图标、时间格式化、自动更新版本比较与校验和、远端截图保存 PNG 与最新帧缓存、截图路径扩展名规范 | 79 |
-| 实机 | 全工作区 306 项自动化测试全绿；release 构建 PE subsystem=2；GUI 冒烟（侧边栏/本机/设备/收藏/最近/设置/连接对话框/设置持久化）截图验证；后台服务安装/启动/会话 0 服务 + 会话 1 worker/端口监听/重启时 worker 优雅重建/卸载均已实机验证；`--selftest`、锁屏/UAC 安全桌面与 Ctrl+Alt+Del 需在真实锁屏/UAC 场景复验 | 手工 |
+| 实机 | 全工作区 327 项自动化测试全绿（另 2 项真实音频设备 ignored 冒烟测试手动通过）；release 构建 PE subsystem=2；GUI 冒烟（侧边栏/本机/设备/收藏/最近/设置/连接对话框/设置持久化）截图验证；后台服务安装/启动/会话 0 服务 + 会话 1 worker/端口监听/重启时 worker 优雅重建/卸载均已实机验证；`--selftest`、锁屏/UAC 安全桌面与 Ctrl+Alt+Del 需在真实锁屏/UAC 场景复验；远程音频需跨机听感/延迟、锁屏与服务模式及 GUI 开关人工复验 | 手工 |
 
-合计 **306 项**自动化测试，`cargo test --workspace` 全绿。
+合计 **327 项**自动化测试（另有 2 项需真实音频设备的 ignored 手动冒烟测试），`cargo test --workspace` 全绿。
 
 ## 10. 持续集成与发布
 

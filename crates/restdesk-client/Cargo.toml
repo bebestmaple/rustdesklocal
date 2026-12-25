@@ -12,6 +12,7 @@ restdesk-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
+opus-pure.workspace = true
 
 [dev-dependencies]
 restdesk-host.workspace = true

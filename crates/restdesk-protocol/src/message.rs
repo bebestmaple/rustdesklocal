@@ -101,6 +101,9 @@ pub struct Permissions {
     /// 允许开启隐私屏
     #[serde(default = "default_true")]
     pub privacy_mode: bool,
+    /// 允许接收被控端系统音频（参照 RustDesk 的 enable-audio 权限）
+    #[serde(default = "default_true")]
+    pub audio: bool,
 }
 
 fn default_true() -> bool {
@@ -120,15 +123,18 @@ pub enum PermissionKind {
     Clipboard,
     FileTransfer,
     PrivacyMode,
+    /// 远程音频（被控端系统声音）
+    Audio,
 }
 
 impl PermissionKind {
     /// 全部权限细项（界面按固定顺序展示）。
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::KeyboardMouse,
         Self::Clipboard,
         Self::FileTransfer,
         Self::PrivacyMode,
+        Self::Audio,
     ];
 
     /// 中文名称。
@@ -138,6 +144,7 @@ impl PermissionKind {
             Self::Clipboard => "剪贴板同步",
             Self::FileTransfer => "文件传输",
             Self::PrivacyMode => "隐私屏",
+            Self::Audio => "远程音频",
         }
     }
 }
@@ -150,6 +157,7 @@ impl Permissions {
             clipboard: true,
             file_transfer: true,
             privacy_mode: true,
+            audio: true,
         }
     }
 
@@ -160,6 +168,7 @@ impl Permissions {
             PermissionKind::Clipboard => self.clipboard,
             PermissionKind::FileTransfer => self.file_transfer,
             PermissionKind::PrivacyMode => self.privacy_mode,
+            PermissionKind::Audio => self.audio,
         }
     }
 
@@ -170,6 +179,7 @@ impl Permissions {
             PermissionKind::Clipboard => self.clipboard = enabled,
             PermissionKind::FileTransfer => self.file_transfer = enabled,
             PermissionKind::PrivacyMode => self.privacy_mode = enabled,
+            PermissionKind::Audio => self.audio = enabled,
         }
     }
 }
@@ -1083,6 +1093,35 @@ impl SystemActionMsg {
 /// 文件块负载头长度：`id(4, BE)`。
 pub const FILE_CHUNK_HEADER_LEN: usize = 4;
 
+/// 音频帧最大负载长度（字节），用于拒绝异常大的 Opus 包。
+pub const MAX_AUDIO_FRAME_DATA: usize = 16 * 1024;
+
+/// Opus 编码支持的采样率（与 RustDesk 捕获端选择保持一致）。
+pub const SUPPORTED_AUDIO_SAMPLE_RATES: [u32; 5] = [8000, 12000, 16000, 24000, 48000];
+
+/// 服务端 -> 客户端：远程音频格式（Opus 编码输出参数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFormatMsg {
+    /// 采样率（8/12/16/24/48 kHz）
+    pub sample_rate: u32,
+    /// 声道数（1 或 2）
+    pub channels: u16,
+}
+
+impl AudioFormatMsg {
+    /// 是否为受支持的 Opus 音频格式。
+    pub fn is_supported(&self) -> bool {
+        SUPPORTED_AUDIO_SAMPLE_RATES.contains(&self.sample_rate) && (1..=2).contains(&self.channels)
+    }
+}
+
+/// 客户端 -> 服务端：远程音频开关（`enabled=false` 等价于 RustDesk 的 `disable-audio`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioControlMsg {
+    /// 是否开启远端音频
+    pub enabled: bool,
+}
+
 /// 单个文件块的最大数据长度（256 KiB），用于拒绝异常大的块。
 pub const MAX_FILE_CHUNK_DATA: usize = 256 * 1024;
 
@@ -1290,6 +1329,7 @@ mod tests {
             clipboard: false,
             file_transfer: true,
             privacy_mode: false,
+            audio: true,
         };
         let back: Permissions = decode_json(&encode_json(&perms).unwrap()).unwrap();
         assert_eq!(back, perms);
@@ -1309,7 +1349,9 @@ mod tests {
             p.set(kind, false);
             assert!(!p.get(kind));
         }
-        assert!(!p.keyboard_mouse && !p.clipboard && !p.file_transfer && !p.privacy_mode);
+        assert!(
+            !p.keyboard_mouse && !p.clipboard && !p.file_transfer && !p.privacy_mode && !p.audio
+        );
         // 验证方式属性与序列化
         assert!(VerificationMethod::Both.allows_one_time());
         assert!(VerificationMethod::Both.allows_permanent());
@@ -2068,5 +2110,40 @@ mod tests {
         assert!(decode_port_forward_data(&[0, 1, 2]).is_none());
         let too_big = vec![0u8; 4 + MAX_PORT_FORWARD_CHUNK + 1];
         assert!(decode_port_forward_data(&too_big).is_none());
+    }
+
+    #[test]
+    fn 音频格式与音频开关报文编解码() {
+        for rate in SUPPORTED_AUDIO_SAMPLE_RATES {
+            for channels in 1..=2 {
+                let fmt = AudioFormatMsg {
+                    sample_rate: rate,
+                    channels,
+                };
+                assert!(fmt.is_supported());
+                let back: AudioFormatMsg = decode_json(&encode_json(&fmt).unwrap()).unwrap();
+                assert_eq!(back, fmt);
+            }
+        }
+        assert!(
+            !AudioFormatMsg {
+                sample_rate: 44100,
+                channels: 2
+            }
+            .is_supported()
+        );
+        assert!(
+            !AudioFormatMsg {
+                sample_rate: 48000,
+                channels: 6
+            }
+            .is_supported()
+        );
+        for enabled in [true, false] {
+            let msg = AudioControlMsg { enabled };
+            let back: AudioControlMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
+            assert_eq!(back, msg);
+        }
+        assert_eq!(PermissionKind::Audio.zh_name(), "远程音频");
     }
 }

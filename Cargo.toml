@@ -35,6 +35,9 @@ rand = "0.8"
 jpeg-encoder = "0.7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 if-addrs = "0.13"
+# 远程音频：Windows 使用 WASAPI 环回采集/输出，Opus 编解码使用纯 Rust 实现（无需系统库）
+cpal = "0.18"
+opus-pure = "0.2.7"
 
 # 桌面 GUI（只启用 glow 渲染后端，避免引入 wgpu 以缩短编译时间）
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }

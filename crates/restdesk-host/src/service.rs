@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::system::default_receive_dir;
 use restdesk_platform::{
-    ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield, ScreenSource,
-    create_clipboard, create_input_sink, create_privacy_shield, create_screen_source,
-    create_screen_source_for, list_displays,
+    AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
+    ScreenSource, create_clipboard, create_input_sink, create_privacy_shield, create_screen_source,
+    create_screen_source_for, create_system_audio_capture, list_displays,
 };
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
@@ -71,6 +71,16 @@ pub trait HostBackend: Send + Sync {
         Err("被控端未启用系统快捷动作".to_string())
     }
 
+    /// 是否支持系统音频采集（Windows 上默认支持 WASAPI 环回）。
+    fn supports_audio(&self) -> bool {
+        false
+    }
+
+    /// 为一次会话创建系统音频采集器（返回设备的原生采样率与声道数）。
+    fn create_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        Err(PlatformError::Unsupported("系统音频采集"))
+    }
+
     /// 为一次会话创建“全部显示器”合并采集源（按虚拟桌面坐标拼接）。
     fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
         let displays = self.list_displays();
@@ -124,6 +134,14 @@ impl HostBackend for SystemBackend {
             SystemActionKind::Lock => restdesk_platform::system::lock_workstation(),
             SystemActionKind::Restart => restdesk_platform::system::restart_workstation(),
         }
+    }
+
+    fn supports_audio(&self) -> bool {
+        true
+    }
+
+    fn create_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        create_system_audio_capture()
     }
 }
 

@@ -5,12 +5,14 @@
 //! - [`input`]：键鼠输入注入（Windows 使用 `SendInput`）
 //! - [`clipboard`]：剪贴板文本与文件列表读写（Windows 使用 `CF_UNICODETEXT` / `CF_HDROP`）
 //! - [`privacy`]：隐私屏遮罩（Windows 使用置顶穿透分层窗口 + `WDA_EXCLUDEFROMCAPTURE`）
+//! - [`audio`]：远程音频采集/播放抽象、重采样与声道转换（Windows 使用 CPAL/WASAPI）
 //! - [`keymap`]：平台无关键码到 Windows 虚拟键码的映射
 //! - [`system`]：主机名、DPI 感知等系统辅助
 //!
 //! 非 Windows 平台提供占位实现（返回“不支持”错误或测试替身），
 //! 以便代码在其它系统上也能编译、测试核心逻辑。
 
+pub mod audio;
 pub mod clipboard;
 pub mod input;
 pub mod keymap;
@@ -20,9 +22,16 @@ pub mod system;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_audio;
 
 use std::fmt;
 
+pub use audio::{
+    AudioCapture, AudioFormatInfo, AudioSink, LinearResampler, MemoryAudioSink,
+    SyntheticAudioCapture, create_default_audio_sink, create_system_audio_capture,
+    is_supported_audio_channels, rechannel, select_opus_sample_rate,
+};
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
 pub use privacy::{

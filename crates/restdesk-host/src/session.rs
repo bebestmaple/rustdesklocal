@@ -43,6 +43,7 @@ use restdesk_transport::Conn;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::audio::{apply_audio_control, audio_loop};
 use crate::encode::{downscale_rgb, encode_jpeg};
 use crate::file_rx::FileReceiver;
 use crate::service::{ActiveClient, HostBackend, HostState, PasswordKind};
@@ -517,6 +518,29 @@ pub fn handle_connection(
                     &stop,
                 );
             })
+    };
+
+    // 主控端下发的音频开关（默认开启，与 RustDesk 一致）
+    let controller_audio_on = Arc::new(AtomicBool::new(true));
+    let audio_thread = if backend.supports_audio() {
+        let backend = Arc::clone(&backend);
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        let permissions = Arc::clone(&permissions_handle);
+        let controller_audio_on = Arc::clone(&controller_audio_on);
+        match thread::Builder::new()
+            .name("restdesk-host-audio".to_string())
+            .spawn(move || {
+                audio_loop(backend, writer, stop, permissions, controller_audio_on);
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                log::warn!("启动被控端音频线程失败: {e}");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     // ---- 8. 读循环（当前线程）----
@@ -1113,6 +1137,9 @@ pub fn handle_connection(
                         );
                     }
                 }
+                FrameKind::AudioControl => {
+                    let _ = apply_audio_control(&payload, &controller_audio_on);
+                }
                 FrameKind::Bye => {
                     if let Ok(bye) = decode_json::<ByeMsg>(&payload) {
                         bye_reason = bye.reason;
@@ -1151,6 +1178,9 @@ pub fn handle_connection(
         let _ = h.join();
     }
     if let Ok(h) = chat_thread {
+        let _ = h.join();
+    }
+    if let Some(h) = audio_thread {
         let _ = h.join();
     }
     // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）
@@ -1583,7 +1613,10 @@ fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
 
 /// 可被停止信号打断的睡眠。
 /// 读取当前会话某一项权限是否开启。
-fn permission_enabled(permissions: &Arc<RwLock<Permissions>>, kind: PermissionKind) -> bool {
+pub(crate) fn permission_enabled(
+    permissions: &Arc<RwLock<Permissions>>,
+    kind: PermissionKind,
+) -> bool {
     permissions
         .read()
         .unwrap_or_else(|e| e.into_inner())

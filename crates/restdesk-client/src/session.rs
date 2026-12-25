@@ -21,14 +21,14 @@ use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ApprovalMode, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg,
-    ClipboardRichMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart,
-    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
-    MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose,
-    PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
-    SessionInfo, SystemActionKind, SystemActionMsg, TrustGrant, decode_file_chunk,
-    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
-    encode_image_payload, encode_json,
+    ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
+    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, DirOp, DirRequest, DirResponse,
+    DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
+    FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
+    OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
+    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
+    SystemActionKind, SystemActionMsg, TrustGrant, decode_file_chunk, decode_image_payload,
+    decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
 };
 use restdesk_transport::Conn;
 
@@ -382,6 +382,10 @@ pub enum ClientEvent {
         ok: bool,
         error: Option<String>,
     },
+    /// 被控端音频格式（开始或恢复系统声音采集时下发）
+    AudioFormat { sample_rate: u32, channels: u16 },
+    /// 一帧 Opus 编码的远程音频（10ms）
+    AudioFrame(Vec<u8>),
     /// 文件传输进度/结果
     FileTransfer(FileTransferUpdate),
     /// 连接已断开（含原因）
@@ -859,6 +863,14 @@ impl ClientSession {
             .map_err(|e| format!("编码系统动作失败：{e}"))?;
         write_locked(&self.writer, FrameKind::SystemAction, &payload)
             .map_err(|e| format!("发送系统动作失败：{e}"))
+    }
+
+    /// 通知被控端开启或关闭远程声音（参照 RustDesk 的 `disable-audio` 开关）。
+    pub fn send_audio_control(&self, enabled: bool) -> Result<(), String> {
+        let payload = encode_json(&AudioControlMsg { enabled })
+            .map_err(|e| format!("编码音频开关失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::AudioControl, &payload)
+            .map_err(|e| format!("发送音频开关失败：{e}"))
     }
 
     /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。
@@ -1649,6 +1661,35 @@ fn reader_loop(
                                 ok: msg.ok,
                                 error: msg.error,
                             });
+                        }
+                    }
+                    FrameKind::AudioFormat => {
+                        if let Ok(msg) = decode_json::<AudioFormatMsg>(&payload) {
+                            if msg.is_supported() {
+                                if tx
+                                    .send(ClientEvent::AudioFormat {
+                                        sample_rate: msg.sample_rate,
+                                        channels: msg.channels,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else {
+                                log::debug!(
+                                    "忽略不支持的远程音频格式: {} Hz / {} 声道",
+                                    msg.sample_rate,
+                                    msg.channels
+                                );
+                            }
+                        }
+                    }
+                    FrameKind::AudioFrame => {
+                        if payload.is_empty() || payload.len() > MAX_AUDIO_FRAME_DATA {
+                            log::debug!("忽略非法的远程音频帧（{} 字节）", payload.len());
+                        } else if tx.send(ClientEvent::AudioFrame(payload)).is_err() {
+                            // 接收端已丢弃，无人消费事件，主动退出
+                            break;
                         }
                     }
                     FrameKind::Clipboard => {

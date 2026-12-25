@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Color32, Frame, Margin, Pos2, Rect, RichText, TextureHandle, TextureOptions,
 };
-use restdesk_client::{ClientEvent, ClientSession, FileTransferUpdate, TransferDirection};
+use restdesk_client::{
+    AudioPlayer, ClientEvent, ClientSession, FileTransferUpdate, TransferDirection,
+};
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
     DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton,
@@ -661,6 +663,12 @@ pub struct SessionView {
     port_forward_error: Option<String>,
     /// 等待确认的高风险远程系统动作（目前仅远程重启需要二次确认）
     system_action_confirm: Option<SystemActionKind>,
+    /// 远程声音播放线程（收到音频格式后才打开本机输出设备）
+    audio: AudioPlayer,
+    /// 用户是否开启远程声音（工具栏“声音”开关）
+    audio_enabled: bool,
+    /// 被控端是否授予远程音频权限
+    audio_allowed: bool,
 }
 
 impl SessionView {
@@ -693,6 +701,9 @@ impl SessionView {
         let fps = info.fps.clamp(1, 60);
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
+        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音
+        let audio_allowed = session.permissions().audio;
+        let audio_enabled = audio_allowed;
         Self {
             session,
             info,
@@ -749,6 +760,9 @@ impl SessionView {
             port_forward_bindings: Vec::new(),
             port_forward_error: None,
             system_action_confirm: None,
+            audio: AudioPlayer::new(),
+            audio_enabled,
+            audio_allowed,
         }
     }
 
@@ -762,6 +776,23 @@ impl SessionView {
         match self.session.send_system_action(action) {
             Ok(()) => self.set_notice(format!("已发送：{}", action.label())),
             Err(e) => self.set_notice(format!("{} 发送失败：{e}", action.label())),
+        }
+    }
+
+    /// 切换远程声音：通知被控端启停系统声音采集，并在关闭时清空本机待播放缓冲。
+    pub(super) fn toggle_audio(&mut self) {
+        if !self.audio_allowed {
+            return;
+        }
+        let next = !self.audio_enabled;
+        match self.session.send_audio_control(next) {
+            Ok(()) => {
+                self.audio_enabled = next;
+                if !next {
+                    self.audio.clear();
+                }
+            }
+            Err(e) => self.set_notice(format!("切换声音失败：{e}")),
         }
     }
 
@@ -808,6 +839,19 @@ impl SessionView {
                             action.label(),
                             error.unwrap_or_else(|| "被控端拒绝".to_string())
                         ));
+                    }
+                }
+                Ok(ClientEvent::AudioFormat {
+                    sample_rate,
+                    channels,
+                }) => {
+                    if self.audio_enabled && self.audio_allowed {
+                        self.audio.set_format(sample_rate, channels);
+                    }
+                }
+                Ok(ClientEvent::AudioFrame(packet)) => {
+                    if self.audio_enabled && self.audio_allowed {
+                        self.audio.push_frame(packet);
                     }
                 }
                 Ok(ClientEvent::Clipboard(text)) => {
@@ -1010,6 +1054,7 @@ impl SessionView {
                 }
                 Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
                 Ok(ClientEvent::Disconnected(reason)) => {
+                    self.audio.stop();
                     if self.error.is_none() {
                         self.error = Some(reason);
                     }
@@ -1017,6 +1062,7 @@ impl SessionView {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.audio.stop();
                     if self.error.is_none() && !self.session.is_connected() {
                         self.error = Some("连接已断开".to_string());
                     }

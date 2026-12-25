@@ -14,6 +14,7 @@ serde_json.workspace = true
 log.workspace = true
 jpeg-encoder.workspace = true
 rand.workspace = true
+opus-pure.workspace = true
 
 [dev-dependencies]
 jpeg-encoder.workspace = true

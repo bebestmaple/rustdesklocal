@@ -1,10 +1,13 @@
 //! RustDeskLocal 主控端 crate。
 //!
 //! [`session`] 模块实现与被控端的连接、挑战响应认证、后台收帧线程与输入/剪贴板/隐私屏/文件发送。
+//! [`audio`] 模块实现远程音频的 Opus 解码、重采样与系统输出播放。
 
+pub mod audio;
 pub mod port_forward;
 pub mod session;
 
+pub use audio::{AudioPlayback, AudioPlayer};
 pub use port_forward::PortForwardClient;
 pub use session::{
     ClientEvent, ClientSession, ConnectError, ConnectOptions, DEFAULT_CONNECT_TIMEOUT,

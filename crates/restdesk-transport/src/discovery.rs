@@ -898,7 +898,8 @@ mod tests {
         let mut cfg_a = DiscoveryConfig::new("444444444", "HOST-A", 21118);
         cfg_a.discovery_port = 0;
         cfg_a.enable_broadcast = false;
-        cfg_a.interval = Duration::from_secs(30);
+        // 周期性重发公告，避免并行测试负载下单个 UDP 报文偶发延迟导致用例不稳定
+        cfg_a.interval = Duration::from_millis(100);
         cfg_a.timeout = Duration::from_secs(5);
         cfg_a.extra_targets = vec![addr_b];
         let a = start_discovery(cfg_a).unwrap();

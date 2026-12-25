@@ -108,6 +108,7 @@ pub enum PermissionIpc {
     Clipboard,
     FileTransfer,
     PrivacyMode,
+    Audio,
 }
 
 impl PermissionIpc {
@@ -118,6 +119,7 @@ impl PermissionIpc {
             Self::Clipboard => restdesk_protocol::PermissionKind::Clipboard,
             Self::FileTransfer => restdesk_protocol::PermissionKind::FileTransfer,
             Self::PrivacyMode => restdesk_protocol::PermissionKind::PrivacyMode,
+            Self::Audio => restdesk_protocol::PermissionKind::Audio,
         }
     }
 }

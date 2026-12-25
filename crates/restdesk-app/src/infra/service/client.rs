@@ -74,6 +74,7 @@ impl ServiceHostClient {
             PermissionKind::Clipboard => PermissionIpc::Clipboard,
             PermissionKind::FileTransfer => PermissionIpc::FileTransfer,
             PermissionKind::PrivacyMode => PermissionIpc::PrivacyMode,
+            PermissionKind::Audio => PermissionIpc::Audio,
         };
         match self.request(HostCommand::SetActivePermission { kind, enabled })? {
             HostReply::Bool { value } => Ok(value),

@@ -33,6 +33,7 @@ impl SessionView {
         let mut pull_one: Option<(u32, u32)> = None;
         let mut open_file_manager = false;
         let mut system_action: Option<SystemActionKind> = None;
+        let mut toggle_audio = false;
 
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
@@ -197,6 +198,19 @@ impl SessionView {
                     }
                     ui.separator();
                     ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
+                    let audio_resp = ui
+                        .add_enabled_ui(self.audio_allowed, |ui| {
+                            ui.selectable_label(self.audio_enabled, "声音")
+                        })
+                        .inner;
+                    let audio_resp = if self.audio_allowed {
+                        audio_resp.on_hover_text("播放被控端系统声音")
+                    } else {
+                        audio_resp.on_disabled_hover_text("被控端未授予远程音频权限")
+                    };
+                    if audio_resp.clicked() {
+                        toggle_audio = true;
+                    }
                     let mut mode_changed = false;
                     egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
                         .selected_text(self.keyboard_mode.zh_name())
@@ -464,6 +478,9 @@ impl SessionView {
         }
         if let Some(action) = system_action {
             self.send_system_action(action);
+        }
+        if toggle_audio {
+            self.toggle_audio();
         }
         if open_file_manager {
             self.open_file_manager();

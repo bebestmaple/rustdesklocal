@@ -92,6 +92,12 @@ pub enum FrameKind {
     PortForwardClose = 31,
     /// 双向：远程系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启）及其执行结果
     SystemAction = 32,
+    /// 服务端 -> 客户端：远程音频格式（Opus 采样率与声道数）
+    AudioFormat = 33,
+    /// 服务端 -> 客户端：Opus 音频帧（二进制负载）
+    AudioFrame = 34,
+    /// 客户端 -> 服务端：远程音频开关（对应 RustDesk 的 disable-audio 选项）
+    AudioControl = 35,
 }
 
 impl FrameKind {
@@ -130,6 +136,9 @@ impl FrameKind {
             30 => Some(Self::PortForwardData),
             31 => Some(Self::PortForwardClose),
             32 => Some(Self::SystemAction),
+            33 => Some(Self::AudioFormat),
+            34 => Some(Self::AudioFrame),
+            35 => Some(Self::AudioControl),
             _ => None,
         }
     }
@@ -310,11 +319,14 @@ mod tests {
             FrameKind::PortForwardData,
             FrameKind::PortForwardClose,
             FrameKind::SystemAction,
+            FrameKind::AudioFormat,
+            FrameKind::AudioFrame,
+            FrameKind::AudioControl,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(33), None);
+        assert_eq!(FrameKind::from_u8(36), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 
