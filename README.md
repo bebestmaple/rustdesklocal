@@ -28,6 +28,7 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 
 - **实时屏幕与键鼠控制**：等比缩放居中显示、鼠标移动/左中右键/滚轮、键盘按键转发、失焦自动释放避免粘键；实时显示分辨率、帧率、码率、延迟。
 - **多显示器**：会话工具条显示器下拉框可切换被控端任意显示器，并提供「全部显示器」合并视图（参照 RustDesk 的“显示全部显示器”，按虚拟桌面坐标拼接所有屏幕，负坐标与屏幕间空隙均正确处理，键盘鼠标自动映射回虚拟桌面）；被控端按显示器序号创建采集源，输入坐标自动归一化到当前视口对应的虚拟桌面坐标。
+- **屏幕采集（Windows）**：参照 RustDesk 默认优先使用 DXGI 桌面复制（Desktop Duplication）采集，可在设置页取消勾选「使用 DirectX 捕获屏幕」改用 GDI；DXGI 初始化或采集失败、显示器旋转、输出非 BGRA8（如 HDR 浮点格式）、锁屏/UAC 等输入桌面切换、`DXGI_ERROR_ACCESS_LOST` 或设备丢失时，当前采集源自动降级为 GDI `BitBlt` 并继续工作；桌面静止时 DXGI 无新帧会复用缓存帧，不中断会话。开关对之后打开的会话与切换显示器生效。
 - **画质与性能**：预设（流畅 / 均衡 / 高清 / 原始）、帧率（5-60）与 JPEG 质量（10-95）与缩放（25%-100%，被控端采集后降采样）微调，以及基于延迟/帧率的**自适应画质**。
 - **远程音频**：参照 RustDesk 的 `audio_service` 默认做法，被控端通过 Windows WASAPI 环回采集**系统声音**（不采集麦克风），按设备格式映射到 8/12/16/24/48 kHz 档位后编码为 Opus（单/双声道、10 ms 一帧、默认 64 kbps），连续约 8 秒静音后暂停编码、检测到声音自动恢复并重发格式；主控端收到格式后创建 Opus 解码器，播放时按本机输出设备重采样与声道转换（输出缓冲上限 3 秒），非法包忽略不崩溃。工具条「声音」开关可实时向被控端发送启停控制；被控端未授予「远程音频」权限时开关置灰，会话中关闭该权限同样立即停音。被控端无音频设备时后台每 2 秒重试并限频记录日志，不影响画面会话。
 - **隐私屏增强**：每台显示器一个置顶遮罩，并使用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 对截屏排除（主控端仍可正常看到并操作桌面）；可选同时**锁定被控端本机键鼠**（低级键鼠钩子拦截本机输入，放行带远程注入标记的事件，被控端按 `Ctrl+P` 强制解除）。会话结束自动撤下。
@@ -180,7 +181,7 @@ RustDeskLocal --help / -h                  打印帮助
 | 文件接收目录 | 本地模式：`%USERPROFILE%\Downloads\RustDeskLocal`；服务模式：`%PUBLIC%\Downloads\RustDeskLocal`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
 | 自检证据帧与报告 | `--selftest` 时由 `--out` 指定，默认 `selftest-output\` |
 
-配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（DPAPI 密文，格式 `dpapi:<hex>`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`ip_whitelist`、`ip_blacklist`、`fps`、`quality`、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。永久密码不写明文；旧版明文 `fixed_password` 仍可读取，并在下次加载时自动加密迁移。旧版配置缺少新增字段时自动使用兼容默认值（权限默认全部允许）；非法字段加载时自动修正。
+配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（DPAPI 密文，格式 `dpapi:<hex>`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`ip_whitelist`、`ip_blacklist`、`fps`、`quality`、`dxgi_capture`（默认 `true`，是否使用 DirectX 捕获屏幕）、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。永久密码不写明文；旧版明文 `fixed_password` 仍可读取，并在下次加载时自动加密迁移。旧版配置缺少新增字段时自动使用兼容默认值（权限默认全部允许，`dxgi_capture` 默认开启）；非法字段加载时自动修正。
 
 ---
 
@@ -195,6 +196,7 @@ RustDeskLocal --help / -h                  打印帮助
 - **非 Windows 平台**：只能编译与运行不依赖平台的单元测试，无法提供真实截屏/输入注入/隐私屏/文件对话框/托盘/自启。
 - **自动化测试范围**：核心协议、传输加密、平台、被控端、主控端与桌面端纯函数均有单元/集成测试；受「禁止本机连本机」与当前自动化环境锁屏限制，真实跨机 GUI 会话与 `--selftest` 需在已解锁的可见桌面或两台电脑上手工验证。
 - **远程音频范围**：仅支持 Windows 系统声音环回采集与默认输出设备播放；未实现麦克风输入、Voice Call/语音通话、输入输出设备选择与音频质量设置；非 Windows 平台返回不支持。无音频设备或被系统策略禁止时静默降级，不影响远程画面与键鼠控制。
+- **屏幕采集范围**：DXGI 桌面复制依赖显卡驱动、交互式桌面与桌面复制权限；远程会话、其它程序占用桌面复制或驱动不支持时会自动回退 GDI，旋转显示器与 HDR 输出也直接使用 GDI，不做 D3D11 VideoProcessor 旋转或 HDR 色调映射。当前自动化环境 `DuplicateOutput` 返回拒绝访问，已验证「优先 DXGI → 自动回退 GDI」可正常抓帧，真实 DXGI 采集路径需在普通物理桌面环境手动执行 ignored 冒烟测试 `真实_dxgi_采集一帧并复用缓存` 复验。
 - **后台服务功能验证范围**：服务安装、启动、会话 0 服务 + 会话 1 worker 拉起、控制端口/UDP 发现监听、服务重启时 worker 优雅退出与重新拉起、卸载清理已实机验证；锁屏、登录界面、UAC 安全桌面下的实际采集/注入、`Ctrl+Alt+Del`、远程锁定/重启与桌面端服务模式切换的界面交互，仍需在真实锁屏/UAC 场景下人工验证；服务模式下的音频采集与锁屏/安全桌面音频行为也未做真实场景复验。
 - **切换控制端安全边界**：回连免密仅适用于 10 秒内、一次性、绑定对端设备码的切换 UUID，UUID 本身作为本次会话密钥派生口令；切换回连仍需通过 IP 黑白名单、单会话互斥与加密协商，`SwitchBack` 仅允许对通过切换建立的会话发送一次。
 - **切换控制端验证范围**：切换控制端的一次性 UUID、免密回连、伪造/重放拒绝、切回与二次切换已由回环集成测试覆盖；两台真实电脑之间的 GUI 确认框、自动回连与紫色「切回控制端」按钮交互尚未人工走查，后台服务模式下的反向回连与桌面端联动也尚无自动化集成测试。
@@ -209,7 +211,7 @@ RustDeskLocal --help / -h                  打印帮助
 ├── crates/
 │   ├── restdesk-protocol/     线上协议：帧格式、消息定义、加密协商与密钥派生、文件名/相对路径清洗
 │   ├── restdesk-transport/    可靠 UDP 传输（分片/重组/重传/拥塞控制）、帧级 ChaCha20-Poly1305 加密、UDP 发现
-│   ├── restdesk-platform/     Windows 屏幕采集（GDI）、键鼠注入（SendInput/Unicode）、剪贴板（文本/图片/文件）、隐私屏（多屏遮罩+键鼠锁定钩子）、系统音频采集与播放（WASAPI 环回）
+│   ├── restdesk-platform/     Windows 屏幕采集（DXGI 桌面复制，失败回退 GDI）、键鼠注入（SendInput/Unicode）、剪贴板（文本/图片/文件）、隐私屏（多屏遮罩+键鼠锁定钩子）、系统音频采集与播放（WASAPI 环回）
 │   ├── restdesk-host/         被控端：并发连接管理、挑战响应认证、会话推流/输入/剪贴板/隐私屏/双向文件/音频采集编码
 │   ├── restdesk-client/       主控端：连接认证、加密协商、帧接收、上传/下载/取消/目录/续传、音频解码播放、事件分发
 │   └── restdesk-app/          桌面 GUI（eframe/egui）
@@ -237,7 +239,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 65 + 传输 24 + 平台 48 + 被控端 59 + 主控端 56 + 桌面端 79 = 331 项；另有 2 项需真实音频设备的 ignored 手动冒烟测试）
+# 全量单元/集成测试（协议 65 + 传输 24 + 平台 52 + 被控端 61 + 主控端 56 + 桌面端 81 = 339 项；另有 4 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏）
 cargo test --workspace
 
 # 构建发布版

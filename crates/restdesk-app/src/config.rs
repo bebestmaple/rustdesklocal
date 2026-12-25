@@ -71,6 +71,9 @@ pub struct AppConfig {
     pub fps: u8,
     /// 默认 JPEG 质量（10..=95）
     pub quality: u8,
+    /// 是否使用 DirectX（DXGI）捕获屏幕；失败自动回退 GDI（参照 RustDesk）
+    #[serde(default = "default_true")]
+    pub dxgi_capture: bool,
     /// 被控端传输加密设置（关闭 / 优先 / 强制，默认优先）
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
@@ -131,6 +134,7 @@ impl Default for AppConfig {
             ip_blacklist: Vec::new(),
             fps: 15,
             quality: 70,
+            dxgi_capture: true,
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             keyboard_mode: KeyboardMode::Translate,
@@ -495,7 +499,24 @@ mod tests {
         assert!(c.discovery_enabled, "默认应开启局域网自动发现");
         assert_eq!(c.fps, 15);
         assert_eq!(c.quality, 70);
+        assert!(c.dxgi_capture, "默认应使用 DirectX 捕获屏幕");
         assert!(c.fixed_password.is_empty());
+    }
+
+    #[test]
+    fn 旧版配置缺少_dxgi_开关时默认开启且关闭状态可持久化() {
+        // 模拟旧版 config.json（没有 dxgi_capture 字段）
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.dxgi_capture);
+
+        let path = temp_path("dxgi-toggle");
+        let mut off = cfg.clone();
+        off.dxgi_capture = false;
+        off.save(&path).unwrap();
+        let loaded = AppConfig::load(&path);
+        assert!(!loaded.dxgi_capture);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

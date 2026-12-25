@@ -33,6 +33,16 @@ impl RustDeskLocalApp {
                         ui.add(egui::Slider::new(&mut self.settings_quality, 30..=95));
                         ui.end_row();
 
+                        ui.label("屏幕采集");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.settings_dxgi_capture, "使用 DirectX 捕获屏幕");
+                            theme::help_icon(
+                                ui,
+                                "优先使用 DXGI 桌面复制采集；不可用或失败时自动回退 GDI，旋转显示器使用 GDI。对之后打开的会话与切换显示器生效。",
+                            );
+                        });
+                        ui.end_row();
+
                         ui.label("传输加密");
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut self.settings_encryption, EncryptionMode::Off, "关闭（明文）");

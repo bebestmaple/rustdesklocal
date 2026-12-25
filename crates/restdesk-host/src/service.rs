@@ -13,8 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use restdesk_platform::system::default_receive_dir;
 use restdesk_platform::{
     AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
-    ScreenSource, create_clipboard, create_input_sink, create_privacy_shield, create_screen_source,
-    create_screen_source_for, create_system_audio_capture, list_displays,
+    ScreenCaptureOptions, ScreenSource, create_clipboard, create_input_sink, create_privacy_shield,
+    create_screen_source, create_screen_source_for, create_screen_source_for_with_options,
+    create_screen_source_with_options, create_system_audio_capture, list_displays,
 };
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
@@ -49,6 +50,14 @@ fn current_unix_secs() -> u64 {
 pub trait HostBackend: Send + Sync {
     /// 为一次会话创建屏幕采集源（采集源与线程绑定，每个会话新建一个）。
     fn create_screen(&self) -> Result<Box<dyn ScreenSource>, PlatformError>;
+    /// 按采集选项创建屏幕采集源（默认忽略选项，由具体后端覆盖）。
+    fn create_screen_with_options(
+        &self,
+        options: ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        let _ = options;
+        self.create_screen()
+    }
     /// 为一次会话创建键鼠输入执行器。
     fn create_input(&self) -> Box<dyn InputSink>;
     /// 为一次会话创建剪贴板访问器。
@@ -63,6 +72,15 @@ pub trait HostBackend: Send + Sync {
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         let _ = index;
         self.create_screen()
+    }
+    /// 按采集选项与显示器序号创建采集源（默认忽略选项）。
+    fn create_screen_for_with_options(
+        &self,
+        index: u32,
+        options: ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        let _ = options;
+        self.create_screen_for(index)
     }
     /// 执行远程系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启）。
     ///
@@ -84,13 +102,21 @@ pub trait HostBackend: Send + Sync {
 
     /// 为一次会话创建“全部显示器”合并采集源（按虚拟桌面坐标拼接）。
     fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
+        self.create_all_screens_with_options(ScreenCaptureOptions::default())
+    }
+
+    /// 按采集选项创建“全部显示器”合并采集源。
+    fn create_all_screens_with_options(
+        &self,
+        options: ScreenCaptureOptions,
+    ) -> Result<CompositeScreenSource, PlatformError> {
         let displays = self.list_displays();
         if displays.is_empty() {
             return Err(PlatformError::NoDisplay);
         }
         let mut tiles = Vec::with_capacity(displays.len());
         for display in displays {
-            let source = self.create_screen_for(display.index)?;
+            let source = self.create_screen_for_with_options(display.index, options)?;
             tiles.push((display, source));
         }
         CompositeScreenSource::new(tiles)
@@ -104,6 +130,13 @@ pub struct SystemBackend;
 impl HostBackend for SystemBackend {
     fn create_screen(&self) -> Result<Box<dyn ScreenSource>, PlatformError> {
         create_screen_source()
+    }
+
+    fn create_screen_with_options(
+        &self,
+        options: ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        create_screen_source_with_options(options)
     }
 
     fn create_input(&self) -> Box<dyn InputSink> {
@@ -124,6 +157,14 @@ impl HostBackend for SystemBackend {
 
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         create_screen_source_for(index)
+    }
+
+    fn create_screen_for_with_options(
+        &self,
+        index: u32,
+        options: ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        create_screen_source_for_with_options(index, options)
     }
 
     fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {
@@ -193,6 +234,8 @@ pub struct HostConfig {
     pub fps: u8,
     /// 默认 JPEG 质量（10..=95）
     pub quality: u8,
+    /// 是否优先使用 DXGI 桌面复制采集（失败自动回退 GDI）
+    pub dxgi_capture: bool,
     /// 初始访问密码（沿用旧字段名：作为永久密码；为空表示未设置永久密码）
     pub password: String,
     /// 一次性密码长度（6/8/10）
@@ -230,6 +273,7 @@ impl HostConfig {
             hostname: hostname.into(),
             fps: DEFAULT_FPS,
             quality: DEFAULT_QUALITY,
+            dxgi_capture: true,
             password: String::new(),
             one_time_password_len: 6,
             verification: VerificationMethod::Both,
@@ -503,6 +547,8 @@ pub struct HostState {
     paused: AtomicBool,
     fps: AtomicU8,
     quality: AtomicU8,
+    /// 是否优先使用 DXGI 桌面复制采集
+    dxgi_capture: AtomicBool,
     active: Mutex<Option<ActiveClient>>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_approval_token: AtomicU64,
@@ -558,6 +604,7 @@ impl HostState {
             paused: AtomicBool::new(false),
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
+            dxgi_capture: AtomicBool::new(true),
             active: Mutex::new(None),
             pending_approval: Mutex::new(None),
             next_approval_token: AtomicU64::new(1),
@@ -1040,6 +1087,23 @@ impl HostState {
         self.quality.store(quality.clamp(10, 95), Ordering::Relaxed);
     }
 
+    /// 是否优先使用 DXGI 桌面复制采集。
+    pub fn dxgi_capture(&self) -> bool {
+        self.dxgi_capture.load(Ordering::Relaxed)
+    }
+
+    /// 设置是否优先使用 DXGI 桌面复制采集（对之后打开的会话与切换显示器生效）。
+    pub fn set_dxgi_capture(&self, enabled: bool) {
+        self.dxgi_capture.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 当前采集选项（供会话创建采集源使用）。
+    pub fn screen_capture_options(&self) -> ScreenCaptureOptions {
+        ScreenCaptureOptions {
+            prefer_dxgi: self.dxgi_capture(),
+        }
+    }
+
     /// 实际监听的控制端口。
     pub fn control_port(&self) -> u16 {
         self.control_port.load(Ordering::Relaxed)
@@ -1177,6 +1241,7 @@ impl HostService {
             config.receive_dir.clone(),
         ));
         state.set_control_port(local_addr.port());
+        state.set_dxgi_capture(config.dxgi_capture);
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);
         state.set_trusted_clients(config.trusted_clients.clone());
@@ -1675,6 +1740,7 @@ mod tests {
         assert_eq!(cfg.control_port, 21118);
         assert_eq!(cfg.fps, DEFAULT_FPS);
         assert_eq!(cfg.quality, DEFAULT_QUALITY);
+        assert!(cfg.dxgi_capture, "默认应优先使用 DXGI 采集");
         // 默认不设置永久密码，一次性密码由被控端启动时随机生成
         assert!(cfg.password.is_empty());
         assert_eq!(cfg.one_time_password_len, 6);
@@ -1715,5 +1781,104 @@ mod tests {
             state.last_received_file().as_deref(),
             Some(r"D:\recv\a.txt")
         );
+    }
+
+    /// 记录创建采集源时收到的 DXGI 偏好选项。
+    #[derive(Default)]
+    struct OptionsRecordingBackend {
+        prefers: Mutex<Vec<bool>>,
+    }
+
+    impl HostBackend for OptionsRecordingBackend {
+        fn create_screen(&self) -> Result<Box<dyn ScreenSource>, PlatformError> {
+            Err(PlatformError::Unsupported("测试仅通过带选项入口创建"))
+        }
+
+        fn create_screen_with_options(
+            &self,
+            options: ScreenCaptureOptions,
+        ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+            self.prefers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(options.prefer_dxgi);
+            Ok(Box::new(restdesk_platform::SyntheticScreenSource::new(
+                32, 18,
+            )))
+        }
+
+        fn create_screen_for_with_options(
+            &self,
+            index: u32,
+            options: ScreenCaptureOptions,
+        ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+            assert_eq!(index, 0);
+            self.prefers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(options.prefer_dxgi);
+            Ok(Box::new(restdesk_platform::SyntheticScreenSource::new(
+                32, 18,
+            )))
+        }
+
+        fn create_input(&self) -> Box<dyn InputSink> {
+            Box::new(restdesk_platform::NullInputSink)
+        }
+
+        fn create_clipboard(&self) -> Box<dyn ClipboardAccess> {
+            Box::new(restdesk_platform::MemoryClipboard::default())
+        }
+
+        fn create_privacy(&self) -> Box<dyn PrivacyShield> {
+            restdesk_platform::create_privacy_shield()
+        }
+
+        fn list_displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                index: 0,
+                name: "显示器 1".into(),
+                width: 32,
+                height: 18,
+                origin_x: 0,
+                origin_y: 0,
+                primary: true,
+            }]
+        }
+    }
+
+    #[test]
+    fn 采集选项透传到单屏_全屏与会话状态() {
+        let backend = OptionsRecordingBackend::default();
+        backend
+            .create_screen_with_options(ScreenCaptureOptions { prefer_dxgi: false })
+            .unwrap();
+        backend
+            .create_screen_for_with_options(0, ScreenCaptureOptions { prefer_dxgi: true })
+            .unwrap();
+        let merged = backend
+            .create_all_screens_with_options(ScreenCaptureOptions { prefer_dxgi: false })
+            .unwrap();
+        assert_eq!(merged.dimensions(), (32, 18));
+        assert_eq!(
+            *backend.prefers.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![false, true, false]
+        );
+
+        let state = HostState::new("123456789", "PC", 21118, "", 15, 70, PathBuf::from("."));
+        assert!(state.dxgi_capture());
+        assert!(state.screen_capture_options().prefer_dxgi);
+        state.set_dxgi_capture(false);
+        assert!(!state.dxgi_capture());
+        assert!(!state.screen_capture_options().prefer_dxgi);
+    }
+
+    #[test]
+    fn 被控端启动时应用配置中的_dxgi_采集开关() {
+        let mut cfg = HostConfig::new("123456789", "PC", 0);
+        cfg.dxgi_capture = false;
+        let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
+        assert!(!svc.state().dxgi_capture());
+        assert!(!svc.state().screen_capture_options().prefer_dxgi);
     }
 }

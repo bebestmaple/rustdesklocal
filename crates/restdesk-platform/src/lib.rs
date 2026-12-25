@@ -1,7 +1,7 @@
 //! RustDeskLocal 平台能力抽象 crate。
 //!
 //! 通过 trait 把操作系统相关能力与业务逻辑解耦：
-//! - [`screen`]：屏幕采集（Windows 使用 GDI `BitBlt` 到 DIB 内存）
+//! - [`screen`]：屏幕采集（Windows 优先 DXGI 桌面复制，失败回退 GDI `BitBlt`）
 //! - [`input`]：键鼠输入注入（Windows 使用 `SendInput`）
 //! - [`clipboard`]：剪贴板文本与文件列表读写（Windows 使用 `CF_UNICODETEXT` / `CF_HDROP`）
 //! - [`privacy`]：隐私屏遮罩（Windows 使用置顶穿透分层窗口 + `WDA_EXCLUDEFROMCAPTURE`）
@@ -24,6 +24,8 @@ pub mod system;
 mod windows;
 #[cfg(windows)]
 mod windows_audio;
+#[cfg(windows)]
+mod windows_dxgi;
 
 use std::fmt;
 
@@ -38,8 +40,9 @@ pub use privacy::{
     PrivacyOptions, PrivacyReport, PrivacyShield, create_privacy_shield, list_privacy_modes,
 };
 pub use screen::{
-    CompositeScreenSource, ScreenFrame, ScreenSource, SyntheticScreenSource, create_screen_source,
-    create_screen_source_for, list_displays,
+    CompositeScreenSource, ScreenCaptureOptions, ScreenFrame, ScreenSource, SyntheticScreenSource,
+    bgra_rows_to_rgb, create_screen_source, create_screen_source_for,
+    create_screen_source_for_with_options, create_screen_source_with_options, list_displays,
 };
 
 /// 平台能力错误。

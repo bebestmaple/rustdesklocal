@@ -44,25 +44,70 @@ pub fn bgra_to_rgb(
     height: usize,
     dst: &mut Vec<u8>,
 ) -> Result<(), PlatformError> {
-    let need = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| PlatformError::Api("屏幕尺寸溢出".into()))?;
+    bgra_rows_to_rgb(src, width * 4, width, height, dst)
+}
+
+/// 将带行跨距（`pitch`，如 DXGI 映射后的 `RowPitch`）的 32 位 BGRA 像素缓冲转换为紧凑 RGB24。
+///
+/// `pitch` 必须不小于 `width * 4`，且缓冲至少包含最后一行有效像素。
+pub fn bgra_rows_to_rgb(
+    src: &[u8],
+    pitch: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), PlatformError> {
+    let row_len = width
+        .checked_mul(4)
+        .ok_or_else(|| PlatformError::Api("屏幕宽度溢出".into()))?;
+    if pitch < row_len {
+        return Err(PlatformError::Api(format!(
+            "BGRA 行跨距不足: 需要至少 {row_len}，实际 {pitch}"
+        )));
+    }
+    let need = if height == 0 {
+        0
+    } else {
+        (height - 1)
+            .checked_mul(pitch)
+            .and_then(|n| n.checked_add(row_len))
+            .ok_or_else(|| PlatformError::Api("屏幕尺寸溢出".into()))?
+    };
     if src.len() < need {
         return Err(PlatformError::Api(format!(
             "BGRA 缓冲长度不足: 需要 {need}，实际 {}",
             src.len()
         )));
     }
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| PlatformError::Api("屏幕尺寸溢出".into()))?;
     dst.clear();
-    dst.reserve_exact(width * height * 3);
-    // 逐像素 B,G,R -> R,G,B
-    for px in src[..need].chunks_exact(4) {
-        dst.push(px[2]);
-        dst.push(px[1]);
-        dst.push(px[0]);
+    dst.reserve_exact(out_len);
+    for row in 0..height {
+        let start = row * pitch;
+        let row_src = &src[start..start + row_len];
+        for px in row_src.chunks_exact(4) {
+            dst.push(px[2]);
+            dst.push(px[1]);
+            dst.push(px[0]);
+        }
     }
     Ok(())
+}
+
+/// 屏幕采集选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenCaptureOptions {
+    /// Windows 上是否优先使用 DXGI 桌面复制采集；初始化或采集失败时自动回退 GDI。
+    pub prefer_dxgi: bool,
+}
+
+impl Default for ScreenCaptureOptions {
+    fn default() -> Self {
+        Self { prefer_dxgi: true }
+    }
 }
 
 /// 屏幕采集源抽象。
@@ -76,12 +121,20 @@ pub trait ScreenSource: Send {
 
 /// 创建当前平台的屏幕采集源（主显示器）。
 pub fn create_screen_source() -> Result<Box<dyn ScreenSource>, PlatformError> {
+    create_screen_source_with_options(ScreenCaptureOptions::default())
+}
+
+/// 按采集选项创建当前平台的主显示器采集源。
+pub fn create_screen_source_with_options(
+    options: ScreenCaptureOptions,
+) -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(windows)]
     {
-        Ok(Box::new(crate::windows::GdiScreenSource::new()?))
+        crate::windows_dxgi::create_screen_source(options)
     }
     #[cfg(not(windows))]
     {
+        let _ = options;
         Err(PlatformError::Unsupported("屏幕采集"))
     }
 }
@@ -100,13 +153,21 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
 
 /// 创建指定序号的显示器采集源（序号来自 [`list_displays`]）。
 pub fn create_screen_source_for(index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+    create_screen_source_for_with_options(index, ScreenCaptureOptions::default())
+}
+
+/// 按采集选项创建指定序号的显示器采集源。
+pub fn create_screen_source_for_with_options(
+    index: u32,
+    options: ScreenCaptureOptions,
+) -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(windows)]
     {
-        Ok(Box::new(crate::windows::GdiScreenSource::new_for(index)?))
+        crate::windows_dxgi::create_screen_source_for(index, options)
     }
     #[cfg(not(windows))]
     {
-        let _ = index;
+        let _ = (index, options);
         Err(PlatformError::Unsupported("多显示器屏幕采集"))
     }
 }
@@ -326,6 +387,27 @@ mod tests {
         let err = bgra_to_rgb(&[0u8; 7], 2, 1, &mut dst).unwrap_err();
         assert!(matches!(err, PlatformError::Api(_)));
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn bgra_带行跨距按行转换并忽略填充() {
+        // 2x2 画面，RowPitch=10（每行有效 8 字节 + 2 字节填充）
+        let src = [
+            10u8, 20, 30, 255, 40, 50, 60, 0, 0xEE, 0xEE, // 第 0 行
+            70, 80, 90, 255, 100, 110, 120, 0, 0xEE, 0xEE, // 第 1 行
+        ];
+        let mut dst = vec![9u8; 32];
+        bgra_rows_to_rgb(&src, 10, 2, 2, &mut dst).unwrap();
+        assert_eq!(dst, vec![30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]);
+        // 跨距小于有效行宽时拒绝
+        let err = bgra_rows_to_rgb(&src, 6, 2, 2, &mut dst).unwrap_err();
+        assert!(matches!(err, PlatformError::Api(_)));
+        // 缓冲不足以容纳最后一行有效像素时拒绝
+        let err = bgra_rows_to_rgb(&src[..17], 10, 2, 2, &mut dst).unwrap_err();
+        assert!(matches!(err, PlatformError::Api(_)));
+        // 带填充但尺寸恰好 1x1 时正常
+        bgra_rows_to_rgb(&src[..8], 8, 1, 1, &mut dst).unwrap();
+        assert_eq!(dst, vec![30, 20, 10]);
     }
 
     #[test]

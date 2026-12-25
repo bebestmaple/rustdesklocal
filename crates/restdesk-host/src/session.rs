@@ -350,10 +350,11 @@ pub fn handle_connection(
     };
 
     // ---- 5. 枚举显示器并创建当前显示器采集源 ----
+    let capture_options = state.screen_capture_options();
     let mut displays = backend.list_displays();
     if displays.is_empty() {
         // 后端未实现多显示器枚举时回退为单显示器
-        match backend.create_screen() {
+        match backend.create_screen_with_options(capture_options) {
             Ok(s) => {
                 let (w, h) = s.dimensions();
                 displays.push(DisplayInfo {
@@ -385,7 +386,7 @@ pub fn handle_connection(
         return;
     };
     let display_index = cur_display.index;
-    let screen = match backend.create_screen_for(display_index) {
+    let screen = match backend.create_screen_for_with_options(display_index, capture_options) {
         Ok(s) => s,
         Err(e) => {
             log::error!("创建显示器采集源失败: {e}");
@@ -934,7 +935,9 @@ pub fn handle_connection(
                     if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
                         // 全部显示器合并视图：按虚拟桌面坐标拼接各显示器采集源
                         if req.index == ALL_DISPLAYS_INDEX && current_index != ALL_DISPLAYS_INDEX {
-                            let reply_info = match backend.create_all_screens() {
+                            let reply_info = match backend
+                                .create_all_screens_with_options(state.screen_capture_options())
+                            {
                                 Ok(merged) => {
                                     let info = merged.info().clone();
                                     {
@@ -972,7 +975,10 @@ pub fn handle_connection(
                         let target = displays.iter().find(|d| d.index == req.index).cloned();
                         let reply_info = match target {
                             Some(info) if info.index != current_index => {
-                                match backend.create_screen_for(info.index) {
+                                match backend.create_screen_for_with_options(
+                                    info.index,
+                                    state.screen_capture_options(),
+                                ) {
                                     Ok(new_screen) => {
                                         let (w, h) = new_screen.dimensions();
                                         if w == 0 || h == 0 {

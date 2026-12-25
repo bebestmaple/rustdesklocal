@@ -259,12 +259,12 @@ pub fn restart_workstation() -> Result<(), String> {
 
 /// 一个物理显示器的矩形区域与主屏标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MonitorRect {
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    primary: bool,
+pub(crate) struct MonitorRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) primary: bool,
 }
 
 unsafe extern "system" fn monitor_enum_proc(
@@ -294,7 +294,7 @@ unsafe extern "system" fn monitor_enum_proc(
 }
 
 /// 枚举全部显示器并按虚拟桌面坐标排序（保证序号稳定）；无结果时回退到主屏尺寸。
-fn enumerate_monitors() -> Vec<MonitorRect> {
+pub(crate) fn enumerate_monitors() -> Vec<MonitorRect> {
     let mut list: Vec<MonitorRect> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
@@ -389,7 +389,7 @@ impl GdiScreenSource {
         Self::new_with_rect(m)
     }
 
-    fn new_with_rect(m: MonitorRect) -> Result<Self, PlatformError> {
+    pub(crate) fn new_with_rect(m: MonitorRect) -> Result<Self, PlatformError> {
         // 采集源可能在后端服务模式下创建于非输入桌面，先跟随当前输入桌面
         select_input_desktop();
         let desktop_name = current_thread_desktop_name();

@@ -162,6 +162,13 @@ impl HostBackend for ServiceBackend {
         SystemBackend.create_screen()
     }
 
+    fn create_screen_with_options(
+        &self,
+        options: restdesk_platform::ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        SystemBackend.create_screen_with_options(options)
+    }
+
     fn create_input(&self) -> Box<dyn InputSink> {
         SystemBackend.create_input()
     }
@@ -182,8 +189,23 @@ impl HostBackend for ServiceBackend {
         SystemBackend.create_screen_for(index)
     }
 
+    fn create_screen_for_with_options(
+        &self,
+        index: u32,
+        options: restdesk_platform::ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        SystemBackend.create_screen_for_with_options(index, options)
+    }
+
     fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
         SystemBackend.create_all_screens()
+    }
+
+    fn create_all_screens_with_options(
+        &self,
+        options: restdesk_platform::ScreenCaptureOptions,
+    ) -> Result<CompositeScreenSource, PlatformError> {
+        SystemBackend.create_all_screens_with_options(options)
     }
 
     fn supports_audio(&self) -> bool {

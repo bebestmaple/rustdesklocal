@@ -55,6 +55,7 @@ pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBu
     );
     hc.fps = cfg.fps;
     hc.quality = cfg.quality;
+    hc.dxgi_capture = cfg.dxgi_capture;
     hc.encryption = cfg.encryption_mode;
     hc.password = cfg.fixed_password.clone();
     hc.totp_secret = cfg.totp_secret.clone();
@@ -73,6 +74,7 @@ pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBu
 pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_fps(cfg.fps);
     st.set_quality(cfg.quality);
+    st.set_dxgi_capture(cfg.dxgi_capture);
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
     st.set_trusted_clients(cfg.trusted_clients.clone());
@@ -185,4 +187,30 @@ pub fn start_host_with_config(
 /// 桌面端本地模式使用的默认接收目录。
 pub fn local_receive_dir() -> PathBuf {
     restdesk_platform::system::default_receive_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 应用配置映射并热更新_directx_采集开关() {
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "123456789".into();
+        let mut hc = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
+        assert!(hc.dxgi_capture, "默认配置应开启 DirectX 采集");
+        cfg.dxgi_capture = false;
+        let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
+        assert!(!hc_off.dxgi_capture);
+
+        // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
+        hc.control_port = 0;
+        let svc =
+            HostService::start(hc, std::sync::Arc::new(restdesk_host::SystemBackend)).unwrap();
+        apply_live_settings(&svc.state(), &cfg);
+        assert!(!svc.state().dxgi_capture());
+        cfg.dxgi_capture = true;
+        apply_live_settings(&svc.state(), &cfg);
+        assert!(svc.state().dxgi_capture());
+    }
 }
