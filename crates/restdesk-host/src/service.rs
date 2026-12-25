@@ -23,6 +23,7 @@ use restdesk_protocol::{
 };
 
 use crate::session::handle_connection;
+use crate::switch::{SWITCH_UUID_TTL, SwitchOutboundRequest, SwitchRegistry};
 
 /// 默认推流帧率。
 pub const DEFAULT_FPS: u8 = 15;
@@ -333,6 +334,8 @@ pub struct ActiveClient {
     privacy_locked: Arc<AtomicBool>,
     /// 当前会话是否启用了帧级加密传输
     encrypted: Arc<AtomicBool>,
+    /// 本次会话是否通过切换控制端回连建立
+    from_switch: Arc<AtomicBool>,
     /// 当前会话的实时权限（被控端本机页可随会话切换）
     permissions: Arc<RwLock<Permissions>>,
 }
@@ -349,6 +352,7 @@ impl ActiveClient {
             privacy: Arc::new(AtomicBool::new(false)),
             privacy_locked: Arc::new(AtomicBool::new(false)),
             encrypted: Arc::new(AtomicBool::new(false)),
+            from_switch: Arc::new(AtomicBool::new(false)),
             permissions: Arc::new(RwLock::new(permissions)),
         }
     }
@@ -402,6 +406,16 @@ impl ActiveClient {
     /// 当前会话是否已启用加密传输。
     pub fn is_encrypted(&self) -> bool {
         self.encrypted.load(Ordering::Relaxed)
+    }
+
+    /// 记录本次会话是否通过切换控制端回连建立。
+    pub fn set_from_switch(&self, from_switch: bool) {
+        self.from_switch.store(from_switch, Ordering::Relaxed);
+    }
+
+    /// 本次会话是否通过切换控制端回连建立（本机页据此显示“切回控制端”）。
+    pub fn is_from_switch(&self) -> bool {
+        self.from_switch.load(Ordering::Relaxed)
     }
 }
 
@@ -508,6 +522,10 @@ pub struct HostState {
     chat_tx: Mutex<Option<Sender<String>>>,
     /// 待本机界面消费的聊天记录（有界队列）
     chat_log: Mutex<VecDeque<ChatLogEntry>>,
+    /// 切换控制端一次性 UUID 与待回连任务
+    switch: SwitchRegistry,
+    /// 当前会话的切回控制端发送端（由会话线程注册，结束时清空）
+    switch_back_tx: Mutex<Option<Sender<()>>>,
 }
 
 impl HostState {
@@ -554,12 +572,66 @@ impl HostState {
             pending_trusted_clients: Mutex::new(Vec::new()),
             chat_tx: Mutex::new(None),
             chat_log: Mutex::new(VecDeque::new()),
+            switch: SwitchRegistry::default(),
+            switch_back_tx: Mutex::new(None),
         }
     }
 
     /// 注册当前会话的聊天发送通道（由会话线程在建立连接后调用）。
     pub fn set_chat_sender(&self, tx: Option<Sender<String>>) {
         *self.chat_tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// 登记切换控制端期望：等待指定设备码携带该 UUID 回连（10 秒内一次性有效）。
+    pub fn register_switch_expect(&self, peer_device_id: &str, uuid: &str) -> Result<(), String> {
+        self.switch
+            .register_expect(peer_device_id, uuid, SWITCH_UUID_TTL)
+    }
+
+    /// 校验并一次性消费切换控制端期望。
+    pub fn consume_switch_expect(&self, peer_device_id: &str, uuid: &str) -> bool {
+        self.switch.consume_expect(peer_device_id, uuid)
+    }
+
+    /// 登记一条收到切换请求后的待回连任务。
+    pub fn set_switch_outbound(&self, req: SwitchOutboundRequest) {
+        self.switch.set_outbound(req);
+    }
+
+    /// 取出并清空待回连任务（桌面端轮询快照时一次性消费）。
+    pub fn take_switch_outbound(&self) -> Option<SwitchOutboundRequest> {
+        self.switch.take_outbound()
+    }
+
+    /// 注册当前会话的切回控制端发送通道。
+    pub fn set_switch_back_sender(&self, tx: Option<Sender<()>>) {
+        *self
+            .switch_back_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// 当前会话若是通过切换控制端建立，则向对方发送一次切回请求。
+    pub fn send_switch_back(&self) -> Result<(), String> {
+        let from_switch = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.is_from_switch())
+            .unwrap_or(false);
+        if !from_switch {
+            return Err("当前会话不是通过切换控制端建立的".to_string());
+        }
+        let guard = self
+            .switch_back_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = guard.as_ref() else {
+            return Err("当前没有主控端连接".to_string());
+        };
+        tx.send(())
+            .map_err(|_| "切回请求发送通道已关闭".to_string())
     }
 
     /// 本机操作者向当前主控端发送聊天消息。
@@ -1050,6 +1122,7 @@ impl HostState {
     fn end_session(&self) {
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.set_chat_sender(None);
+        self.set_switch_back_sender(None);
     }
 }
 

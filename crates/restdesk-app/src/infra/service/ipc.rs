@@ -146,6 +146,13 @@ pub enum HostCommand {
     DiscoverRefresh,
     /// 追加一个发现目标地址（`IP:端口`）
     DiscoverAddTarget { addr: String },
+    /// 登记切换控制端期望（等待指定设备码携带一次性 UUID 回连）
+    RegisterSwitchExpect {
+        peer_device_id: String,
+        uuid: String,
+    },
+    /// 向当前切换回连会话发送切回控制端请求
+    SendSwitchBack,
 }
 
 /// worker 对桌面端命令的回复。
@@ -188,6 +195,18 @@ pub struct ActiveClientView {
     pub privacy_locked: bool,
     pub encrypted: bool,
     pub permissions: Permissions,
+    /// 本次会话是否通过切换控制端回连建立
+    pub from_switch: bool,
+}
+
+/// 被控端收到切换控制端请求后，待桌面端取出并发起反向连接的任务。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSwitchView {
+    pub uuid: String,
+    /// 回连目标地址（`IP:端口`）
+    pub target_addr: String,
+    pub peer_device_id: String,
+    pub peer_name: String,
 }
 
 /// 待本机确认的连接请求快照。
@@ -249,6 +268,9 @@ pub struct HostSnapshot {
     pub last_received_file: Option<String>,
     pub chat_entries: Vec<ChatEntryView>,
     pub pending_trusted_clients: Vec<TrustedClient>,
+    /// 待桌面端发起的切换控制端反向回连任务（一次性）
+    #[serde(default)]
+    pub pending_switch: Option<PendingSwitchView>,
     pub discovery_enabled: bool,
     pub discovery_running: bool,
     pub discovery_udp_port: u16,
@@ -277,6 +299,7 @@ impl Default for HostSnapshot {
             last_received_file: None,
             chat_entries: Vec::new(),
             pending_trusted_clients: Vec::new(),
+            pending_switch: None,
             discovery_enabled: true,
             discovery_running: false,
             discovery_udp_port: restdesk_protocol::DEFAULT_DISCOVERY_PORT,
@@ -293,9 +316,9 @@ mod tests {
     #[test]
     fn 长度前缀消息可往返且拒绝超长帧() {
         let mut buf = Vec::new();
-        let cmd = HostCommand::SetActivePermission {
-            kind: PermissionIpc::Clipboard,
-            enabled: false,
+        let cmd = HostCommand::RegisterSwitchExpect {
+            peer_device_id: "peer-1".into(),
+            uuid: "0123456789abcdef0123456789abcdef".into(),
         };
         write_json_msg(&mut buf, &cmd).unwrap();
         assert_eq!(&buf[..4], &(buf.len() as u32 - 4).to_be_bytes());

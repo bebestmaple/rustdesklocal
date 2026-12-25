@@ -32,6 +32,8 @@ pub mod colors {
     pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
     /// 危险/错误（红） #EF4444
     pub const DANGER: Color32 = Color32::from_rgb(239, 68, 68);
+    /// 切换控制端按钮配色（对应 Material Colors.purple）
+    pub const PURPLE: Color32 = Color32::from_rgb(156, 39, 176);
     /// 远程画面画布背景
     pub const CANVAS: Color32 = Color32::from_rgb(8, 12, 22);
 }

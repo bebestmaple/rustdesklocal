@@ -151,6 +151,7 @@ impl RustDeskLocalApp {
         self.poll_tray(ctx);
         self.poll_update(ctx);
         self.drain_connect_result(ctx);
+        self.poll_switch_connect(ctx);
         self.poll_service_status();
         if !self.startup_update_checked {
             self.startup_update_checked = true;
@@ -160,6 +161,15 @@ impl RustDeskLocalApp {
         }
         if let Some(session) = &mut self.session {
             session.poll(ctx);
+        }
+        // 切换到新控制端后，对方可发起一次“切回控制端”：收到后自动反向切换
+        if self
+            .session
+            .as_mut()
+            .map(|s| s.take_switch_back())
+            .unwrap_or(false)
+        {
+            self.request_switch_sides(true);
         }
         self.sync_discovery();
         // 刷新统一状态快照：本地模式直接构建，服务模式经 IPC 拉取；

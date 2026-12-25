@@ -13,6 +13,7 @@ pub mod encode;
 pub mod file_rx;
 pub mod service;
 pub mod session;
+pub mod switch;
 pub mod testing;
 
 pub use encode::{EncodeError, downscale_rgb, encode_jpeg};
@@ -23,3 +24,4 @@ pub use service::{
     HostService, HostState, MAX_AUTH_FAILURES, SystemBackend, random_password,
 };
 pub use session::content_hash;
+pub use switch::{SWITCH_UUID_TTL, SwitchOutboundRequest};

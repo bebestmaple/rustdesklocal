@@ -457,6 +457,27 @@ impl WorkerRuntime {
                     message: "地址格式无效".to_string(),
                 },
             },
+            HostCommand::RegisterSwitchExpect {
+                peer_device_id,
+                uuid,
+            } => match &self.host {
+                Some(h) => match h.state().register_switch_expect(&peer_device_id, &uuid) {
+                    Ok(()) => HostReply::Ok,
+                    Err(e) => HostReply::Error { message: e },
+                },
+                None => HostReply::Error {
+                    message: "被控端未启动".to_string(),
+                },
+            },
+            HostCommand::SendSwitchBack => match &self.host {
+                Some(h) => match h.state().send_switch_back() {
+                    Ok(()) => HostReply::Ok,
+                    Err(e) => HostReply::Error { message: e },
+                },
+                None => HostReply::Error {
+                    message: "被控端未启动".to_string(),
+                },
+            },
         }
     }
 

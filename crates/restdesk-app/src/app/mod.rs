@@ -88,6 +88,13 @@ struct PendingConnect {
     addr: String,
 }
 
+/// 切换控制端后反向回连的后台线程接收端。
+struct PendingSwitchConnect {
+    rx: Receiver<Result<ClientSession, ConnectError>>,
+    /// 发起切换的一方名称（提示用）
+    peer_name: String,
+}
+
 /// 安装/卸载后台服务完成后需要切换的运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServiceOutcome {
@@ -140,6 +147,8 @@ pub struct RustDeskLocalApp {
     session: Option<SessionView>,
     connect_dialog: Option<ConnectDialog>,
     connecting: Option<PendingConnect>,
+    /// 切换控制端反向回连中的后台连接
+    switch_connecting: Option<PendingSwitchConnect>,
     /// “添加发现目标”输入框
     manual_addr: String,
     /// 本机密码是否明文显示
@@ -289,6 +298,7 @@ impl RustDeskLocalApp {
             session: None,
             connect_dialog: None,
             connecting: None,
+            switch_connecting: None,
             manual_addr: String::new(),
             password_visible: false,
             clipboard: restdesk_platform::create_clipboard(),
@@ -313,6 +323,7 @@ impl Drop for RustDeskLocalApp {
     fn drop(&mut self) {
         // 先断开远程会话，再停止本地被控端与发现服务，释放端口
         self.session = None;
+        self.switch_connecting = None;
         self.stop_local_discovery();
         self.stop_local_host();
         // 退出时恢复系统电源/屏幕空闲策略
@@ -343,9 +354,13 @@ impl eframe::App for RustDeskLocalApp {
                 self.session = None;
                 self.push_toast(format!("远程会话已结束：{reason}"), true);
             } else if let Some(session) = &mut self.session {
-                if session.show(ui) == SessionAction::Disconnect {
-                    self.session = None;
-                    self.push_toast("已断开远程连接", false);
+                match session.show(ui) {
+                    SessionAction::None => {}
+                    SessionAction::Disconnect => {
+                        self.session = None;
+                        self.push_toast("已断开远程连接", false);
+                    }
+                    SessionAction::SwitchSides => self.request_switch_sides(false),
                 }
             }
             self.show_toast(&ctx);

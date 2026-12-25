@@ -70,7 +70,18 @@ fn start_test_host_with_dir(
     password: &str,
     receive_dir: PathBuf,
 ) -> (HostService, Arc<HostState>, std::net::SocketAddr) {
-    let mut cfg = HostConfig::new("123456789", "TEST-HOST", 0);
+    start_test_host_with_options(backend, password, "123456789", "TEST-HOST", receive_dir)
+}
+
+/// 启动测试被控端并自定义设备码与主机名（用于两台设备的切换控制端测试）。
+fn start_test_host_with_options(
+    backend: &TestBackend,
+    password: &str,
+    device_id: &str,
+    hostname: &str,
+    receive_dir: PathBuf,
+) -> (HostService, Arc<HostState>, std::net::SocketAddr) {
+    let mut cfg = HostConfig::new(device_id, hostname, 0);
     cfg.password = password.to_string();
     cfg.fps = 25;
     cfg.quality = 80;
@@ -413,6 +424,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         client_device_id: String::new(),
         trust_token: String::new(),
         remember_device: false,
+        switch_uuid: String::new(),
     };
     conn.write_frame(FrameKind::Auth, &encode_json(&req).unwrap())
         .unwrap();
@@ -1953,6 +1965,149 @@ fn 被控端未授予音频权限时不发送音频() {
     session.close();
     wait_until(Duration::from_secs(4), || !state.is_busy());
     host.stop();
+}
+
+#[test]
+fn 切换控制端支持免密回连一次性授权与切回() {
+    use restdesk_protocol::generate_switch_uuid;
+
+    // 两台设备：A 初始为主控端，B 初始为被控端
+    let backend_a = TestBackend::new(64, 48);
+    let backend_b = TestBackend::new(64, 48);
+    let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let recv_a =
+        std::env::temp_dir().join(format!("restdesk-it-switch-a-{}-{}", std::process::id(), n));
+    let recv_b =
+        std::env::temp_dir().join(format!("restdesk-it-switch-b-{}-{}", std::process::id(), n));
+    let _ = std::fs::remove_dir_all(&recv_a);
+    let _ = std::fs::remove_dir_all(&recv_b);
+    let (mut host_a, state_a, addr_a) =
+        start_test_host_with_options(&backend_a, "111111", "111111111", "HOST-A", recv_a.clone());
+    let (mut host_b, state_b, addr_b) =
+        start_test_host_with_options(&backend_b, "222222", "222222222", "HOST-B", recv_b.clone());
+
+    // A 使用密码连接并控制 B
+    let mut options = ConnectOptions::new(addr_b, "222222", "A-PC");
+    options.client_device_id = "111111111".to_string();
+    let mut session_a = ClientSession::connect(options).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || state_b.is_busy()));
+    // 普通被控会话不允许直接切回控制端
+    assert!(state_b.send_switch_back().is_err());
+
+    // A 登记一次性切换 UUID 并把切换请求发给 B，随后关闭当前会话
+    let uuid = generate_switch_uuid();
+    state_a.register_switch_expect("222222222", &uuid).unwrap();
+    assert!(session_a.send_switch_sides("bad", 0).is_err());
+    session_a.send_switch_sides(&uuid, addr_a.port()).unwrap();
+    session_a.close();
+
+    // B 收到切换请求后生成待回连任务，并结束旧会话释放占用
+    let mut outbound = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && outbound.is_none() {
+        outbound = state_b.take_switch_outbound();
+        if outbound.is_none() {
+            sleep(Duration::from_millis(10));
+        }
+    }
+    let outbound = outbound.expect("B 应登记待回连任务");
+    assert_eq!(outbound.uuid, uuid);
+    assert_eq!(outbound.target_addr, addr_a);
+    assert_eq!(outbound.peer_device_id, "111111111");
+    assert_eq!(outbound.peer_name, "A-PC");
+    assert!(wait_until(Duration::from_secs(4), || !state_b.is_busy()));
+
+    // B 携带 UUID 反向连接 A：即使 A 设有访问密码且默认密码模式，也应免密通过
+    let mut reverse = ConnectOptions::new(outbound.target_addr, "", "B-PC");
+    reverse.client_device_id = "222222222".to_string();
+    reverse.switch_uuid = uuid.clone();
+    let mut session_b = ClientSession::connect(reverse).unwrap();
+    assert!(session_b.is_switch_back_allowed());
+    assert_eq!(session_b.info().device_id, "111111111");
+    assert_eq!(session_b.info().hostname, "HOST-A");
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            state_a
+                .active()
+                .map(|c| c.is_from_switch())
+                .unwrap_or(false)
+        }),
+        "A 本机页应识别为切换控制端会话"
+    );
+
+    // UUID 已消费：重放或伪造的切换 UUID 均被拒绝
+    let mut replay = ConnectOptions::new(addr_a, "", "B-PC");
+    replay.client_device_id = "222222222".to_string();
+    replay.switch_uuid = uuid.clone();
+    assert!(matches!(
+        ClientSession::connect(replay),
+        Err(ConnectError::Auth(AuthFail::SwitchRejected))
+    ));
+    let mut forged = ConnectOptions::new(addr_a, "", "B-PC");
+    forged.client_device_id = "222222222".to_string();
+    forged.switch_uuid = generate_switch_uuid();
+    assert!(matches!(
+        ClientSession::connect(forged),
+        Err(ConnectError::Auth(AuthFail::SwitchRejected))
+    ));
+
+    // A 本机页点击“切回控制端”：B 收到 SwitchBack；重复下发只生效一次
+    state_a.send_switch_back().unwrap();
+    assert!(
+        wait_for(&session_b, Duration::from_secs(3), |ev| {
+            matches!(ev, ClientEvent::SwitchBack)
+        })
+        .is_some(),
+        "B 应收到切回控制端请求"
+    );
+    assert!(!session_b.is_switch_back_allowed());
+    state_a.send_switch_back().unwrap();
+    assert!(
+        wait_for(&session_b, Duration::from_millis(400), |ev| {
+            matches!(ev, ClientEvent::SwitchBack)
+        })
+        .is_none(),
+        "同一次切换回连只允许处理一次 SwitchBack"
+    );
+
+    // B 收到切回后再次发起切换：B 登记新 UUID 并请求 A 回连，形成来回切换闭环
+    let uuid2 = generate_switch_uuid();
+    state_b.register_switch_expect("111111111", &uuid2).unwrap();
+    session_b.send_switch_sides(&uuid2, addr_b.port()).unwrap();
+    session_b.close();
+    let mut outbound2 = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && outbound2.is_none() {
+        outbound2 = state_a.take_switch_outbound();
+        if outbound2.is_none() {
+            sleep(Duration::from_millis(10));
+        }
+    }
+    let outbound2 = outbound2.expect("A 应登记第二次待回连任务");
+    assert_eq!(outbound2.uuid, uuid2);
+    assert_eq!(outbound2.target_addr, addr_b);
+    assert!(wait_until(Duration::from_secs(4), || !state_a.is_busy()));
+
+    let mut reverse2 = ConnectOptions::new(outbound2.target_addr, "", "A-PC");
+    reverse2.client_device_id = "111111111".to_string();
+    reverse2.switch_uuid = uuid2;
+    let session_a2 = ClientSession::connect(reverse2).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            state_b
+                .active()
+                .map(|c| c.is_from_switch())
+                .unwrap_or(false)
+        }),
+        "B 本机页应识别为第二次切换控制端会话"
+    );
+
+    drop(session_a2);
+    wait_until(Duration::from_secs(4), || !state_b.is_busy());
+    host_a.stop();
+    host_b.stop();
+    let _ = std::fs::remove_dir_all(&recv_a);
+    let _ = std::fs::remove_dir_all(&recv_b);
 }
 
 /// 手动冒烟测试：使用真实 Windows 系统后端（真实屏幕 + WASAPI 环回采集）验证远程音频端到端链路。

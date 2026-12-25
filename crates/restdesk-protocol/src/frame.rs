@@ -98,6 +98,10 @@ pub enum FrameKind {
     AudioFrame = 34,
     /// 客户端 -> 服务端：远程音频开关（对应 RustDesk 的 disable-audio 选项）
     AudioControl = 35,
+    /// 客户端 -> 服务端：切换控制端请求（携带一次性切换 UUID 与本机控制端口）
+    SwitchSides = 36,
+    /// 服务端（新控制端）-> 客户端（原控制端）：请求切回控制端（空负载）
+    SwitchBack = 37,
 }
 
 impl FrameKind {
@@ -139,6 +143,8 @@ impl FrameKind {
             33 => Some(Self::AudioFormat),
             34 => Some(Self::AudioFrame),
             35 => Some(Self::AudioControl),
+            36 => Some(Self::SwitchSides),
+            37 => Some(Self::SwitchBack),
             _ => None,
         }
     }
@@ -322,11 +328,13 @@ mod tests {
             FrameKind::AudioFormat,
             FrameKind::AudioFrame,
             FrameKind::AudioControl,
+            FrameKind::SwitchSides,
+            FrameKind::SwitchBack,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(36), None);
+        assert_eq!(FrameKind::from_u8(38), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

@@ -377,6 +377,24 @@ impl RustDeskLocalApp {
                                 if ui.button("打开文字聊天").clicked() {
                                     self.host_chat_open = true;
                                 }
+                                if client.from_switch {
+                                    ui.add_space(4.0);
+                                    let btn = egui::Button::new(
+                                        RichText::new("切回控制端").color(Color32::WHITE),
+                                    )
+                                    .fill(colors::PURPLE);
+                                    if ui.add(btn).clicked() {
+                                        match self.host_send_switch_back() {
+                                            Ok(()) => {
+                                                self.push_toast("已请求切回控制端", false)
+                                            }
+                                            Err(e) => self.push_toast(
+                                                format!("切回控制端失败：{e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                }
                             }
                             None => {
                                 ui.label(theme::muted("当前没有主控端连接本机"));

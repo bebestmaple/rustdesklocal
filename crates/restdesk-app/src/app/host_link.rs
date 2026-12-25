@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::config;
+use crate::infra::service::ipc::PendingSwitchView;
 use crate::infra::service::{self, HostSnapshot};
 
 use std::net::SocketAddr;
@@ -34,6 +35,7 @@ impl RustDeskLocalApp {
                     s.pending_approval = None;
                     s.chat_entries.clear();
                     s.pending_trusted_clients.clear();
+                    s.pending_switch = None;
                     s
                 }
             }
@@ -101,6 +103,49 @@ impl RustDeskLocalApp {
                 if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                     log::warn!("保存受信任设备失败: {e}");
                 }
+            }
+        }
+        if let Some(req) = &snapshot.pending_switch {
+            self.start_switch_connect(req.clone());
+        }
+    }
+
+    /// 收到对端切换控制端请求后，后台反向连接对方并自动打开发起方桌面会话。
+    fn start_switch_connect(&mut self, req: PendingSwitchView) {
+        if self.session.is_some() || self.switch_connecting.is_some() {
+            log::warn!("当前已有远程会话或正在切换控制端，忽略新的切换回连请求");
+            return;
+        }
+        let addr: SocketAddr = match req.target_addr.parse() {
+            Ok(a) => a,
+            Err(e) => {
+                log::warn!("切换控制端回连地址无效 {}: {e}", req.target_addr);
+                self.push_toast("切换控制端失败：回连地址无效", true);
+                return;
+            }
+        };
+        let client_name = format!("{} (RustDeskLocal)", self.hostname);
+        let client_device_id = self.cfg.device_id.clone();
+        let uuid = req.uuid.clone();
+        let peer_name = req.peer_name.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("restdesk-app-switch-connect".to_string())
+            .spawn(move || {
+                let mut opts = ConnectOptions::new(addr, "", client_name);
+                opts.client_device_id = client_device_id;
+                opts.switch_uuid = uuid;
+                let result = ClientSession::connect(opts);
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                log::info!("正在回连 {} 以切换控制端…", req.target_addr);
+                self.switch_connecting = Some(PendingSwitchConnect { rx, peer_name });
+            }
+            Err(e) => {
+                log::warn!("创建切换控制端连接线程失败: {e}");
+                self.push_toast(format!("切换控制端失败：{e}"), true);
             }
         }
     }
@@ -394,6 +439,32 @@ impl RustDeskLocalApp {
             Ok(())
         } else {
             Err("局域网发现服务未启动".to_string())
+        }
+    }
+
+    /// 登记切换控制端期望（等待对端携带一次性 UUID 回连）。
+    pub(super) fn host_register_switch_expect(
+        &mut self,
+        peer_device_id: &str,
+        uuid: &str,
+    ) -> Result<(), String> {
+        if let Some(c) = &self.service_client {
+            c.register_switch_expect(peer_device_id, uuid)
+        } else if let Some(h) = &self.host {
+            h.state().register_switch_expect(peer_device_id, uuid)
+        } else {
+            Err("被控端未启动".to_string())
+        }
+    }
+
+    /// 在通过切换回连建立的被控会话中，向新控制端发送一次切回控制端请求。
+    pub(super) fn host_send_switch_back(&mut self) -> Result<(), String> {
+        if let Some(c) = &self.service_client {
+            c.send_switch_back()
+        } else if let Some(h) = &self.host {
+            h.state().send_switch_back()
+        } else {
+            Err("被控端未启动".to_string())
         }
     }
 }

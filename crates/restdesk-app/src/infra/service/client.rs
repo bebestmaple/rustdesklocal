@@ -112,4 +112,18 @@ impl ServiceHostClient {
         })?
         .into_result()
     }
+
+    /// 登记切换控制端期望（等待指定设备码携带一次性 UUID 回连）。
+    pub fn register_switch_expect(&self, peer_device_id: &str, uuid: &str) -> Result<(), String> {
+        self.request(HostCommand::RegisterSwitchExpect {
+            peer_device_id: peer_device_id.to_string(),
+            uuid: uuid.to_string(),
+        })?
+        .into_result()
+    }
+
+    /// 向当前切换回连会话发送切回控制端请求。
+    pub fn send_switch_back(&self) -> Result<(), String> {
+        self.request(HostCommand::SendSwitchBack)?.into_result()
+    }
 }

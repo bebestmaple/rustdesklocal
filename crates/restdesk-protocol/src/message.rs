@@ -231,6 +231,9 @@ pub struct AuthRequest {
     /// 本次通过双重认证后是否请求记住此设备（30 天）
     #[serde(default)]
     pub remember_device: bool,
+    /// 切换控制端回连时携带的一次性 UUID；普通密码连接为空
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub switch_uuid: String,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
@@ -284,6 +287,8 @@ pub enum AuthFail {
     TotpRequired,
     /// 双重认证验证码错误
     BadTotp,
+    /// 切换控制端授权无效、已使用或已过期
+    SwitchRejected,
 }
 
 impl AuthFail {
@@ -302,6 +307,7 @@ impl AuthFail {
             Self::ApprovalTimeout => "等待被控端点击接受超时",
             Self::TotpRequired => "被控端已启用双重认证，请输入动态验证码",
             Self::BadTotp => "双重认证验证码错误",
+            Self::SwitchRejected => "切换控制端授权无效、已使用或已过期",
         }
     }
 }
@@ -1099,6 +1105,40 @@ pub const MAX_AUDIO_FRAME_DATA: usize = 16 * 1024;
 /// Opus 编码支持的采样率（与 RustDesk 捕获端选择保持一致）。
 pub const SUPPORTED_AUDIO_SAMPLE_RATES: [u32; 5] = [8000, 12000, 16000, 24000, 48000];
 
+/// 切换控制端一次性 UUID 长度（16 字节随机数的小写十六进制字符数）。
+pub const SWITCH_UUID_LEN: usize = 32;
+
+/// 生成一次性的切换控制端 UUID。
+pub fn generate_switch_uuid() -> String {
+    crate::auth::random_hex(SWITCH_UUID_LEN / 2)
+}
+
+/// 校验切换控制端 UUID 格式（固定 32 位小写十六进制）。
+pub fn is_valid_switch_uuid(s: &str) -> bool {
+    s.len() == SWITCH_UUID_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// 客户端 -> 服务端：切换控制端请求。
+///
+/// 对应 RustDesk 的 `SwitchSidesRequest`；由于局域网版本没有中转服务器解析对端地址，
+/// 额外携带发出方本机的控制端口，供被控端按当前 TCP 来源 IP 回连。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchSidesMsg {
+    /// 一次性切换 UUID（32 位小写十六进制）
+    pub uuid: String,
+    /// 发出方本机监听的控制端口
+    pub control_port: u16,
+}
+
+impl SwitchSidesMsg {
+    /// 校验消息内容是否合法。
+    pub fn is_valid(&self) -> bool {
+        is_valid_switch_uuid(&self.uuid) && self.control_port != 0
+    }
+}
+
 /// 服务端 -> 客户端：远程音频格式（Opus 编码输出参数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioFormatMsg {
@@ -1391,8 +1431,10 @@ mod tests {
             client_device_id: "dev-1".into(),
             trust_token: "tok".into(),
             remember_device: true,
+            switch_uuid: "0123456789abcdef0123456789abcdef".into(),
         };
         let json = String::from_utf8(encode_json(&req).unwrap()).unwrap();
+        assert!(json.contains("\"switch_uuid\":\"0123456789abcdef0123456789abcdef\""));
         assert!(json.contains("\"client_name\""));
         assert!(json.contains("\"hmac\""));
         assert!(json.contains("\"want_control\":true"));
@@ -1402,6 +1444,33 @@ mod tests {
         let back: AuthRequest = decode_json(br#"{"client_name":"a","hmac":"b"}"#).unwrap();
         assert!(!back.want_control);
         assert_eq!(back.client_nonce, "");
+        assert_eq!(back.switch_uuid, "");
+        // 切换 UUID 生成与格式校验
+        let uuid = generate_switch_uuid();
+        assert!(is_valid_switch_uuid(&uuid));
+        assert_eq!(uuid.len(), SWITCH_UUID_LEN);
+        assert!(!is_valid_switch_uuid("ABCDEF0123456789abcdef0123456789"));
+        assert!(!is_valid_switch_uuid("short"));
+        assert!(!is_valid_switch_uuid("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+        // 切换控制端消息往返与合法性
+        let msg = SwitchSidesMsg {
+            uuid: uuid.clone(),
+            control_port: 21118,
+        };
+        assert!(msg.is_valid());
+        let decoded: SwitchSidesMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
+        assert_eq!(decoded, msg);
+        assert!(
+            !SwitchSidesMsg {
+                uuid,
+                control_port: 0
+            }
+            .is_valid()
+        );
+        assert_eq!(
+            AuthFail::SwitchRejected.zh_message(),
+            "切换控制端授权无效、已使用或已过期"
+        );
         assert_eq!(back.encryption, EncryptionMode::Preferred);
         assert_eq!(back.client_device_id, "");
         assert_eq!(back.trust_token, "");

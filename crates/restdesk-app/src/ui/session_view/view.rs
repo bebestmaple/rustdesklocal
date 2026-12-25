@@ -154,6 +154,11 @@ impl SessionView {
                             self.save_screenshot();
                         }
                         ui.menu_button("操作", |ui| {
+                            if ui.button("切换控制端…").clicked() {
+                                self.switch_confirm = true;
+                                ui.close();
+                            }
+                            ui.separator();
                             if ui.button("Ctrl+Alt+Del").clicked() {
                                 system_action = Some(SystemActionKind::CtrlAltDel);
                                 ui.close();
@@ -695,6 +700,24 @@ impl SessionView {
                         }
                         if ui.button("取消").clicked() {
                             self.system_action_confirm = None;
+                        }
+                    });
+                });
+        }
+        if self.switch_confirm {
+            egui::Window::new("切换控制端")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label("确认将本机桌面共享给对端？");
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary_button("确定")).clicked() {
+                            self.switch_confirm = false;
+                            action = SessionAction::SwitchSides;
+                        }
+                        if ui.button("取消").clicked() {
+                            self.switch_confirm = false;
                         }
                     });
                 });

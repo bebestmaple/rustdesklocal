@@ -42,6 +42,8 @@ pub enum SessionAction {
     None,
     /// 用户主动断开
     Disconnect,
+    /// 用户确认切换控制端（由主应用登记 UUID 并发送请求）
+    SwitchSides,
 }
 
 /// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
@@ -663,6 +665,10 @@ pub struct SessionView {
     port_forward_error: Option<String>,
     /// 等待确认的高风险远程系统动作（目前仅远程重启需要二次确认）
     system_action_confirm: Option<SystemActionKind>,
+    /// 是否显示“切换控制端”确认框
+    switch_confirm: bool,
+    /// 是否收到对方下发的切回控制端请求
+    switch_back_requested: bool,
     /// 远程声音播放线程（收到音频格式后才打开本机输出设备）
     audio: AudioPlayer,
     /// 用户是否开启远程声音（工具栏“声音”开关）
@@ -760,6 +766,8 @@ impl SessionView {
             port_forward_bindings: Vec::new(),
             port_forward_error: None,
             system_action_confirm: None,
+            switch_confirm: false,
+            switch_back_requested: false,
             audio: AudioPlayer::new(),
             audio_enabled,
             audio_allowed,
@@ -794,6 +802,25 @@ impl SessionView {
             }
             Err(e) => self.set_notice(format!("切换声音失败：{e}")),
         }
+    }
+
+    /// 被控端设备码。
+    pub fn device_id(&self) -> &str {
+        &self.info.device_id
+    }
+
+    /// 发送切换控制端请求（携带一次性 UUID 与本机控制端口）。
+    pub(crate) fn send_switch_sides_request(
+        &self,
+        uuid: &str,
+        control_port: u16,
+    ) -> Result<(), String> {
+        self.session.send_switch_sides(uuid, control_port)
+    }
+
+    /// 取走“收到切回控制端请求”标记（一次性）。
+    pub fn take_switch_back(&mut self) -> bool {
+        std::mem::take(&mut self.switch_back_requested)
     }
 
     /// 取走会话异常结束原因（若已断开则返回 `Some`）。
@@ -840,6 +867,9 @@ impl SessionView {
                             error.unwrap_or_else(|| "被控端拒绝".to_string())
                         ));
                     }
+                }
+                Ok(ClientEvent::SwitchBack) => {
+                    self.switch_back_requested = true;
                 }
                 Ok(ClientEvent::AudioFormat {
                     sample_rate,

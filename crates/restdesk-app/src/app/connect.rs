@@ -1,6 +1,81 @@
 use super::*;
 
 impl RustDeskLocalApp {
+    /// 检查切换控制端反向回连线程的结果。
+    pub(super) fn poll_switch_connect(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.switch_connecting else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(Ok(session)) => {
+                let info = session.info().clone();
+                let peer_name = pending.peer_name.clone();
+                log::info!(
+                    "切换控制端回连成功（原控制方 {}）：{}（{}）",
+                    peer_name,
+                    info.hostname,
+                    info.device_id
+                );
+                self.switch_connecting = None;
+                self.session = Some(SessionView::new(
+                    session,
+                    ctx,
+                    self.cfg.keyboard_mode,
+                    self.cfg.privacy_lock_input,
+                ));
+                self.push_toast("已切换控制端", false);
+            }
+            Ok(Err(e)) => {
+                let msg = e.zh_message();
+                log::warn!("切换控制端回连失败: {msg}");
+                self.switch_connecting = None;
+                self.push_toast(format!("切换控制端失败：{msg}"), true);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.switch_connecting = None;
+                self.push_toast("切换控制端连接线程异常退出", true);
+            }
+        }
+    }
+
+    /// 发起切换控制端：先在本机被控端登记一次性 UUID，再把请求发给当前被控端并结束会话。
+    ///
+    /// `automatic` 为真表示响应对方下发的 SwitchBack（切回控制端），不弹确认框。
+    pub(super) fn request_switch_sides(&mut self, automatic: bool) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let remote_device_id = session.device_id().to_string();
+        let control_port = self.host_snapshot.control_port;
+        if !self.host_snapshot.running || control_port == 0 {
+            self.push_toast("本机被控端未运行，无法切换控制端", true);
+            return;
+        }
+        let uuid = restdesk_protocol::generate_switch_uuid();
+        if let Err(e) = self.host_register_switch_expect(&remote_device_id, &uuid) {
+            self.push_toast(format!("切换控制端失败：{e}"), true);
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        match session.send_switch_sides_request(&uuid, control_port) {
+            Ok(()) => {
+                self.session = None;
+                self.push_toast(
+                    if automatic {
+                        "已收到切回请求，正在切换控制端…"
+                    } else {
+                        "已请求切换控制端，等待对方回连…"
+                    },
+                    false,
+                );
+            }
+            Err(e) => self.push_toast(format!("切换控制端失败：{e}"), true),
+        }
+    }
+
     /// 检查后台连接线程的结果。
     pub(super) fn drain_connect_result(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.connecting else {

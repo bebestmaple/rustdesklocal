@@ -27,8 +27,9 @@ use restdesk_protocol::message::{
     FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
     OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SystemActionKind, SystemActionMsg, TrustGrant, decode_file_chunk, decode_image_payload,
-    decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TrustGrant, decode_file_chunk,
+    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    encode_image_payload, encode_json, is_valid_switch_uuid,
 };
 use restdesk_transport::Conn;
 
@@ -125,6 +126,8 @@ pub struct ConnectOptions {
     pub trust_tokens: HashMap<String, TrustGrant>,
     /// 本次通过 2FA 后是否请求被控端记住此设备（30 天）
     pub remember_device: bool,
+    /// 切换控制端后反向回连使用的一次性 UUID；普通连接留空
+    pub switch_uuid: String,
 }
 
 impl ConnectOptions {
@@ -144,6 +147,7 @@ impl ConnectOptions {
             client_device_id: String::new(),
             trust_tokens: HashMap::new(),
             remember_device: false,
+            switch_uuid: String::new(),
         }
     }
 }
@@ -388,6 +392,8 @@ pub enum ClientEvent {
     AudioFrame(Vec<u8>),
     /// 文件传输进度/结果
     FileTransfer(FileTransferUpdate),
+    /// 收到新控制端下发的切回控制端请求（仅切换回连建立的会话可收到一次）
+    SwitchBack,
     /// 连接已断开（含原因）
     Disconnected(String),
 }
@@ -422,6 +428,8 @@ pub struct ClientSession {
     pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
     /// 下一个端口转发编号
     next_pf_id: Arc<AtomicU32>,
+    /// 是否仍可接收一次切回控制端请求（仅切换回连建立的会话为真）
+    switch_back_allowed: Arc<AtomicBool>,
 }
 
 impl ClientSession {
@@ -429,6 +437,13 @@ impl ClientSession {
     ///
     /// 该函数阻塞执行握手流程（通常几十毫秒），成功后启动后台读线程。
     pub fn connect(options: ConnectOptions) -> Result<Self, ConnectError> {
+        let switch_uuid = options.switch_uuid.trim().to_string();
+        if !switch_uuid.is_empty() && !is_valid_switch_uuid(&switch_uuid) {
+            return Err(ConnectError::Protocol(
+                "切换控制端 UUID 格式非法".to_string(),
+            ));
+        }
+        let is_switch = !switch_uuid.is_empty();
         let mut conn = Conn::connect(options.addr, Some(options.connect_timeout))?;
         conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         conn.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -461,8 +476,10 @@ impl ClientSession {
             .map_err(|_| ConnectError::Auth(AuthFail::EncryptionMismatch))?;
 
         // ---- 2. 计算挑战响应并发送认证请求 ----
-        // 点击同意模式没有密码，统一用空口令计算 HMAC 与派生会话密钥，保证加密协商一致
-        let login_secret = if challenge.approval_mode == ApprovalMode::Click {
+        // 切换回连以一次性 UUID 作为共享口令；点击同意模式无密码用空口令；其余用访问密码
+        let login_secret = if is_switch {
+            switch_uuid.as_str()
+        } else if challenge.approval_mode == ApprovalMode::Click {
             ""
         } else {
             options.password.as_str()
@@ -485,8 +502,9 @@ impl ClientSession {
             client_device_id: options.client_device_id.trim().to_string(),
             trust_token,
             remember_device: options.remember_device,
+            switch_uuid: switch_uuid.clone(),
         };
-        if challenge.approval_mode.requires_click() {
+        if !is_switch && challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
         }
         let request_payload =
@@ -550,6 +568,9 @@ impl ClientSession {
         let thread_downloads = Arc::clone(&download_waiters);
         let thread_pf_waiters = Arc::clone(&pf_waiters);
         let thread_pf_streams = Arc::clone(&pf_streams);
+        // 切换回连成功后允许接收一次“切回控制端”请求；普通会话始终拒绝
+        let switch_back_allowed = Arc::new(AtomicBool::new(is_switch));
+        let thread_switch_back = Arc::clone(&switch_back_allowed);
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
             .spawn(move || {
@@ -563,6 +584,7 @@ impl ClientSession {
                     thread_downloads,
                     thread_pf_waiters,
                     thread_pf_streams,
+                    thread_switch_back,
                 );
             })?;
 
@@ -584,8 +606,27 @@ impl ClientSession {
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             pf_waiters,
             pf_streams,
+            switch_back_allowed,
             next_pf_id: Arc::new(AtomicU32::new(1)),
         })
+    }
+
+    /// 本次会话是否仍可接收一次切回控制端请求。
+    pub fn is_switch_back_allowed(&self) -> bool {
+        self.switch_back_allowed.load(Ordering::Relaxed)
+    }
+
+    /// 发送切换控制端请求（携带一次性 UUID 与本机控制端口）；发出后应主动关闭当前会话。
+    pub fn send_switch_sides(&self, uuid: &str, control_port: u16) -> Result<(), String> {
+        let msg = SwitchSidesMsg {
+            uuid: uuid.to_string(),
+            control_port,
+        };
+        if !msg.is_valid() {
+            return Err("切换控制端参数非法".to_string());
+        }
+        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        write_locked(&self.writer, FrameKind::SwitchSides, &payload).map_err(|e| e.to_string())
     }
 
     /// 被控端授予本次会话的权限。
@@ -1617,6 +1658,7 @@ fn reader_loop(
     download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
     pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>>,
     pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
+    switch_back_allowed: Arc<AtomicBool>,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -1645,6 +1687,17 @@ fn reader_loop(
                     FrameKind::PortForwardClose => {
                         if let Ok(msg) = decode_json::<PortForwardClose>(&payload) {
                             crate::port_forward::dispatch_close(&pf_streams, msg);
+                        }
+                    }
+                    FrameKind::SwitchBack => {
+                        // 仅切换回连建立的会话允许一次切回，未授权或重复请求直接忽略
+                        if switch_back_allowed.swap(false, Ordering::SeqCst) {
+                            log::info!("收到切回控制端请求");
+                            if tx.send(ClientEvent::SwitchBack).is_err() {
+                                break;
+                            }
+                        } else {
+                            log::warn!("忽略未授权或重复的切回控制端请求");
                         }
                     }
                     FrameKind::Chat => {

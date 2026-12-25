@@ -19,7 +19,7 @@ use restdesk_transport::discovery::DeviceBook;
 
 use crate::config::AppConfig;
 
-use self::ipc::ActiveClientView;
+use self::ipc::{ActiveClientView, PendingSwitchView};
 
 pub use client::ServiceHostClient;
 pub use ipc::{ApprovalView, ChatEntryView, DeviceView, HostSnapshot};
@@ -113,6 +113,12 @@ pub fn fill_snapshot_from_service(snap: &mut HostSnapshot, svc: &HostService, se
         addr: req.addr.to_string(),
         waited_secs: req.requested_at.elapsed().as_secs(),
     });
+    snap.pending_switch = st.take_switch_outbound().map(|req| PendingSwitchView {
+        uuid: req.uuid,
+        target_addr: req.target_addr.to_string(),
+        peer_device_id: req.peer_device_id,
+        peer_name: req.peer_name,
+    });
 }
 
 /// 活跃会话转为可序列化快照。
@@ -128,6 +134,7 @@ fn active_client_view(client: ActiveClient) -> ActiveClientView {
         privacy_locked: client.is_privacy_locked(),
         encrypted: client.is_encrypted(),
         permissions: client.permissions(),
+        from_switch: client.is_from_switch(),
     }
 }
 

@@ -34,9 +34,9 @@ use restdesk_protocol::message::{
     FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SystemActionMsg, decode_file_chunk, decode_image_payload,
-    decode_json, decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
-    encode_port_forward_data, encode_video_payload,
+    RemoteFileEntry, SessionInfo, SwitchSidesMsg, SystemActionMsg, decode_file_chunk,
+    decode_image_payload, decode_json, decode_port_forward_data, encode_file_chunk,
+    encode_image_payload, encode_json, encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_transport::Conn;
@@ -47,6 +47,7 @@ use crate::audio::{apply_audio_control, audio_loop};
 use crate::encode::{downscale_rgb, encode_jpeg};
 use crate::file_rx::FileReceiver;
 use crate::service::{ActiveClient, HostBackend, HostState, PasswordKind};
+use crate::switch::SwitchOutboundRequest;
 
 /// 等待被控端操作者点击同意的超时时间。
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -184,80 +185,105 @@ pub fn handle_connection(
             return;
         }
     };
+    // 发起方设备码：切换控制端回连时用于与一次性 UUID 绑定校验
+    let controller_device_id = req.client_device_id.trim().to_string();
+    let switch_uuid = req.switch_uuid.trim().to_string();
+    let is_switch = !switch_uuid.is_empty();
 
-    // ---- 3. 限速、暂停状态与密码校验 ----
-    let auth_guard = state.auth_guard();
-    if auth_guard.is_locked(ip, Instant::now()) {
-        log::warn!("{ip} 处于认证锁定期，拒绝连接");
-        reject(&mut conn, AuthFail::BadPassword);
-        return;
-    }
-    if state.is_paused() {
-        log::info!("本机已暂停接受远程控制，拒绝 {peer}");
-        reject(&mut conn, AuthFail::Paused);
-        return;
-    }
-    // 密码验证：点击同意模式无需密码；其余模式按验证方式校验一次性/永久密码
-    let password_match = if approval_mode.requires_password() {
-        match state.verify_password_hmac(&req.hmac, &nonce) {
-            Some(v) => Some(v),
-            None => {
-                auth_guard.record_failure(ip, Instant::now());
-                log::warn!("来自 {peer} 的访问密码错误");
-                reject(&mut conn, AuthFail::BadPassword);
-                return;
-            }
+    // ---- 3. 切换控制端免密认证（一次性 UUID）或常规限速/暂停/密码/2FA 校验 ----
+    // 参照 RustDesk：切换回连仅凭本机发出切换请求时登记的一次性 UUID 授权，
+    // 跳过密码、2FA 与点击审批，但仍保留局域网、IP 规则、占用与加密协商检查。
+    let switch_verified = if is_switch {
+        if controller_device_id.is_empty()
+            || !state.consume_switch_expect(&controller_device_id, &switch_uuid)
+        {
+            log::warn!("来自 {peer} 的切换控制端授权无效、已使用或已过期");
+            reject(&mut conn, AuthFail::SwitchRejected);
+            return;
         }
+        true
     } else {
-        None
+        false
     };
-
-    // ---- 3.4 双重认证（2FA）：启用后要求 TOTP 动态验证码，受信任设备可跳过 ----
+    let auth_guard = state.auth_guard();
+    let mut password_match: Option<(PasswordKind, String)> = None;
     let mut trust_grant: Option<restdesk_protocol::TrustGrant> = None;
-    let totp_secret = state.totp_secret();
-    if !totp_secret.is_empty() {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let client_device_id = req.client_device_id.trim();
-        let trusted = state.is_trusted_client(client_device_id, req.trust_token.trim(), now_secs);
-        if trusted {
-            log::info!("来自 {peer} 的主控端为受信任设备，跳过双重认证");
+    if !switch_verified {
+        if auth_guard.is_locked(ip, Instant::now()) {
+            log::warn!("{ip} 处于认证锁定期，拒绝连接");
+            reject(&mut conn, AuthFail::BadPassword);
+            return;
+        }
+        if state.is_paused() {
+            log::info!("本机已暂停接受远程控制，拒绝 {peer}");
+            reject(&mut conn, AuthFail::Paused);
+            return;
+        }
+        // 密码验证：点击同意模式无需密码；其余模式按验证方式校验一次性/永久密码
+        password_match = if approval_mode.requires_password() {
+            match state.verify_password_hmac(&req.hmac, &nonce) {
+                Some(v) => Some(v),
+                None => {
+                    auth_guard.record_failure(ip, Instant::now());
+                    log::warn!("来自 {peer} 的访问密码错误");
+                    reject(&mut conn, AuthFail::BadPassword);
+                    return;
+                }
+            }
         } else {
-            if req.totp_code.trim().is_empty() {
-                log::info!("来自 {peer} 的连接需要双重认证验证码");
-                reject(&mut conn, AuthFail::TotpRequired);
-                return;
-            }
-            if !restdesk_protocol::totp::verify_totp_code(&totp_secret, &req.totp_code, now_secs) {
-                auth_guard.record_failure(ip, Instant::now());
-                log::warn!("来自 {peer} 的双重认证验证码错误");
-                reject(&mut conn, AuthFail::BadTotp);
-                return;
-            }
-            // 通过双重认证且主控端请求记住设备时，签发 30 天有效的受信任设备令牌
-            if req.remember_device && !client_device_id.is_empty() {
-                let token = random_hex(32);
-                let expires_at = now_secs + 30 * 24 * 3600;
-                let record = restdesk_protocol::TrustedClient {
-                    device_id: client_device_id.to_string(),
-                    name: req.client_name.clone(),
-                    token_hash: sha256_hex(&token),
-                    expires_at,
-                };
-                state.add_trusted_client(record);
-                trust_grant = Some(restdesk_protocol::TrustGrant { token, expires_at });
-                log::info!(
-                    "已记住受信任设备 {}（{}）",
-                    req.client_name,
-                    client_device_id
-                );
+            None
+        };
+
+        // ---- 3.4 双重认证（2FA）：启用后要求 TOTP 动态验证码，受信任设备可跳过 ----
+        let totp_secret = state.totp_secret();
+        if !totp_secret.is_empty() {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let trusted =
+                state.is_trusted_client(&controller_device_id, req.trust_token.trim(), now_secs);
+            if trusted {
+                log::info!("来自 {peer} 的主控端为受信任设备，跳过双重认证");
+            } else {
+                if req.totp_code.trim().is_empty() {
+                    log::info!("来自 {peer} 的连接需要双重认证验证码");
+                    reject(&mut conn, AuthFail::TotpRequired);
+                    return;
+                }
+                if !restdesk_protocol::totp::verify_totp_code(
+                    &totp_secret,
+                    &req.totp_code,
+                    now_secs,
+                ) {
+                    auth_guard.record_failure(ip, Instant::now());
+                    log::warn!("来自 {peer} 的双重认证验证码错误");
+                    reject(&mut conn, AuthFail::BadTotp);
+                    return;
+                }
+                // 通过双重认证且主控端请求记住设备时，签发 30 天有效的受信任设备令牌
+                if req.remember_device && !controller_device_id.is_empty() {
+                    let token = random_hex(32);
+                    let expires_at = now_secs + 30 * 24 * 3600;
+                    let record = restdesk_protocol::TrustedClient {
+                        device_id: controller_device_id.clone(),
+                        name: req.client_name.clone(),
+                        token_hash: sha256_hex(&token),
+                        expires_at,
+                    };
+                    state.add_trusted_client(record);
+                    trust_grant = Some(restdesk_protocol::TrustGrant { token, expires_at });
+                    log::info!(
+                        "已记住受信任设备 {}（{}）",
+                        req.client_name,
+                        controller_device_id
+                    );
+                }
             }
         }
     }
 
-    // ---- 3.5 传输加密协商（密码校验通过后才处理，避免向暴力破解者泄露策略差异） ----
+    // ---- 3.5 传输加密协商（切换回连与普通连接共用） ----
     let encrypted = match negotiate_encryption(host_encryption, req.encryption) {
         Ok(v) => v,
         Err(_) => {
@@ -272,14 +298,14 @@ pub fn handle_connection(
         return;
     }
 
-    // ---- 3.6 占用检查与点击同意审批（参照 RustDesk 的 approve-mode） ----
+    // ---- 3.6 占用检查与点击同意审批（切换回连跳过点击审批） ----
     if state.is_busy() {
         log::info!("已有其他主控端在控制中，拒绝 {peer}");
         reject(&mut conn, AuthFail::Busy);
         return;
     }
     let client_name = sanitize_client_name(&req.client_name, peer);
-    if approval_mode.requires_click() {
+    if !switch_verified && approval_mode.requires_click() {
         let wait = match state.begin_approval(client_name.clone(), peer) {
             Ok(w) => w,
             Err(reason) => {
@@ -310,10 +336,17 @@ pub fn handle_connection(
         reject(&mut conn, AuthFail::Busy);
         return;
     };
-    // 点击同意模式无密码，使用空口令派生；其余模式使用实际命中的密码口令
-    let session_secret = match &password_match {
-        Some((_, secret)) => secret.clone(),
-        None => String::new(),
+    if switch_verified {
+        session_guard.client().set_from_switch(true);
+    }
+    // 切换回连以一次性 UUID 作为会话密钥派生的共享口令，其余模式使用实际命中的密码口令
+    let session_secret = if switch_verified {
+        switch_uuid.clone()
+    } else {
+        match &password_match {
+            Some((_, secret)) => secret.clone(),
+            None => String::new(),
+        }
     };
 
     // ---- 5. 枚举显示器并创建当前显示器采集源 ----
@@ -599,6 +632,33 @@ pub fn handle_connection(
             })
     };
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    // 本机 -> 新控制端的切回控制端请求（仅通过切换回连建立的会话允许发送）
+    let (switch_back_tx, switch_back_rx) = mpsc::channel::<()>();
+    state.set_switch_back_sender(Some(switch_back_tx));
+    let switch_back_thread = {
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("restdesk-host-switch-back".to_string())
+            .spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match switch_back_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(()) => {
+                            if write_locked(&writer, FrameKind::SwitchBack, b"").is_err() {
+                                log::debug!("发送切回控制端请求失败（连接已断开）");
+                                break;
+                            }
+                            log::info!("已向主控端发送切回控制端请求");
+                        }
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+    };
     let mut current_display = cur_display.clone();
     let mut current_index = display_index;
     let mut bye_reason = String::new();
@@ -1140,6 +1200,29 @@ pub fn handle_connection(
                 FrameKind::AudioControl => {
                     let _ = apply_audio_control(&payload, &controller_audio_on);
                 }
+                FrameKind::SwitchSides => match decode_json::<SwitchSidesMsg>(&payload) {
+                    Ok(msg) if msg.is_valid() => {
+                        if controller_device_id.is_empty() {
+                            log::warn!("切换控制端请求缺少发起方设备码，忽略");
+                        } else {
+                            let target_addr = SocketAddr::new(peer.ip(), msg.control_port);
+                            state.set_switch_outbound(SwitchOutboundRequest {
+                                uuid: msg.uuid.clone(),
+                                target_addr,
+                                peer_device_id: controller_device_id.clone(),
+                                peer_name: client_info.name.clone(),
+                            });
+                            log::info!(
+                                "主控端 {}（{peer}）请求切换控制端，准备回连 {target_addr}",
+                                client_info.name
+                            );
+                            bye_reason = "切换控制端".to_string();
+                            break;
+                        }
+                    }
+                    Ok(_) => log::warn!("收到非法的切换控制端请求（UUID 或端口无效），忽略"),
+                    Err(e) => log::debug!("解析切换控制端请求失败: {e}"),
+                },
                 FrameKind::Bye => {
                     if let Ok(bye) = decode_json::<ByeMsg>(&payload) {
                         bye_reason = bye.reason;
@@ -1178,6 +1261,9 @@ pub fn handle_connection(
         let _ = h.join();
     }
     if let Ok(h) = chat_thread {
+        let _ = h.join();
+    }
+    if let Ok(h) = switch_back_thread {
         let _ = h.join();
     }
     if let Some(h) = audio_thread {
