@@ -672,6 +672,10 @@ pub struct SessionView {
     audio_enabled: bool,
     /// 被控端是否授予远程音频权限
     audio_allowed: bool,
+    /// 是否正在录制本会话
+    recording: bool,
+    /// 被控端是否授予会话录制权限
+    recording_allowed: bool,
 }
 
 impl SessionView {
@@ -707,6 +711,7 @@ impl SessionView {
         // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音
         let audio_allowed = session.permissions().audio;
         let audio_enabled = audio_allowed;
+        let recording_allowed = session.permissions().recording;
         Self {
             session,
             info,
@@ -766,6 +771,8 @@ impl SessionView {
             audio: AudioPlayer::new(),
             audio_enabled,
             audio_allowed,
+            recording: false,
+            recording_allowed,
         }
     }
 
@@ -796,6 +803,47 @@ impl SessionView {
                 }
             }
             Err(e) => self.set_notice(format!("切换声音失败：{e}")),
+        }
+    }
+
+    /// 切换会话录制：开始前需被控端授予录制权限，录像保存在本机默认录像目录。
+    pub(super) fn toggle_recording(&mut self) {
+        if self.recording {
+            match self.session.stop_recording() {
+                Ok(summary) if summary.files.is_empty() => {
+                    self.set_notice("已停止录制（未录制到画面）");
+                }
+                Ok(summary) if summary.files.len() == 1 => {
+                    self.set_notice(format!("录像已保存：{}", summary.files[0].display()));
+                }
+                Ok(summary) => {
+                    let dir = summary.files[0]
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    self.set_notice(format!(
+                        "录像已保存（{} 个文件）：{}",
+                        summary.files.len(),
+                        dir
+                    ));
+                }
+                Err(e) => self.set_notice(format!("停止录制失败：{e}")),
+            }
+            self.recording = self.session.is_recording();
+            return;
+        }
+        if !self.recording_allowed {
+            return;
+        }
+        match self.session.start_recording() {
+            Ok(()) => {
+                self.recording = true;
+                self.set_notice(format!(
+                    "开始录制：{}",
+                    restdesk_platform::system::default_recording_dir().display()
+                ));
+            }
+            Err(e) => self.set_notice(format!("开始录制失败：{e}")),
         }
     }
 

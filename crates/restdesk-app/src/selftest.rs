@@ -51,6 +51,8 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
         .map_err(|e| format!("创建输出目录 {} 失败: {e}", out_dir.display()))?;
 
     let mut cfg = HostConfig::new(SELFTEST_DEVICE_ID, "RUSTDESKLOCAL-SELFTEST", 0);
+    // 被控端在配置密码为空时会随机生成一次性密码；自检必须显式设置已知口令后再拷贝给主控端
+    cfg.password = "RUSTDESKLOCAL-SELFTEST-PASSWORD".to_string();
     cfg.fps = 10;
     cfg.quality = 80;
     let password = cfg.password.clone();

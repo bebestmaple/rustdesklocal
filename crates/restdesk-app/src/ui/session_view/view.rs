@@ -34,6 +34,7 @@ impl SessionView {
         let mut open_file_manager = false;
         let mut system_action: Option<SystemActionKind> = None;
         let mut toggle_audio = false;
+        let mut toggle_recording = false;
 
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
@@ -147,6 +148,27 @@ impl SessionView {
                         }
                         if ui.button("截图").clicked() {
                             self.save_screenshot();
+                        }
+                        let rec_label = if self.recording {
+                            RichText::new("● 录制中").color(colors::DANGER)
+                        } else {
+                            RichText::new("录制")
+                        };
+                        let rec_resp = ui.add_enabled(
+                            self.recording_allowed,
+                            egui::Button::new(rec_label),
+                        );
+                        let rec_resp = if self.recording_allowed {
+                            rec_resp.on_hover_text(if self.recording {
+                                "停止会话录制"
+                            } else {
+                                "开始会话录制"
+                            })
+                        } else {
+                            rec_resp.on_disabled_hover_text("被控端未授予会话录制权限")
+                        };
+                        if rec_resp.clicked() {
+                            toggle_recording = true;
                         }
                         ui.menu_button("操作", |ui| {
                             if ui.button("切换控制端…").clicked() {
@@ -481,6 +503,9 @@ impl SessionView {
         }
         if toggle_audio {
             self.toggle_audio();
+        }
+        if toggle_recording {
+            self.toggle_recording();
         }
         if open_file_manager {
             self.open_file_manager();

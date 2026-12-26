@@ -2165,3 +2165,119 @@ fn 真实系统后端音频端到端冒烟() {
     host.stop();
     let _ = std::fs::remove_dir_all(&recv_dir);
 }
+
+#[test]
+fn 会话录制将远端画面写入_mjpeg_avi_并在停止时收尾() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880013");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880013", "录制主控端")).unwrap();
+    assert!(session.permissions().recording);
+    let tmp = TempDir::new("recording");
+    let dir = tmp.path().join("rec");
+    session.start_recording_in(&dir).unwrap();
+    assert!(session.is_recording());
+    // 重复开始应返回错误
+    assert!(session.start_recording_in(&dir).is_err());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut frames = 0;
+    while frames < 3 && Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Frame(_)) => frames += 1,
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(frames >= 3, "应在录制期间收到至少 3 帧，实际 {frames}");
+
+    let summary = session.stop_recording().unwrap();
+    assert!(!session.is_recording());
+    assert!(summary.files.len() >= 1, "应至少生成一个录像文件");
+    assert_eq!(summary.frames, frames, "录制帧数应与收到的画面帧数一致");
+    assert!(summary.duration_ms > 0);
+    assert!(
+        summary.errors.is_empty(),
+        "不应有录制错误: {:?}",
+        summary.errors
+    );
+
+    let path = &summary.files[0];
+    let name = path.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("outgoing_123456789_"), "文件名: {name}");
+    assert!(
+        name.contains("_display0_"),
+        "文件名应包含显示器序号: {name}"
+    );
+    assert!(name.ends_with("_mjpeg.avi"), "文件名: {name}");
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"AVI ");
+    assert!(
+        bytes.windows(4).any(|w| w == b"idx1"),
+        "应收尾写入 idx1 索引"
+    );
+    assert!(bytes.windows(4).any(|w| w == b"00dc"), "应包含 JPEG 数据块");
+
+    // 停止后再次停止应报错
+    assert!(session.stop_recording().is_err());
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+#[test]
+fn 断开会话时自动收尾正在进行的录像() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880014");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880014", "录制主控端")).unwrap();
+    let tmp = TempDir::new("recording-close");
+    let dir = tmp.path().join("rec");
+    session.start_recording_in(&dir).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| matches!(
+            ev,
+            ClientEvent::Frame(_)
+        ))
+        .is_some(),
+        "应收到视频帧"
+    );
+    // 未手动停止录制，直接关闭会话：close/Drop 应自动收尾并写入索引
+    session.close();
+    let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "avi"))
+        .collect();
+    assert_eq!(files.len(), 1, "应留下一个已收尾的录像文件");
+    let bytes = std::fs::read(&files[0]).unwrap();
+    assert!(
+        bytes.windows(4).any(|w| w == b"idx1"),
+        "关闭会话时应写入索引"
+    );
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+#[test]
+fn 被控端未授予录制权限时拒绝开始录制() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880015");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::Recording, false);
+    state.set_default_permissions(perms);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880015", "录制主控端")).unwrap();
+    assert!(!session.permissions().recording);
+    let tmp = TempDir::new("recording-denied");
+    let dir = tmp.path().join("rec");
+    let err = session.start_recording_in(&dir).unwrap_err();
+    assert!(err.contains("未授予会话录制权限"), "错误信息: {err}");
+    assert!(!session.is_recording());
+    assert!(!dir.exists(), "被拒绝时不应创建录像目录");
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}

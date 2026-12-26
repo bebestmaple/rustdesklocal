@@ -109,6 +109,7 @@ pub enum PermissionIpc {
     FileTransfer,
     PrivacyMode,
     Audio,
+    Recording,
 }
 
 impl PermissionIpc {
@@ -120,6 +121,7 @@ impl PermissionIpc {
             Self::FileTransfer => restdesk_protocol::PermissionKind::FileTransfer,
             Self::PrivacyMode => restdesk_protocol::PermissionKind::PrivacyMode,
             Self::Audio => restdesk_protocol::PermissionKind::Audio,
+            Self::Recording => restdesk_protocol::PermissionKind::Recording,
         }
     }
 }

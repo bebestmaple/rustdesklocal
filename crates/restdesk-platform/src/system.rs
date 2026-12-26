@@ -40,6 +40,46 @@ pub fn default_receive_dir() -> std::path::PathBuf {
     }
 }
 
+/// 主控端会话录制的默认保存目录（`<用户目录>/Videos/RustDeskLocal`）。
+///
+/// 找不到用户目录时回退到系统临时目录下的 `RustDeskLocal`。
+pub fn default_recording_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
+    match home {
+        Some(home) if !home.as_os_str().is_empty() => home.join("Videos").join("RustDeskLocal"),
+        _ => std::env::temp_dir().join("RustDeskLocal"),
+    }
+}
+
+/// 生成录制文件名使用的本地时间戳（`YYYYMMDDHHMMSSmmm`）。
+///
+/// Windows 使用系统本地时间（与用户桌面时间一致）；其他平台回退为 Unix 秒数。
+#[cfg(windows)]
+pub fn local_recording_timestamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: GetLocalTime 只写入调用方提供的 SYSTEMTIME，不保留指针。
+    unsafe { GetLocalTime(&mut st) };
+    format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}{:03}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    )
+}
+
+/// 生成录制文件名使用的本地时间戳（非 Windows 回退为 Unix 秒数）。
+#[cfg(not(windows))]
+pub fn local_recording_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{secs:010}")
+}
+
 /// 让当前线程附着到系统当前输入桌面（锁屏/登录/UAC 安全桌面）。
 ///
 /// 非 Windows 平台返回 `false`；无权限或桌面未变化也返回 `false`。
@@ -142,5 +182,26 @@ mod tests {
             Some("RustDeskLocal")
         );
         assert!(dir.is_absolute(), "接收目录应为绝对路径: {dir:?}");
+    }
+
+    #[test]
+    fn 默认录制目录与本地时间戳格式正确() {
+        let dir = default_recording_dir();
+        assert_eq!(
+            dir.file_name().and_then(|s| s.to_str()),
+            Some("RustDeskLocal")
+        );
+        assert!(dir.is_absolute(), "录制目录应为绝对路径: {dir:?}");
+        if cfg!(windows) {
+            assert_eq!(
+                dir.parent()
+                    .and_then(|s| s.file_name())
+                    .and_then(|s| s.to_str()),
+                Some("Videos")
+            );
+            let stamp = local_recording_timestamp();
+            assert_eq!(stamp.len(), 17, "时间戳应为 YYYYMMDDHHMMSSmmm: {stamp}");
+            assert!(stamp.chars().all(|c| c.is_ascii_digit()));
+        }
     }
 }

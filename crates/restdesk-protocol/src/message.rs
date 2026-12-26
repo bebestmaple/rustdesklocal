@@ -104,6 +104,9 @@ pub struct Permissions {
     /// 允许接收被控端系统音频（参照 RustDesk 的 enable-audio 权限）
     #[serde(default = "default_true")]
     pub audio: bool,
+    /// 允许主控端本地录制会话（参照 RustDesk 的 enable-record-session 权限）
+    #[serde(default = "default_true")]
+    pub recording: bool,
 }
 
 fn default_true() -> bool {
@@ -125,16 +128,19 @@ pub enum PermissionKind {
     PrivacyMode,
     /// 远程音频（被控端系统声音）
     Audio,
+    /// 会话录制（主控端本地保存录像）
+    Recording,
 }
 
 impl PermissionKind {
     /// 全部权限细项（界面按固定顺序展示）。
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::KeyboardMouse,
         Self::Clipboard,
         Self::FileTransfer,
         Self::PrivacyMode,
         Self::Audio,
+        Self::Recording,
     ];
 
     /// 中文名称。
@@ -145,6 +151,7 @@ impl PermissionKind {
             Self::FileTransfer => "文件传输",
             Self::PrivacyMode => "隐私屏",
             Self::Audio => "远程音频",
+            Self::Recording => "会话录制",
         }
     }
 }
@@ -158,6 +165,7 @@ impl Permissions {
             file_transfer: true,
             privacy_mode: true,
             audio: true,
+            recording: true,
         }
     }
 
@@ -169,6 +177,7 @@ impl Permissions {
             PermissionKind::FileTransfer => self.file_transfer,
             PermissionKind::PrivacyMode => self.privacy_mode,
             PermissionKind::Audio => self.audio,
+            PermissionKind::Recording => self.recording,
         }
     }
 
@@ -180,6 +189,7 @@ impl Permissions {
             PermissionKind::FileTransfer => self.file_transfer = enabled,
             PermissionKind::PrivacyMode => self.privacy_mode = enabled,
             PermissionKind::Audio => self.audio = enabled,
+            PermissionKind::Recording => self.recording = enabled,
         }
     }
 }
@@ -1390,6 +1400,7 @@ mod tests {
             file_transfer: true,
             privacy_mode: false,
             audio: true,
+            recording: false,
         };
         let back: Permissions = decode_json(&encode_json(&perms).unwrap()).unwrap();
         assert_eq!(back, perms);
@@ -1410,7 +1421,12 @@ mod tests {
             assert!(!p.get(kind));
         }
         assert!(
-            !p.keyboard_mouse && !p.clipboard && !p.file_transfer && !p.privacy_mode && !p.audio
+            !p.keyboard_mouse
+                && !p.clipboard
+                && !p.file_transfer
+                && !p.privacy_mode
+                && !p.audio
+                && !p.recording
         );
         // 验证方式属性与序列化
         assert!(VerificationMethod::Both.allows_one_time());
@@ -2234,6 +2250,9 @@ mod tests {
             assert_eq!(back, msg);
         }
         assert_eq!(PermissionKind::Audio.zh_name(), "远程音频");
+        assert_eq!(PermissionKind::Recording.zh_name(), "会话录制");
+        assert!(Permissions::all().recording);
+        assert_eq!(Permissions::default(), Permissions::all());
     }
 
     #[test]

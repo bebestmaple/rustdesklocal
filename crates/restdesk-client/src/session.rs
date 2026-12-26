@@ -20,6 +20,8 @@ use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
+
+use crate::recording::{RecorderSwitch, RecordingSummary};
 use restdesk_protocol::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
     Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, DirOp, DirRequest, DirResponse,
@@ -430,6 +432,8 @@ pub struct ClientSession {
     next_pf_id: Arc<AtomicU32>,
     /// 是否仍可接收一次切回控制端请求（仅切换回连建立的会话为真）
     switch_back_allowed: Arc<AtomicBool>,
+    /// 主控端本地会话录制开关（读线程投递远端视频帧，界面控制启停）
+    recorder: RecorderSwitch,
 }
 
 impl ClientSession {
@@ -571,6 +575,9 @@ impl ClientSession {
         // 切换回连成功后允许接收一次“切回控制端”请求；普通会话始终拒绝
         let switch_back_allowed = Arc::new(AtomicBool::new(is_switch));
         let thread_switch_back = Arc::clone(&switch_back_allowed);
+        let recorder = RecorderSwitch::new();
+        let thread_recorder = recorder.clone();
+        let initial_display = info.display_index;
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
             .spawn(move || {
@@ -585,6 +592,8 @@ impl ClientSession {
                     thread_pf_waiters,
                     thread_pf_streams,
                     thread_switch_back,
+                    thread_recorder,
+                    initial_display,
                 );
             })?;
 
@@ -608,6 +617,7 @@ impl ClientSession {
             pf_streams,
             switch_back_allowed,
             next_pf_id: Arc::new(AtomicU32::new(1)),
+            recorder,
         })
     }
 
@@ -1002,6 +1012,32 @@ impl ClientSession {
         self.dir_request_with_target(DirOp::Rename, path, name)
     }
 
+    /// 开始会话录制：录像保存到默认录像目录（`<用户目录>/Videos/RustDeskLocal`）。
+    ///
+    /// 参照 RustDesk 的 `session_record_screen(start=true)`：由主控端在本地保存远端画面，
+    /// 需要被控端在认证结果中授予「会话录制」权限；未收到画面就停止不会产生空文件。
+    pub fn start_recording(&self) -> Result<(), String> {
+        self.start_recording_in(restdesk_platform::system::default_recording_dir())
+    }
+
+    /// 开始会话录制并指定保存目录（便于测试或自定义目录）。
+    pub fn start_recording_in(&self, dir: impl Into<PathBuf>) -> Result<(), String> {
+        if !self.permissions.recording {
+            return Err("被控端未授予会话录制权限".to_string());
+        }
+        self.recorder.start(dir.into(), self.info.device_id.clone())
+    }
+
+    /// 停止会话录制并等待后台写线程收尾，返回本次录像汇总。
+    pub fn stop_recording(&self) -> Result<RecordingSummary, String> {
+        self.recorder.stop()
+    }
+
+    /// 当前是否正在录制。
+    pub fn is_recording(&self) -> bool {
+        self.recorder.is_recording()
+    }
+
     /// 主动断开连接（发送 Bye、关闭套接字并等待读线程退出），幂等。
     pub fn close(&mut self) {
         if self.stop.swap(true, Ordering::Relaxed) {
@@ -1022,6 +1058,14 @@ impl ClientSession {
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
+        }
+        // 断线或关闭窗口时自动收尾录像，避免留下未写入索引的损坏文件
+        if let Ok(summary) = self.recorder.stop() {
+            log::info!(
+                "会话结束时自动停止录制：{} 个文件，{} 帧",
+                summary.files.len(),
+                summary.frames
+            );
         }
     }
 }
@@ -1659,6 +1703,8 @@ fn reader_loop(
     pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>>,
     pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
     switch_back_allowed: Arc<AtomicBool>,
+    recorder: RecorderSwitch,
+    mut current_display: u32,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -1669,7 +1715,10 @@ fn reader_loop(
                 match kind {
                     FrameKind::VideoFrame => match decode_video_payload(&payload) {
                         Ok(frame) => {
-                            if tx.send(ClientEvent::Frame(frame.to_owned_frame())).is_err() {
+                            let owned = frame.to_owned_frame();
+                            // 录制开启时先投递到后台写线程，再交给界面消费
+                            recorder.write_frame(&owned, current_display);
+                            if tx.send(ClientEvent::Frame(owned)).is_err() {
                                 // 接收端已丢弃，无人消费事件，主动退出
                                 break;
                             }
@@ -1811,6 +1860,7 @@ fn reader_loop(
                         if let Ok(msg) = decode_json::<DisplayMsg>(&payload) {
                             let info = msg.to_info();
                             if info.width > 0 && info.height > 0 {
+                                current_display = info.index;
                                 let _ = tx.send(ClientEvent::Display(info));
                             }
                         }
