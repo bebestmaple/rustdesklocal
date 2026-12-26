@@ -27,6 +27,8 @@ pub struct TestBackend {
     displays: Vec<DisplayInfo>,
     system_actions: Arc<Mutex<Vec<SystemActionKind>>>,
     audio: bool,
+    /// 测试观测：音频线程每次创建采集时传入的输入设备名称
+    audio_inputs: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestBackend {
@@ -65,6 +67,7 @@ impl TestBackend {
             displays,
             system_actions: Arc::new(Mutex::new(Vec::new())),
             audio: false,
+            audio_inputs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -77,6 +80,14 @@ impl TestBackend {
     /// 已执行过的远程系统快捷动作。
     pub fn system_actions(&self) -> Vec<SystemActionKind> {
         self.system_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 测试观测：音频线程每次创建采集时请求的输入设备名称（空字符串表示系统声音）。
+    pub fn audio_inputs(&self) -> Vec<String> {
+        self.audio_inputs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -347,6 +358,17 @@ impl HostBackend for TestBackend {
         } else {
             Err(PlatformError::Unsupported("系统音频采集"))
         }
+    }
+
+    fn create_audio_capture_for(
+        &self,
+        input: &str,
+    ) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        self.audio_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(input.to_string());
+        self.create_audio_capture()
     }
 }
 

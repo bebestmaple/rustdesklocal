@@ -77,6 +77,12 @@ pub struct AppConfig {
     /// 是否启用自适应码率（参照 RustDesk 的 `enable-abr` 选项，默认开启）
     #[serde(default = "default_true")]
     pub adaptive_bitrate: bool,
+    /// 被控端音频输入设备名称；空字符串表示系统声音环回（参照 RustDesk 的 `audio-input`）
+    #[serde(default)]
+    pub audio_input: String,
+    /// 传出会话（本机控制其它电脑）连接成功后自动录制到本机（参照 RustDesk 的自动录制传出会话）
+    #[serde(default)]
+    pub auto_record_outgoing: bool,
     /// 被控端传输加密设置（关闭 / 优先 / 强制，默认优先）
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
@@ -139,6 +145,8 @@ impl Default for AppConfig {
             quality: 70,
             dxgi_capture: true,
             adaptive_bitrate: true,
+            audio_input: String::new(),
+            auto_record_outgoing: false,
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             keyboard_mode: KeyboardMode::Translate,
@@ -339,6 +347,11 @@ impl AppConfig {
         let quality = self.quality.clamp(10, 95);
         if quality != self.quality {
             self.quality = quality;
+            changed = true;
+        }
+        // 音频输入设备名称来自系统枚举，保留原样（不裁剪空格），仅拒绝明显异常的超长值
+        if self.audio_input.chars().count() > 256 {
+            self.audio_input.clear();
             changed = true;
         }
         if !self.fixed_password.is_empty() {
@@ -561,6 +574,8 @@ mod tests {
             .set(restdesk_protocol::PermissionKind::Clipboard, false);
         cfg.ip_whitelist = vec!["192.168.1.0/24".into()];
         cfg.ip_blacklist = vec!["192.168.1.99".into()];
+        cfg.audio_input = " 麦克风 (测试设备) ".into();
+        cfg.auto_record_outgoing = true;
         cfg.save(&path).unwrap();
         // 落盘文件不得出现明文永久密码
         let disk = fs::read_to_string(&path).unwrap();
@@ -750,6 +765,29 @@ mod tests {
         assert_eq!(cfg.host_permissions, Permissions::all());
         assert!(cfg.ip_whitelist.is_empty());
         assert!(cfg.ip_blacklist.is_empty());
+        // 新增的音频输入与自动录制字段使用安全默认值
+        assert!(cfg.audio_input.is_empty());
+        assert!(!cfg.auto_record_outgoing);
+    }
+
+    #[test]
+    fn 音频输入设备名保留原样且超长时清空() {
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            audio_input: " 麦克风 (USB) ".into(),
+            ..Default::default()
+        };
+        // 设备名需与系统枚举结果精确匹配，不能被裁剪
+        assert!(!cfg.sanitize("seed"));
+        assert_eq!(cfg.audio_input, " 麦克风 (USB) ");
+
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            audio_input: "麦".repeat(257),
+            ..Default::default()
+        };
+        assert!(cfg.sanitize("seed"));
+        assert!(cfg.audio_input.is_empty());
     }
 
     #[test]

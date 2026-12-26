@@ -164,6 +164,12 @@ pub struct RustDeskLocalApp {
     settings_dxgi_capture: bool,
     /// 设置页：启用自适应码率（视频 QoS）
     settings_adaptive_bitrate: bool,
+    /// 设置页：被控端音频输入设备（空字符串表示系统声音环回）
+    settings_audio_input: String,
+    /// 设置页：可选音频输入设备列表（进入设置页时刷新）
+    audio_input_devices: Vec<String>,
+    /// 设置页：传出会话连接成功后自动录制
+    settings_auto_record_outgoing: bool,
     settings_fixed_pwd: String,
     /// 设置页：是否启用双重认证（2FA）
     settings_totp_enabled: bool,
@@ -260,6 +266,9 @@ impl RustDeskLocalApp {
             settings_keyboard_mode: cfg.keyboard_mode,
             settings_dxgi_capture: cfg.dxgi_capture,
             settings_adaptive_bitrate: cfg.adaptive_bitrate,
+            settings_audio_input: cfg.audio_input.clone(),
+            audio_input_devices: restdesk_platform::list_audio_input_devices(),
+            settings_auto_record_outgoing: cfg.auto_record_outgoing,
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
             settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,

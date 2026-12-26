@@ -57,6 +57,7 @@ pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBu
     hc.quality = cfg.quality;
     hc.dxgi_capture = cfg.dxgi_capture;
     hc.adaptive_bitrate = cfg.adaptive_bitrate;
+    hc.audio_input = cfg.audio_input.clone();
     hc.encryption = cfg.encryption_mode;
     hc.password = cfg.fixed_password.clone();
     hc.totp_secret = cfg.totp_secret.clone();
@@ -77,6 +78,7 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_quality(cfg.quality);
     st.set_dxgi_capture(cfg.dxgi_capture);
     st.set_adaptive_bitrate(cfg.adaptive_bitrate);
+    st.set_audio_input(&cfg.audio_input);
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
     st.set_trusted_clients(cfg.trusted_clients.clone());
@@ -202,11 +204,14 @@ mod tests {
         let mut hc = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
         assert!(hc.dxgi_capture, "默认配置应开启 DirectX 采集");
         assert!(hc.adaptive_bitrate, "默认配置应开启自适应码率");
+        assert!(hc.audio_input.is_empty(), "默认应采集系统声音环回");
         cfg.dxgi_capture = false;
         cfg.adaptive_bitrate = false;
+        cfg.audio_input = "测试麦克风".into();
         let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
         assert!(!hc_off.dxgi_capture);
         assert!(!hc_off.adaptive_bitrate);
+        assert_eq!(hc_off.audio_input, "测试麦克风");
 
         // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
         hc.control_port = 0;
@@ -215,10 +220,13 @@ mod tests {
         apply_live_settings(&svc.state(), &cfg);
         assert!(!svc.state().dxgi_capture());
         assert!(!svc.state().adaptive_bitrate());
+        assert_eq!(svc.state().audio_input(), "测试麦克风");
         cfg.dxgi_capture = true;
         cfg.adaptive_bitrate = true;
+        cfg.audio_input.clear();
         apply_live_settings(&svc.state(), &cfg);
         assert!(svc.state().dxgi_capture());
         assert!(svc.state().adaptive_bitrate());
+        assert!(svc.state().audio_input().is_empty());
     }
 }

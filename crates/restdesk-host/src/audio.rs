@@ -1,9 +1,10 @@
-//! 被控端远程音频：采集系统声音（Windows 为 WASAPI 环回）-> 重采样/声道整理 ->
-//! Opus 编码（每 10ms 一帧）-> 通过 `AudioFormat` / `AudioFrame` 帧发给主控端。
+//! 被控端远程音频：采集系统声音（Windows 为 WASAPI 环回，也可选择音频输入设备）->
+//! 重采样/声道整理 -> Opus 编码（每 10ms 一帧）-> 通过 `AudioFormat` / `AudioFrame` 帧发给主控端。
 //!
 //! 权限与开关：
 //! - 被控端权限 [`PermissionKind::Audio`] 未开启时不启动采集；
 //! - 主控端可发送 [`AudioControlMsg`] 临时关闭/恢复声音，恢复时会重新下发音频格式；
+//! - 被控端音频输入设备变化时（参照 RustDesk 重启音频服务）释放旧采集器并按新设备重建；
 //! - 音频采集失败只记录日志并定期重试，不影响屏幕与输入会话。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,7 @@ use restdesk_protocol::message::{
 };
 use restdesk_transport::Conn;
 
-use crate::service::HostBackend;
+use crate::service::{HostBackend, HostState};
 use crate::session::permission_enabled;
 
 /// 与 RustDesk 一致的静音门限：连续约 8 秒全零音频后暂停编码，检测到非零音频立即恢复。
@@ -151,22 +152,24 @@ impl AudioEncoder {
     }
 }
 
-/// 正在采集的音频会话状态（采集器 + 编码器）。
+/// 正在采集的音频会话状态（采集器 + 编码器 + 当前输入设备名称）。
 struct ActiveAudio {
     capture: Box<dyn AudioCapture>,
     encoder: AudioEncoder,
+    input: String,
 }
 
 /// 被控端音频线程入口。
 ///
 /// 在独立线程运行，按 `permissions` 与 `controller_audio_on` 动态启停采集；
-/// 发送失败或会话停止时退出。
+/// 输入设备变化时重建采集器并重新下发音频格式；发送失败或会话停止时退出。
 pub fn audio_loop(
     backend: Arc<dyn HostBackend>,
     writer: Arc<Mutex<Conn>>,
     stop: Arc<AtomicBool>,
     permissions: Arc<RwLock<Permissions>>,
     controller_audio_on: Arc<AtomicBool>,
+    state: Arc<HostState>,
 ) {
     if !backend.supports_audio() {
         return;
@@ -176,6 +179,19 @@ pub fn audio_loop(
     let mut last_failure_log: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        let input = state.audio_input();
+        if active.as_ref().is_some_and(|audio| audio.input != input) {
+            log::info!(
+                "音频输入设备已切换为{}，重新创建采集",
+                if input.is_empty() {
+                    "系统声音".to_string()
+                } else {
+                    format!("「{input}」")
+                }
+            );
+            active.take();
+            next_retry = Instant::now();
+        }
         let want = permission_enabled(&permissions, PermissionKind::Audio)
             && controller_audio_on.load(Ordering::Relaxed);
 
@@ -192,7 +208,7 @@ pub fn audio_loop(
                 sleep_interruptible(Duration::from_millis(100), &stop);
                 continue;
             }
-            match backend.create_audio_capture() {
+            match backend.create_audio_capture_for(&input) {
                 Ok(capture) => {
                     let input_format = capture.format();
                     match AudioEncoder::new(input_format) {
@@ -207,13 +223,22 @@ pub fn audio_loop(
                                 break;
                             }
                             log::info!(
-                                "远程音频已启动：采集 {} Hz / {} 声道 -> Opus {} Hz / {} 声道",
+                                "远程音频已启动：{}（采集 {} Hz / {} 声道 -> Opus {} Hz / {} 声道）",
+                                if input.is_empty() {
+                                    "系统声音".to_string()
+                                } else {
+                                    format!("输入设备「{input}」")
+                                },
                                 input_format.sample_rate,
                                 input_format.channels,
                                 msg.sample_rate,
                                 msg.channels
                             );
-                            active = Some(ActiveAudio { capture, encoder });
+                            active = Some(ActiveAudio {
+                                capture,
+                                encoder,
+                                input: input.clone(),
+                            });
                         }
                         Err(e) => {
                             log::warn!("初始化远程音频编码器失败: {e}");

@@ -1,11 +1,11 @@
-//! Windows 远程音频实现：CPAL/WASAPI 系统声音环回采集与默认输出设备播放。
+//! Windows 远程音频实现：CPAL/WASAPI 系统声音环回、音频输入设备采集与默认输出设备播放。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
 
 use crate::PlatformError;
 use crate::audio::{AudioCapture, AudioFormatInfo, AudioSink};
@@ -52,12 +52,14 @@ fn build_capture_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     shared: Arc<(Mutex<CaptureQueue>, Condvar)>,
+    label: &str,
 ) -> Result<cpal::Stream, PlatformError>
 where
     T: SizedSample + 'static,
     f32: FromSample<T>,
 {
     let shared_data = Arc::clone(&shared);
+    let err_label = label.to_string();
     device
         .build_input_stream(
             config,
@@ -79,11 +81,104 @@ where
                 cv.notify_one();
             },
             move |err| {
-                log::warn!("系统音频环回采集错误: {err}");
+                log::warn!("{err_label}错误: {err}");
             },
             None,
         )
-        .map_err(|e| api_err("创建系统音频环回采集流失败", e))
+        .map_err(|e| api_err(&format!("创建{label}流失败"), e))
+}
+
+/// 按已打开设备的默认格式创建采集流（系统声音环回与输入设备共用）。
+fn create_capture_from_supported(
+    device: cpal::Device,
+    supported: SupportedStreamConfig,
+    label: &str,
+) -> Result<Box<dyn AudioCapture>, PlatformError> {
+    let format = AudioFormatInfo::new(supported.sample_rate(), supported.channels());
+    if format.sample_rate == 0 || format.channels == 0 {
+        return Err(PlatformError::Api(format!("{label}返回了无效格式")));
+    }
+    let config = supported.config();
+    let sample_format = supported.sample_format();
+    let shared = Arc::new((
+        Mutex::new(CaptureQueue {
+            chunks: VecDeque::new(),
+            dropped: 0,
+        }),
+        Condvar::new(),
+    ));
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            build_capture_stream::<f32>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::I16 => {
+            build_capture_stream::<i16>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::U16 => {
+            build_capture_stream::<u16>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::I32 => {
+            build_capture_stream::<i32>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::U32 => {
+            build_capture_stream::<u32>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::I8 => {
+            build_capture_stream::<i8>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::U8 => {
+            build_capture_stream::<u8>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::I64 => {
+            build_capture_stream::<i64>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::U64 => {
+            build_capture_stream::<u64>(&device, config, Arc::clone(&shared), label)?
+        }
+        SampleFormat::F64 => {
+            build_capture_stream::<f64>(&device, config, Arc::clone(&shared), label)?
+        }
+        _ => {
+            return Err(PlatformError::Unsupported("音频采集采样格式"));
+        }
+    };
+    stream
+        .play()
+        .map_err(|e| api_err(&format!("启动{label}失败"), e))?;
+    log::info!(
+        "{label}已启动: {} Hz / {} 声道",
+        format.sample_rate,
+        format.channels
+    );
+    Ok(Box::new(WindowsAudioCapture {
+        _stream: stream,
+        format,
+        shared,
+    }))
+}
+
+/// 读取 CPAL 0.18 音频设备的人类可读名称；描述不可用时退回 `Display` 名称。
+fn audio_device_name(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|desc| desc.name().to_string())
+        .unwrap_or_else(|_| device.to_string())
+}
+
+/// 列出可用音频输入设备名称（去重、保持枚举顺序）。
+pub fn list_audio_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    let Ok(devices) = host.input_devices() else {
+        return names;
+    };
+    for device in devices {
+        let name = audio_device_name(&device);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// 创建默认输出设备的 WASAPI 环回采集器（与 RustDesk 默认采集系统声音一致）。
@@ -95,48 +190,44 @@ pub fn create_system_audio_capture() -> Result<Box<dyn AudioCapture>, PlatformEr
     let supported = device
         .default_output_config()
         .map_err(|e| api_err("获取默认音频输出格式失败", e))?;
-    let format = AudioFormatInfo::new(supported.sample_rate(), supported.channels());
-    if format.sample_rate == 0 || format.channels == 0 {
-        return Err(PlatformError::Api("音频输出设备返回了无效格式".to_string()));
-    }
-    let config = supported.config();
-    let sample_format = supported.sample_format();
-    let shared = Arc::new((
-        Mutex::new(CaptureQueue {
-            chunks: VecDeque::new(),
-            dropped: 0,
-        }),
-        Condvar::new(),
-    ));
     // 在 Windows 上，对输出设备调用 build_input_stream 会透明启用 WASAPI 环回模式。
-    let stream = match sample_format {
-        SampleFormat::F32 => build_capture_stream::<f32>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I16 => build_capture_stream::<i16>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U16 => build_capture_stream::<u16>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I32 => build_capture_stream::<i32>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U32 => build_capture_stream::<u32>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I8 => build_capture_stream::<i8>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U8 => build_capture_stream::<u8>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I64 => build_capture_stream::<i64>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U64 => build_capture_stream::<u64>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::F64 => build_capture_stream::<f64>(&device, config, Arc::clone(&shared))?,
-        _ => {
-            return Err(PlatformError::Unsupported("音频采集采样格式"));
+    create_capture_from_supported(device, supported, "系统音频环回采集")
+}
+
+/// 参照 RustDesk 的 `audio-input` 选项创建音频采集器。
+///
+/// 空名称采集默认输出设备的系统声音环回；非空名称按设备名匹配输入设备
+/// （麦克风等），未找到时回退默认输入设备。
+pub fn create_audio_capture_for(input: &str) -> Result<Box<dyn AudioCapture>, PlatformError> {
+    if input.is_empty() {
+        return create_system_audio_capture();
+    }
+    let host = cpal::default_host();
+    let mut matched = None;
+    if let Ok(devices) = host.input_devices() {
+        for device in devices {
+            if audio_device_name(&device) == input {
+                matched = Some(device);
+                break;
+            }
+        }
+    }
+    let device = match matched {
+        Some(device) => device,
+        None => {
+            log::warn!("未找到音频输入设备「{input}」，回退默认输入设备");
+            host.default_input_device().ok_or_else(|| {
+                PlatformError::Api(format!(
+                    "未找到音频输入设备「{input}」，且未检测到可用的音频输入设备"
+                ))
+            })?
         }
     };
-    stream
-        .play()
-        .map_err(|e| api_err("启动系统音频环回采集失败", e))?;
-    log::info!(
-        "系统音频环回采集已启动: {} Hz / {} 声道",
-        format.sample_rate,
-        format.channels
-    );
-    Ok(Box::new(WindowsAudioCapture {
-        _stream: stream,
-        format,
-        shared,
-    }))
+    log::info!("使用音频输入设备: {}", audio_device_name(&device));
+    let supported = device
+        .default_input_config()
+        .map_err(|e| api_err("获取音频输入设备格式失败", e))?;
+    create_capture_from_supported(device, supported, "音频输入采集")
 }
 
 struct OutputQueue {

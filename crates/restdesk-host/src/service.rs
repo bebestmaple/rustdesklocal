@@ -15,7 +15,7 @@ use restdesk_platform::{
     AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
     ScreenCaptureOptions, ScreenSource, create_clipboard, create_input_sink, create_privacy_shield,
     create_screen_source, create_screen_source_for, create_screen_source_for_with_options,
-    create_screen_source_with_options, create_system_audio_capture, list_displays,
+    create_screen_source_with_options, list_displays,
 };
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
@@ -98,6 +98,15 @@ pub trait HostBackend: Send + Sync {
     /// 为一次会话创建系统音频采集器（返回设备的原生采样率与声道数）。
     fn create_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
         Err(PlatformError::Unsupported("系统音频采集"))
+    }
+
+    /// 按音频输入设备名称创建采集器；空名称表示系统声音环回（默认实现忽略名称）。
+    fn create_audio_capture_for(
+        &self,
+        input: &str,
+    ) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        let _ = input;
+        self.create_audio_capture()
     }
 
     /// 为一次会话创建“全部显示器”合并采集源（按虚拟桌面坐标拼接）。
@@ -183,7 +192,14 @@ impl HostBackend for SystemBackend {
     }
 
     fn create_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
-        create_system_audio_capture()
+        restdesk_platform::create_audio_capture_for("")
+    }
+
+    fn create_audio_capture_for(
+        &self,
+        input: &str,
+    ) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        restdesk_platform::create_audio_capture_for(input)
     }
 }
 
@@ -238,6 +254,8 @@ pub struct HostConfig {
     pub dxgi_capture: bool,
     /// 是否启用自适应码率（对应 RustDesk 的 `enable-abr` 选项，默认开启）
     pub adaptive_bitrate: bool,
+    /// 被控端音频输入设备名称（空表示系统声音环回，非空为输入设备名，对应 RustDesk 的 `audio-input`）
+    pub audio_input: String,
     /// 初始访问密码（沿用旧字段名：作为永久密码；为空表示未设置永久密码）
     pub password: String,
     /// 一次性密码长度（6/8/10）
@@ -277,6 +295,7 @@ impl HostConfig {
             quality: DEFAULT_QUALITY,
             dxgi_capture: true,
             adaptive_bitrate: true,
+            audio_input: String::new(),
             password: String::new(),
             one_time_password_len: 6,
             verification: VerificationMethod::Both,
@@ -554,6 +573,8 @@ pub struct HostState {
     dxgi_capture: AtomicBool,
     /// 是否启用自适应码率（视频 QoS 的 ABR 开关）
     adaptive_bitrate: AtomicBool,
+    /// 音频输入设备名称（空表示系统声音环回；音频线程轮询并在变化时重建采集）
+    audio_input: RwLock<String>,
     active: Mutex<Option<ActiveClient>>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_approval_token: AtomicU64,
@@ -611,6 +632,7 @@ impl HostState {
             quality: AtomicU8::new(quality.clamp(10, 95)),
             dxgi_capture: AtomicBool::new(true),
             adaptive_bitrate: AtomicBool::new(true),
+            audio_input: RwLock::new(String::new()),
             active: Mutex::new(None),
             pending_approval: Mutex::new(None),
             next_approval_token: AtomicU64::new(1),
@@ -1120,6 +1142,22 @@ impl HostState {
         self.adaptive_bitrate.store(enabled, Ordering::Relaxed);
     }
 
+    /// 当前音频输入设备名称（空字符串表示系统声音环回）。
+    pub fn audio_input(&self) -> String {
+        self.audio_input
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 设置音频输入设备；音频线程检测到变化后会释放旧采集器并按新设备重建。
+    pub fn set_audio_input(&self, input: &str) {
+        let mut guard = self.audio_input.write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_str() != input {
+            *guard = input.to_string();
+        }
+    }
+
     /// 实际监听的控制端口。
     pub fn control_port(&self) -> u16 {
         self.control_port.load(Ordering::Relaxed)
@@ -1259,6 +1297,7 @@ impl HostService {
         state.set_control_port(local_addr.port());
         state.set_dxgi_capture(config.dxgi_capture);
         state.set_adaptive_bitrate(config.adaptive_bitrate);
+        state.set_audio_input(&config.audio_input);
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);
         state.set_trusted_clients(config.trusted_clients.clone());
@@ -1910,5 +1949,17 @@ mod tests {
         cfg.adaptive_bitrate = false;
         let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
         assert!(!svc.state().adaptive_bitrate());
+    }
+
+    #[test]
+    fn 被控端启动时应用音频输入设备并可热更新() {
+        let cfg = HostConfig::new("123456789", "PC", 0);
+        assert!(cfg.audio_input.is_empty(), "默认应采集系统声音环回");
+        let mut cfg = cfg;
+        cfg.audio_input = "测试麦克风".to_string();
+        let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
+        assert_eq!(svc.state().audio_input(), "测试麦克风");
+        svc.state().set_audio_input("");
+        assert!(svc.state().audio_input().is_empty());
     }
 }

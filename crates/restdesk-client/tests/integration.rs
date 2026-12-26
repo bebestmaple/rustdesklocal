@@ -1933,6 +1933,35 @@ fn 远程音频采集发送与开关和权限控制() {
         "重新授予音频权限后应恢复音频帧"
     );
 
+    // 默认采集系统声音；被控端设置音频输入设备后应重建采集并重新下发音频格式
+    assert!(
+        backend.audio_inputs().iter().all(|name| name.is_empty()),
+        "默认音频输入应为空（系统声音环回）: {:?}",
+        backend.audio_inputs()
+    );
+    state.set_audio_input("测试麦克风");
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientEvent::AudioFormat { .. })
+        })
+        .is_some(),
+        "切换音频输入设备后应重新收到音频格式"
+    );
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientEvent::AudioFrame(data) if !data.is_empty())
+        })
+        .is_some(),
+        "切换音频输入设备后应继续收到音频帧"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            backend.audio_inputs().last().map(String::as_str) == Some("测试麦克风")
+        }),
+        "音频线程应按新设备名重建采集: {:?}",
+        backend.audio_inputs()
+    );
+
     session.close();
     wait_until(Duration::from_secs(4), || !state.is_busy());
     host.stop();

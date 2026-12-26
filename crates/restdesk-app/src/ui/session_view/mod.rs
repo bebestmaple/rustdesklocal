@@ -806,6 +806,13 @@ impl SessionView {
         }
     }
 
+    /// 传出会话连接成功后按配置自动开始本地录制；被控端未授予录制权限时静默跳过。
+    pub fn auto_start_recording(&mut self) {
+        if !self.recording && self.recording_allowed {
+            self.toggle_recording();
+        }
+    }
+
     /// 切换会话录制：开始前需被控端授予录制权限，录像保存在本机默认录像目录。
     pub(super) fn toggle_recording(&mut self) {
         if self.recording {

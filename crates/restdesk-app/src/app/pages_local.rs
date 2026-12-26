@@ -61,6 +61,11 @@ impl RustDeskLocalApp {
                             .corner_radius(CornerRadius::same(8)),
                     );
                     if resp.clicked() {
+                        // 进入设置页时重新枚举音频输入设备，反映热插拔变化
+                        if tab == Tab::Settings && self.tab != Tab::Settings {
+                            self.audio_input_devices =
+                                restdesk_platform::list_audio_input_devices();
+                        }
                         self.tab = tab;
                     }
                 }

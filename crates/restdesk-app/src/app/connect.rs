@@ -17,12 +17,16 @@ impl RustDeskLocalApp {
                     info.device_id
                 );
                 self.switch_connecting = None;
-                self.session = Some(SessionView::new(
+                let mut view = SessionView::new(
                     session,
                     ctx,
                     self.cfg.keyboard_mode,
                     self.cfg.privacy_lock_input,
-                ));
+                );
+                if self.cfg.auto_record_outgoing {
+                    view.auto_start_recording();
+                }
+                self.session = Some(view);
                 self.push_toast("已切换控制端", false);
             }
             Ok(Err(e)) => {
@@ -110,12 +114,16 @@ impl RustDeskLocalApp {
                 }
                 self.connecting = None;
                 self.connect_dialog = None;
-                self.session = Some(SessionView::new(
+                let mut view = SessionView::new(
                     session,
                     ctx,
                     self.cfg.keyboard_mode,
                     self.cfg.privacy_lock_input,
-                ));
+                );
+                if self.cfg.auto_record_outgoing {
+                    view.auto_start_recording();
+                }
+                self.session = Some(view);
             }
             Ok(Err(e)) => {
                 log::warn!("连接失败: {e}");

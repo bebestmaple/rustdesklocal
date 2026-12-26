@@ -31,8 +31,9 @@ use std::fmt;
 
 pub use audio::{
     AudioCapture, AudioFormatInfo, AudioSink, LinearResampler, MemoryAudioSink,
-    SyntheticAudioCapture, create_default_audio_sink, create_system_audio_capture,
-    is_supported_audio_channels, rechannel, select_opus_sample_rate,
+    SyntheticAudioCapture, create_audio_capture_for, create_default_audio_sink,
+    create_system_audio_capture, is_supported_audio_channels, list_audio_input_devices, rechannel,
+    select_opus_sample_rate,
 };
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};

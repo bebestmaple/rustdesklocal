@@ -1,7 +1,8 @@
-//! 远程音频公共能力：格式协商、流式重采样、声道转换，以及系统音频采集/输出抽象。
+//! 远程音频公共能力：格式协商、流式重采样、声道转换，以及音频采集/输出抽象。
 //!
 //! 参照 RustDesk 的音频链路：
-//! - Windows 默认采集系统声音（WASAPI 环回），不使用麦克风；
+//! - Windows 默认采集默认输出设备的 WASAPI 系统声音环回；
+//! - 可选音频输入设备（麦克风等）时按名称切换为对应输入设备，空名称保持系统声音环回；
 //! - 编码采样率映射到 Opus 支持的 8/12/16/24/48 kHz，声道固定为单声道或立体声；
 //! - 每 10ms 一帧（`AUDIO_PACKETS_PER_SECOND = 100`），保证低延迟。
 //!
@@ -370,19 +371,53 @@ pub fn create_default_audio_sink() -> Result<Box<dyn AudioSink>, PlatformError> 
 
 /// 创建系统声音采集器（Windows 使用 WASAPI 环回）。
 pub fn create_system_audio_capture() -> Result<Box<dyn AudioCapture>, PlatformError> {
+    create_audio_capture_for("")
+}
+
+/// 列出可用音频输入设备名称（如麦克风）；Windows 使用 CPAL 枚举，其它平台返回空列表。
+///
+/// 参照 RustDesk 的音频输入设备设置：界面在列表前追加「系统声音」选项，
+/// 选择「系统声音」对应空字符串（默认输出设备的环回采集）。
+pub fn list_audio_input_devices() -> Vec<String> {
     #[cfg(windows)]
     {
-        crate::windows_audio::create_system_audio_capture()
+        crate::windows_audio::list_audio_input_devices()
     }
     #[cfg(not(windows))]
     {
-        Err(PlatformError::Unsupported("系统音频采集"))
+        Vec::new()
+    }
+}
+
+/// 按音频输入设备名称创建采集器。
+///
+/// - `input` 为空：沿用 RustDesk 的做法，采集默认输出设备的系统声音环回；
+/// - `input` 非空：按名称匹配输入设备（麦克风等）并采集其默认输入格式；
+///   未找到时回退默认输入设备（与 RustDesk 一致）。
+pub fn create_audio_capture_for(input: &str) -> Result<Box<dyn AudioCapture>, PlatformError> {
+    #[cfg(windows)]
+    {
+        crate::windows_audio::create_audio_capture_for(input)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = input;
+        Err(PlatformError::Unsupported("音频采集"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 音频输入设备列表无空项且不重复() {
+        let devices = list_audio_input_devices();
+        for (i, name) in devices.iter().enumerate() {
+            assert!(!name.is_empty(), "输入设备名称不应为空");
+            assert!(!devices[..i].contains(name), "输入设备名称不应重复: {name}");
+        }
+    }
 
     #[test]
     fn 采样率映射遵循_opus_档位() {

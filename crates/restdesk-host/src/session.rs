@@ -602,10 +602,18 @@ pub fn handle_connection(
         let stop = Arc::clone(&stop);
         let permissions = Arc::clone(&permissions_handle);
         let controller_audio_on = Arc::clone(&controller_audio_on);
+        let audio_state = Arc::clone(&state);
         match thread::Builder::new()
             .name("restdesk-host-audio".to_string())
             .spawn(move || {
-                audio_loop(backend, writer, stop, permissions, controller_audio_on);
+                audio_loop(
+                    backend,
+                    writer,
+                    stop,
+                    permissions,
+                    controller_audio_on,
+                    audio_state,
+                );
             }) {
             Ok(handle) => Some(handle),
             Err(e) => {

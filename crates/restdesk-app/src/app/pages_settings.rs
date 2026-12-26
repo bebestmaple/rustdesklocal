@@ -53,6 +53,38 @@ impl RustDeskLocalApp {
                         });
                         ui.end_row();
 
+                        ui.label("音频输入");
+                        ui.horizontal(|ui| {
+                            let devices = self.audio_input_devices.clone();
+                            let selected_text = if self.settings_audio_input.is_empty() {
+                                "系统声音".to_string()
+                            } else {
+                                self.settings_audio_input.clone()
+                            };
+                            egui::ComboBox::from_id_salt("restdesk-settings-audio-input")
+                                .selected_text(selected_text)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.settings_audio_input,
+                                        String::new(),
+                                        "系统声音",
+                                    );
+                                    for name in &devices {
+                                        ui.selectable_value(
+                                            &mut self.settings_audio_input,
+                                            name.clone(),
+                                            name,
+                                        );
+                                    }
+                                });
+                            theme::help_icon(
+                                ui,
+                                "系统声音采集输出设备环回；选择输入设备则采集麦克风。保存后立即重启音频采集，对当前与后续会话生效。",
+                            );
+                        });
+                        ui.end_row();
+
                         ui.label("传输加密");
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut self.settings_encryption, EncryptionMode::Off, "关闭（明文）");
@@ -103,6 +135,21 @@ impl RustDeskLocalApp {
                         );
                     }
                 });
+            });
+
+            // ---- 录制（参照 RustDesk 的自动录制传出会话） ----
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("录制").strong().size(15.0));
+                    theme::help_icon(
+                        ui,
+                        "传出会话连接成功后自动开始录制到本机录像目录；被控端未授予“会话录制”权限时不录制。",
+                    );
+                });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.settings_auto_record_outgoing, "自动录制传出会话");
             });
 
             // ---- 自动更新（参照 RustDesk 的自动更新） ----

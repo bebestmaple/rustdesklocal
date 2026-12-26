@@ -216,6 +216,13 @@ impl HostBackend for ServiceBackend {
         SystemBackend.create_audio_capture()
     }
 
+    fn create_audio_capture_for(
+        &self,
+        input: &str,
+    ) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        SystemBackend.create_audio_capture_for(input)
+    }
+
     fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {
         match action {
             SystemActionKind::CtrlAltDel => request_service_sas(&self.token),
