@@ -4,6 +4,7 @@ members = [
     "crates/restdesk-protocol",
     "crates/restdesk-transport",
     "crates/restdesk-platform",
+    "crates/restdesk-recording",
     "crates/restdesk-host",
     "crates/restdesk-client",
     "crates/restdesk-app",
@@ -21,6 +22,7 @@ description = "RustDeskLocal：仅供本地局域网使用的远程桌面工具"
 restdesk-protocol = { path = "crates/restdesk-protocol" }
 restdesk-transport = { path = "crates/restdesk-transport" }
 restdesk-platform = { path = "crates/restdesk-platform" }
+restdesk-recording = { path = "crates/restdesk-recording" }
 restdesk-host = { path = "crates/restdesk-host" }
 restdesk-client = { path = "crates/restdesk-client" }
 

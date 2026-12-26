@@ -261,6 +261,27 @@ fn 录像文件名遵循_rustdesk_命名并清理非法字符() {
         all,
         "outgoing_123 456_20261226123456789_display_all_mjpeg.avi"
     );
+    // 被控端自动录制传入会话使用 incoming_ 前缀（对应 RustDesk 服务端录制）
+    let incoming = recording_file_name_for(
+        RecordingDirection::Incoming,
+        "123456789",
+        1,
+        "20261226123456789",
+    );
+    assert_eq!(
+        incoming,
+        "incoming_123456789_20261226123456789_display1_mjpeg.avi"
+    );
+    let incoming_all = recording_file_name_for(
+        RecordingDirection::Incoming,
+        "12/34",
+        ALL_DISPLAYS_INDEX,
+        "20261226123456789",
+    );
+    assert_eq!(
+        incoming_all,
+        "incoming_12_34_20261226123456789_display_all_mjpeg.avi"
+    );
     assert_eq!(numbered_file_name("a.avi", 0), "a.avi");
     assert_eq!(numbered_file_name("a.avi", 2), "a_2.avi");
     assert!(!sanitize_filename_component("a\nb\tc").contains('\n'));
@@ -295,13 +316,21 @@ fn 后台录制在切换显示器分辨率及时间戳回退时拆分文件() {
     let tmp = TempDir::new("rotate");
     let switch = RecorderSwitch::new();
     switch
-        .start(tmp.0.clone(), "123456789".to_string())
+        .start(
+            tmp.0.clone(),
+            "123456789".to_string(),
+            RecordingDirection::Outgoing,
+        )
         .unwrap();
     assert!(switch.is_recording());
     // 重复开始应被拒绝
     assert!(
         switch
-            .start(tmp.0.clone(), "123456789".to_string())
+            .start(
+                tmp.0.clone(),
+                "123456789".to_string(),
+                RecordingDirection::Outgoing
+            )
             .is_err()
     );
 
@@ -362,7 +391,13 @@ fn 后台录制在切换显示器分辨率及时间戳回退时拆分文件() {
 fn 开始后未收到画面就停止不会留下空文件() {
     let tmp = TempDir::new("empty");
     let switch = RecorderSwitch::new();
-    switch.start(tmp.0.clone(), "999".to_string()).unwrap();
+    switch
+        .start(
+            tmp.0.clone(),
+            "999".to_string(),
+            RecordingDirection::Outgoing,
+        )
+        .unwrap();
     let summary = switch.stop().unwrap();
     assert!(summary.files.is_empty());
     assert_eq!(summary.frames, 0);
@@ -378,7 +413,41 @@ fn 不可写的录像目录在开始时返回错误() {
     let file = tmp.0.join("not-a-dir");
     std::fs::write(&file, b"x").unwrap();
     let switch = RecorderSwitch::new();
-    let err = switch.start(file, "1".to_string()).unwrap_err();
+    let err = switch
+        .start(file, "1".to_string(), RecordingDirection::Outgoing)
+        .unwrap_err();
     assert!(err.contains("创建录像目录失败"));
     assert!(!switch.is_recording());
+}
+
+#[test]
+fn 被控端传入方向录制写出_incoming_前缀文件并可使用原始帧写入() {
+    let tmp = TempDir::new("incoming");
+    let switch = RecorderSwitch::new();
+    switch
+        .start(
+            tmp.0.clone(),
+            "123456789".to_string(),
+            RecordingDirection::Incoming,
+        )
+        .unwrap();
+    // 推流线程使用原始 JPEG 字节投递，无需构造 OwnedVideoFrame
+    let frame = jpeg(12, 5);
+    switch.write_frame_data(0, 80, 60, 2, &frame);
+    switch.write_frame_data(33, 80, 60, 2, &frame);
+    let summary = switch.stop().unwrap();
+    assert_eq!(summary.frames, 2);
+    assert_eq!(summary.files.len(), 1);
+    assert!(summary.errors.is_empty());
+    let name = summary.files[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(name.starts_with("incoming_123456789_"), "文件名: {name}");
+    assert!(name.contains("_display2_"), "文件名: {name}");
+    assert!(name.ends_with("_mjpeg.avi"), "文件名: {name}");
+    let bytes = std::fs::read(&summary.files[0]).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"AVI ");
 }

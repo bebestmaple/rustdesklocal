@@ -137,7 +137,7 @@ impl RustDeskLocalApp {
                 });
             });
 
-            // ---- 录制（参照 RustDesk 的自动录制传出会话） ----
+            // ---- 录制（参照 RustDesk 的自动录制传入/传出会话） ----
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -145,10 +145,11 @@ impl RustDeskLocalApp {
                     ui.label(RichText::new("录制").strong().size(15.0));
                     theme::help_icon(
                         ui,
-                        "传出会话连接成功后自动开始录制到本机录像目录；被控端未授予“会话录制”权限时不录制。",
+                        "传入会话由被控端录制到其本机录像目录；传出会话在连接成功后录制到本机，受被控端“会话录制”权限约束。",
                     );
                 });
                 ui.add_space(6.0);
+                ui.checkbox(&mut self.settings_auto_record_incoming, "自动录制传入会话");
                 ui.checkbox(&mut self.settings_auto_record_outgoing, "自动录制传出会话");
             });
 

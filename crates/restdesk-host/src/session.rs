@@ -39,6 +39,7 @@ use restdesk_protocol::message::{
     encode_image_payload, encode_json, encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
+use restdesk_recording::{RecorderSwitch, RecordingDirection};
 use restdesk_transport::Conn;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -135,6 +136,8 @@ impl StreamControl {
 struct ScreenSlot {
     screen: Box<dyn ScreenSource>,
     generation: u64,
+    /// 当前采集源对应的显示器编号（全部显示器合并视图为 [`ALL_DISPLAYS_INDEX`]）
+    display_index: u32,
 }
 
 /// 远端剪贴板文件批次表（按批次号保存可供下载的本地绝对路径）。
@@ -549,9 +552,32 @@ pub fn handle_connection(
     let stop = Arc::new(AtomicBool::new(false));
 
     // ---- 7. 启动推流线程、剪贴板线程与隐私屏监视线程 ----
+    // 被控端自动录制传入会话（对应 RustDesk 的 allow-auto-record-incoming）：
+    // 由被控端本机设置决定，不依赖主控端录制权限，录像写入被控端录像目录。
+    let incoming_recorder: Option<Arc<RecorderSwitch>> = if state.auto_record_incoming() {
+        let switch = Arc::new(RecorderSwitch::new());
+        let dir = state.recording_dir();
+        match switch.start(
+            dir.clone(),
+            state.device_id.clone(),
+            RecordingDirection::Incoming,
+        ) {
+            Ok(()) => {
+                log::info!("自动录制传入会话到 {}", dir.display());
+                Some(switch)
+            }
+            Err(e) => {
+                log::warn!("启动传入会话录制失败（{}）: {e}", dir.display());
+                None
+            }
+        }
+    } else {
+        None
+    };
     let screen_slot = Arc::new(Mutex::new(ScreenSlot {
         screen,
         generation: 0,
+        display_index,
     }));
     let producer = {
         let writer = Arc::clone(&writer);
@@ -560,10 +586,19 @@ pub fn handle_connection(
         let screen_slot = Arc::clone(&screen_slot);
         let client_info = client_info.clone();
         let qos = Arc::clone(&qos);
+        let recorder = incoming_recorder.clone();
         thread::Builder::new()
             .name("restdesk-host-stream".to_string())
             .spawn(move || {
-                stream_loop(&screen_slot, &writer, &ctl, &qos, &stop, &client_info);
+                stream_loop(
+                    &screen_slot,
+                    &writer,
+                    &ctl,
+                    &qos,
+                    &stop,
+                    &client_info,
+                    recorder.as_deref(),
+                );
             })
     };
     let clip_thread = {
@@ -1011,6 +1046,7 @@ pub fn handle_connection(
                                         let mut slot = lock_mutex(&screen_slot);
                                         slot.screen = Box::new(merged);
                                         slot.generation = slot.generation.wrapping_add(1);
+                                        slot.display_index = ALL_DISPLAYS_INDEX;
                                     }
                                     input_sink.set_viewport(
                                         info.origin_x,
@@ -1056,6 +1092,7 @@ pub fn handle_connection(
                                                 let mut slot = lock_mutex(&screen_slot);
                                                 slot.screen = new_screen;
                                                 slot.generation = slot.generation.wrapping_add(1);
+                                                slot.display_index = info.index;
                                             }
                                             let info = DisplayInfo {
                                                 width: w,
@@ -1326,6 +1363,19 @@ pub fn handle_connection(
     conn.shutdown();
     if let Ok(h) = producer {
         let _ = h.join();
+    }
+    // 推流线程已退出，收尾传入会话录制（写出索引并关闭文件）
+    if let Some(recorder) = incoming_recorder {
+        match recorder.stop() {
+            Ok(summary) => log::info!(
+                "传入会话录制结束：{} 帧，{} 个文件，耗时 {} ms，错误 {} 个",
+                summary.frames,
+                summary.files.len(),
+                summary.duration_ms,
+                summary.errors.len()
+            ),
+            Err(e) => log::warn!("传入会话录制收尾失败: {e}"),
+        }
     }
     if let Ok(h) = clip_thread {
         let _ = h.join();
@@ -1802,6 +1852,7 @@ fn stream_loop(
     qos: &Mutex<QosRuntime>,
     stop: &AtomicBool,
     client: &ActiveClient,
+    recorder: Option<&RecorderSwitch>,
 ) {
     let mut frame = ScreenFrame::default();
     let mut jpeg: Vec<u8> = Vec::with_capacity(512 * 1024);
@@ -1897,9 +1948,11 @@ fn stream_loop(
         // 1. 采集（持有插槽锁只做采集，切换显示器时整体替换采集源）
         let mut capture_err: Option<String> = None;
         let slot_gen;
+        let slot_display;
         {
             let mut guard = lock_mutex(slot);
             slot_gen = guard.generation;
+            slot_display = guard.display_index;
             if let Err(e) = guard.screen.capture(&mut frame) {
                 capture_err = Some(e.to_string());
             }
@@ -1950,9 +2003,12 @@ fn stream_loop(
             }
         };
 
-        // 4. 组装并发送视频帧
-        seq = seq.wrapping_add(1);
+        // 4. 组装并发送视频帧（开启传入会话自动录制时先写入本机录像，与 RustDesk 一致在发送前落盘）
         let ts_ms = start.elapsed().as_millis() as u32;
+        if let Some(rec) = recorder {
+            rec.write_frame_data(ts_ms, enc_w, enc_h, slot_display, &jpeg);
+        }
+        seq = seq.wrapping_add(1);
         let payload = encode_video_payload(seq, ts_ms, enc_w, enc_h, &jpeg);
         if let Err(e) = write_locked(writer, FrameKind::VideoFrame, &payload) {
             log::info!("推流写入失败（主控端已断开）: {e}");

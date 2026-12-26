@@ -129,6 +129,24 @@ pub fn service_receive_dir() -> std::path::PathBuf {
     base.join("Downloads").join("RustDeskLocal")
 }
 
+/// 后台服务模式下的默认录像目录。
+///
+/// 与 RustDesk 服务端录制一致，SYSTEM 账户下把录像写到安装数据目录
+/// `ProgramData\RustDeskLocal\recording`，避免落到 SYSTEM 的私有用户目录。
+pub fn service_recording_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            let drive = std::env::var_os("SystemDrive")
+                .map(std::path::PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\"));
+            drive.join("ProgramData")
+        });
+    base.join("RustDeskLocal").join("recording")
+}
+
 /// 让当前进程感知高 DPI（每个显示器独立缩放）。
 ///
 /// 必须在创建任何窗口、获取屏幕尺寸之前调用。重复调用是安全的。
@@ -182,6 +200,21 @@ mod tests {
             Some("RustDeskLocal")
         );
         assert!(dir.is_absolute(), "接收目录应为绝对路径: {dir:?}");
+    }
+
+    #[test]
+    fn 服务模式录像目录位于_programdata_下() {
+        let dir = service_recording_dir();
+        if cfg!(windows) {
+            assert!(dir.is_absolute(), "服务录像目录应为绝对路径: {dir:?}");
+            assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("recording"));
+            assert_eq!(
+                dir.parent()
+                    .and_then(|s| s.file_name())
+                    .and_then(|s| s.to_str()),
+                Some("RustDeskLocal")
+            );
+        }
     }
 
     #[test]

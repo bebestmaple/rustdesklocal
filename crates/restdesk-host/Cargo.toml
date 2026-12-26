@@ -9,6 +9,7 @@ description = "RustDeskLocal 被控端：TCP 会话监听、挑战响应认证�
 restdesk-protocol.workspace = true
 restdesk-transport.workspace = true
 restdesk-platform.workspace = true
+restdesk-recording.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

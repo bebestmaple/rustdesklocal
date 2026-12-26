@@ -2290,6 +2290,106 @@ fn 断开会话时自动收尾正在进行的录像() {
     host.stop();
 }
 
+/// 启动测试被控端并指定传入会话自动录制目录（开启/关闭由调用方配置）。
+fn start_test_host_with_recording_dir(
+    backend: &TestBackend,
+    password: &str,
+    auto_record_incoming: bool,
+    recording_dir: PathBuf,
+) -> (HostService, Arc<HostState>, std::net::SocketAddr) {
+    let mut cfg = HostConfig::new("123456789", "TEST-HOST", 0);
+    cfg.password = password.to_string();
+    cfg.fps = 25;
+    cfg.quality = 80;
+    cfg.receive_dir = std::env::temp_dir().join(format!("restdesk-it-recv-{}", std::process::id()));
+    cfg.auto_record_incoming = auto_record_incoming;
+    cfg.recording_dir = recording_dir;
+    let backend_arc: Arc<dyn HostBackend> = Arc::new(backend.clone());
+    let host = HostService::start(cfg, backend_arc).expect("启动被控端失败");
+    let addr = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        host.local_addr().port(),
+    );
+    let state = host.state();
+    (host, state, addr)
+}
+
+#[test]
+fn 被控端开启传入会话自动录制时写入_incoming_录像且不依赖主控端录制() {
+    let backend = TestBackend::new(64, 48);
+    let tmp = TempDir::new("host-incoming-rec");
+    let dir = tmp.path().join("rec");
+    let (mut host, state, addr) =
+        start_test_host_with_recording_dir(&backend, "880016", true, dir.clone());
+    assert!(state.auto_record_incoming());
+    assert_eq!(state.recording_dir(), dir);
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::Recording, false);
+    state.set_default_permissions(perms);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880016", "普通主控端")).unwrap();
+    assert!(
+        !session.permissions().recording,
+        "主控端录制权限关闭不影响被控端本机录制"
+    );
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| matches!(
+            ev,
+            ClientEvent::Frame(_)
+        ))
+        .is_some(),
+        "应收到视频帧"
+    );
+    session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "会话收尾后应释放占位"
+    );
+    let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "avi"))
+        .collect();
+    assert_eq!(files.len(), 1, "应生成一个传入会话录像文件");
+    let name = files[0].file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("incoming_123456789_"), "文件名: {name}");
+    assert!(name.contains("_display0_"), "文件名: {name}");
+    assert!(name.ends_with("_mjpeg.avi"), "文件名: {name}");
+    let bytes = std::fs::read(&files[0]).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"AVI ");
+    assert!(
+        bytes.windows(4).any(|w| w == b"idx1"),
+        "收尾应写入 idx1 索引"
+    );
+    assert!(bytes.windows(4).any(|w| w == b"00dc"), "应包含 JPEG 数据块");
+    host.stop();
+}
+
+#[test]
+fn 被控端默认关闭传入会话自动录制时不产生录像() {
+    let backend = TestBackend::new(64, 48);
+    let tmp = TempDir::new("host-incoming-off");
+    let dir = tmp.path().join("rec");
+    let (mut host, state, addr) =
+        start_test_host_with_recording_dir(&backend, "880017", false, dir.clone());
+    assert!(!state.auto_record_incoming());
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880017", "普通主控端")).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(5), |ev| matches!(
+            ev,
+            ClientEvent::Frame(_)
+        ))
+        .is_some(),
+        "应收到视频帧"
+    );
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    assert!(!dir.exists(), "默认关闭时不应创建录像目录");
+    host.stop();
+}
+
 #[test]
 fn 被控端未授予录制权限时拒绝开始录制() {
     let backend = TestBackend::new(64, 48);

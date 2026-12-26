@@ -21,7 +21,7 @@ use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 
-use crate::recording::{RecorderSwitch, RecordingSummary};
+use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
     Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, DirOp, DirRequest, DirResponse,
@@ -1025,7 +1025,11 @@ impl ClientSession {
         if !self.permissions.recording {
             return Err("被控端未授予会话录制权限".to_string());
         }
-        self.recorder.start(dir.into(), self.info.device_id.clone())
+        self.recorder.start(
+            dir.into(),
+            self.info.device_id.clone(),
+            RecordingDirection::Outgoing,
+        )
     }
 
     /// 停止会话录制并等待后台写线程收尾，返回本次录像汇总。

@@ -83,6 +83,9 @@ pub struct AppConfig {
     /// 传出会话（本机控制其它电脑）连接成功后自动录制到本机（参照 RustDesk 的自动录制传出会话）
     #[serde(default)]
     pub auto_record_outgoing: bool,
+    /// 传入会话（本机被控）自动录制到被控端本机录像目录（参照 RustDesk 的自动录制传入会话）
+    #[serde(default)]
+    pub auto_record_incoming: bool,
     /// 被控端传输加密设置（关闭 / 优先 / 强制，默认优先）
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
@@ -147,6 +150,7 @@ impl Default for AppConfig {
             adaptive_bitrate: true,
             audio_input: String::new(),
             auto_record_outgoing: false,
+            auto_record_incoming: false,
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             keyboard_mode: KeyboardMode::Translate,
@@ -576,6 +580,7 @@ mod tests {
         cfg.ip_blacklist = vec!["192.168.1.99".into()];
         cfg.audio_input = " 麦克风 (测试设备) ".into();
         cfg.auto_record_outgoing = true;
+        cfg.auto_record_incoming = true;
         cfg.save(&path).unwrap();
         // 落盘文件不得出现明文永久密码
         let disk = fs::read_to_string(&path).unwrap();
@@ -768,6 +773,7 @@ mod tests {
         // 新增的音频输入与自动录制字段使用安全默认值
         assert!(cfg.audio_input.is_empty());
         assert!(!cfg.auto_record_outgoing);
+        assert!(!cfg.auto_record_incoming);
     }
 
     #[test]

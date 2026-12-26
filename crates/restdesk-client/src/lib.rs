@@ -11,7 +11,10 @@ pub mod session;
 
 pub use audio::{AudioPlayback, AudioPlayer};
 pub use port_forward::PortForwardClient;
-pub use recording::{RECORDING_EXTENSION, RecordingSummary, recording_file_name};
+pub use recording::{
+    RECORDING_EXTENSION, RecordingDirection, RecordingSummary, recording_file_name,
+    recording_file_name_for,
+};
 pub use session::{
     ClientEvent, ClientSession, ConnectError, ConnectOptions, DEFAULT_CONNECT_TIMEOUT,
     FILE_CHUNK_SIZE, FileTransferUpdate, HEARTBEAT_TIMEOUT, PING_INTERVAL, TransferDirection,

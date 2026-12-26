@@ -47,7 +47,12 @@ pub fn query_state() -> ServiceState {
 }
 
 /// 根据应用配置构造被控端启动配置（本地模式与后台服务 worker 共用）。
-pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBuf) -> HostConfig {
+pub fn host_config_from_app(
+    cfg: &AppConfig,
+    hostname: &str,
+    receive_dir: PathBuf,
+    recording_dir: PathBuf,
+) -> HostConfig {
     let mut hc = HostConfig::new(
         cfg.device_id.clone(),
         hostname.to_string(),
@@ -58,6 +63,8 @@ pub fn host_config_from_app(cfg: &AppConfig, hostname: &str, receive_dir: PathBu
     hc.dxgi_capture = cfg.dxgi_capture;
     hc.adaptive_bitrate = cfg.adaptive_bitrate;
     hc.audio_input = cfg.audio_input.clone();
+    hc.auto_record_incoming = cfg.auto_record_incoming;
+    hc.recording_dir = recording_dir;
     hc.encryption = cfg.encryption_mode;
     hc.password = cfg.fixed_password.clone();
     hc.totp_secret = cfg.totp_secret.clone();
@@ -79,6 +86,7 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_dxgi_capture(cfg.dxgi_capture);
     st.set_adaptive_bitrate(cfg.adaptive_bitrate);
     st.set_audio_input(&cfg.audio_input);
+    st.set_auto_record_incoming(cfg.auto_record_incoming);
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
     st.set_trusted_clients(cfg.trusted_clients.clone());
@@ -177,9 +185,10 @@ pub fn start_host_with_config(
     cfg: &AppConfig,
     hostname: &str,
     receive_dir: PathBuf,
+    recording_dir: PathBuf,
     backend: std::sync::Arc<dyn restdesk_host::HostBackend>,
 ) -> Result<HostService, String> {
-    let hc = host_config_from_app(cfg, hostname, receive_dir);
+    let hc = host_config_from_app(cfg, hostname, receive_dir, recording_dir);
     HostService::start(hc, backend).map_err(|e| {
         format!(
             "被控端启动失败：无法监听 TCP 端口 {}（{e}）。端口可能已被其它程序占用，可在“设置”中更换端口并重启 RustDeskLocal。",
@@ -193,6 +202,11 @@ pub fn local_receive_dir() -> PathBuf {
     restdesk_platform::system::default_receive_dir()
 }
 
+/// 桌面端本地模式使用的默认录像目录（`Videos\RustDeskLocal`）。
+pub fn local_recording_dir() -> PathBuf {
+    restdesk_platform::system::default_recording_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,17 +215,22 @@ mod tests {
     fn 应用配置映射并热更新_directx_采集开关() {
         let mut cfg = AppConfig::default();
         cfg.device_id = "123456789".into();
-        let mut hc = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
+        let mut hc = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"), PathBuf::from("REC"));
         assert!(hc.dxgi_capture, "默认配置应开启 DirectX 采集");
         assert!(hc.adaptive_bitrate, "默认配置应开启自适应码率");
         assert!(hc.audio_input.is_empty(), "默认应采集系统声音环回");
+        assert!(!hc.auto_record_incoming, "默认不自动录制传入会话");
+        assert_eq!(hc.recording_dir, PathBuf::from("REC"));
         cfg.dxgi_capture = false;
         cfg.adaptive_bitrate = false;
         cfg.audio_input = "测试麦克风".into();
-        let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"));
+        cfg.auto_record_incoming = true;
+        let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"), PathBuf::from("REC"));
         assert!(!hc_off.dxgi_capture);
         assert!(!hc_off.adaptive_bitrate);
         assert_eq!(hc_off.audio_input, "测试麦克风");
+        assert!(hc_off.auto_record_incoming);
+        assert_eq!(hc_off.recording_dir, PathBuf::from("REC"));
 
         // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
         hc.control_port = 0;
@@ -221,12 +240,16 @@ mod tests {
         assert!(!svc.state().dxgi_capture());
         assert!(!svc.state().adaptive_bitrate());
         assert_eq!(svc.state().audio_input(), "测试麦克风");
+        assert!(svc.state().auto_record_incoming());
+        assert_eq!(svc.state().recording_dir(), PathBuf::from("REC"));
         cfg.dxgi_capture = true;
         cfg.adaptive_bitrate = true;
         cfg.audio_input.clear();
+        cfg.auto_record_incoming = false;
         apply_live_settings(&svc.state(), &cfg);
         assert!(svc.state().dxgi_capture());
         assert!(svc.state().adaptive_bitrate());
         assert!(svc.state().audio_input().is_empty());
+        assert!(!svc.state().auto_record_incoming());
     }
 }

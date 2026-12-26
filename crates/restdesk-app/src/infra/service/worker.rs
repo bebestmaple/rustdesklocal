@@ -239,6 +239,7 @@ struct WorkerRuntime {
     cfg: AppConfig,
     hostname: String,
     receive_dir: PathBuf,
+    recording_dir: PathBuf,
     host: Option<HostService>,
     host_error: Option<String>,
     discovery: Option<DiscoveryHandle>,
@@ -254,11 +255,14 @@ impl WorkerRuntime {
         let cfg = AppConfig::load_or_init_scoped(&path, &seed, SecretScope::Machine);
         let receive_dir = restdesk_platform::system::service_receive_dir();
         let _ = fs::create_dir_all(&receive_dir);
+        // 服务模式（LocalSystem）录像写到 ProgramData 下的安装数据目录
+        let recording_dir = restdesk_platform::system::service_recording_dir();
         let mut rt = Self {
             token,
             cfg,
             hostname,
             receive_dir,
+            recording_dir,
             host: None,
             host_error: None,
             discovery: None,
@@ -277,7 +281,13 @@ impl WorkerRuntime {
         let backend = Arc::new(ServiceBackend {
             token: self.token.clone(),
         });
-        match start_host_with_config(&self.cfg, &self.hostname, self.receive_dir.clone(), backend) {
+        match start_host_with_config(
+            &self.cfg,
+            &self.hostname,
+            self.receive_dir.clone(),
+            self.recording_dir.clone(),
+            backend,
+        ) {
             Ok(svc) => {
                 log::info!(
                     "服务模式被控端已启动：监听 0.0.0.0:{}",

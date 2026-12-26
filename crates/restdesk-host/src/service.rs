@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use restdesk_platform::system::default_receive_dir;
+use restdesk_platform::system::{default_receive_dir, default_recording_dir};
 use restdesk_platform::{
     AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
     ScreenCaptureOptions, ScreenSource, create_clipboard, create_input_sink, create_privacy_shield,
@@ -256,6 +256,10 @@ pub struct HostConfig {
     pub adaptive_bitrate: bool,
     /// 被控端音频输入设备名称（空表示系统声音环回，非空为输入设备名，对应 RustDesk 的 `audio-input`）
     pub audio_input: String,
+    /// 是否自动录制传入会话到被控端本机录像目录（对应 RustDesk 的 `allow-auto-record-incoming`）
+    pub auto_record_incoming: bool,
+    /// 传入会话自动录像保存目录（空时使用用户 `Videos\RustDeskLocal`）
+    pub recording_dir: PathBuf,
     /// 初始访问密码（沿用旧字段名：作为永久密码；为空表示未设置永久密码）
     pub password: String,
     /// 一次性密码长度（6/8/10）
@@ -296,6 +300,8 @@ impl HostConfig {
             dxgi_capture: true,
             adaptive_bitrate: true,
             audio_input: String::new(),
+            auto_record_incoming: false,
+            recording_dir: default_recording_dir(),
             password: String::new(),
             one_time_password_len: 6,
             verification: VerificationMethod::Both,
@@ -575,6 +581,10 @@ pub struct HostState {
     adaptive_bitrate: AtomicBool,
     /// 音频输入设备名称（空表示系统声音环回；音频线程轮询并在变化时重建采集）
     audio_input: RwLock<String>,
+    /// 是否自动录制传入会话到本机（打开新会话时读取，对应 RustDesk 服务端录制）
+    auto_record_incoming: AtomicBool,
+    /// 传入会话录像保存目录
+    recording_dir: RwLock<PathBuf>,
     active: Mutex<Option<ActiveClient>>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_approval_token: AtomicU64,
@@ -633,6 +643,8 @@ impl HostState {
             dxgi_capture: AtomicBool::new(true),
             adaptive_bitrate: AtomicBool::new(true),
             audio_input: RwLock::new(String::new()),
+            auto_record_incoming: AtomicBool::new(false),
+            recording_dir: RwLock::new(default_recording_dir()),
             active: Mutex::new(None),
             pending_approval: Mutex::new(None),
             next_approval_token: AtomicU64::new(1),
@@ -1150,6 +1162,37 @@ impl HostState {
             .clone()
     }
 
+    /// 是否自动录制传入会话（对之后打开的会话生效）。
+    pub fn auto_record_incoming(&self) -> bool {
+        self.auto_record_incoming.load(Ordering::Relaxed)
+    }
+
+    /// 设置是否自动录制传入会话。
+    pub fn set_auto_record_incoming(&self, enabled: bool) {
+        self.auto_record_incoming.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 当前传入会话录像目录。
+    pub fn recording_dir(&self) -> PathBuf {
+        self.recording_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 设置传入会话录像目录（空路径时回退到默认目录）。
+    pub fn set_recording_dir(&self, dir: &Path) {
+        let target = if dir.as_os_str().is_empty() {
+            default_recording_dir()
+        } else {
+            dir.to_path_buf()
+        };
+        *self
+            .recording_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = target;
+    }
+
     /// 设置音频输入设备；音频线程检测到变化后会释放旧采集器并按新设备重建。
     pub fn set_audio_input(&self, input: &str) {
         let mut guard = self.audio_input.write().unwrap_or_else(|e| e.into_inner());
@@ -1298,6 +1341,8 @@ impl HostService {
         state.set_dxgi_capture(config.dxgi_capture);
         state.set_adaptive_bitrate(config.adaptive_bitrate);
         state.set_audio_input(&config.audio_input);
+        state.set_auto_record_incoming(config.auto_record_incoming);
+        state.set_recording_dir(&config.recording_dir);
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);
         state.set_trusted_clients(config.trusted_clients.clone());
@@ -1961,5 +2006,26 @@ mod tests {
         assert_eq!(svc.state().audio_input(), "测试麦克风");
         svc.state().set_audio_input("");
         assert!(svc.state().audio_input().is_empty());
+    }
+
+    #[test]
+    fn 被控端启动时应用传入会话自动录制设置并可热更新() {
+        let cfg = HostConfig::new("123456789", "PC", 0);
+        assert!(!cfg.auto_record_incoming, "默认不自动录制传入会话");
+        assert_eq!(cfg.recording_dir, default_recording_dir());
+        let mut cfg = cfg;
+        cfg.auto_record_incoming = true;
+        cfg.recording_dir = PathBuf::from(r"C:\Temp\RustDeskLocal-rec");
+        let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
+        assert!(svc.state().auto_record_incoming());
+        assert_eq!(
+            svc.state().recording_dir(),
+            PathBuf::from(r"C:\Temp\RustDeskLocal-rec")
+        );
+        svc.state().set_auto_record_incoming(false);
+        assert!(!svc.state().auto_record_incoming());
+        // 空目录回退到默认录像目录
+        svc.state().set_recording_dir(Path::new(""));
+        assert_eq!(svc.state().recording_dir(), default_recording_dir());
     }
 }

@@ -168,6 +168,8 @@ pub struct RustDeskLocalApp {
     settings_audio_input: String,
     /// 设置页：可选音频输入设备列表（进入设置页时刷新）
     audio_input_devices: Vec<String>,
+    /// 设置页：传入会话（本机被控）自动录制到被控端本机录像目录
+    settings_auto_record_incoming: bool,
     /// 设置页：传出会话连接成功后自动录制
     settings_auto_record_outgoing: bool,
     settings_fixed_pwd: String,
@@ -269,6 +271,7 @@ impl RustDeskLocalApp {
             settings_audio_input: cfg.audio_input.clone(),
             audio_input_devices: restdesk_platform::list_audio_input_devices(),
             settings_auto_record_outgoing: cfg.auto_record_outgoing,
+            settings_auto_record_incoming: cfg.auto_record_incoming,
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
             settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,

@@ -1,0 +1,11 @@
+[package]
+name = "restdesk-recording"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RustDeskLocal 会话录制公共实现：MJPEG AVI 写入器、后台录制线程与会话级录制开关"
+
+[dependencies]
+restdesk-protocol.workspace = true
+restdesk-platform.workspace = true
+log.workspace = true
