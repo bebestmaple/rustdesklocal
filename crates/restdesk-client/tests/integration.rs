@@ -1766,6 +1766,43 @@ fn 端口转发回环回显并拒绝非局域网目标() {
 }
 
 #[test]
+fn 会话结束后锁定选项在断开时按权限锁定被控端() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+
+    // 开启“会话结束后锁定”，主动断开会话后被控端执行锁定动作
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    session.send_lock_after_session_end(true).unwrap();
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert_eq!(backend.system_actions(), vec![SystemActionKind::Lock]);
+
+    // 被控端键鼠权限关闭时，即使开启选项也不会锁定
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    state
+        .active()
+        .expect("应有活跃会话")
+        .set_permission(PermissionKind::KeyboardMouse, false);
+    session.send_lock_after_session_end(true).unwrap();
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert_eq!(backend.system_actions(), vec![SystemActionKind::Lock]);
+
+    // 开启后中途关闭选项，断开会话不锁定
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    session.send_lock_after_session_end(true).unwrap();
+    session.send_lock_after_session_end(false).unwrap();
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert_eq!(backend.system_actions(), vec![SystemActionKind::Lock]);
+
+    host.stop();
+}
+
+#[test]
 fn 系统快捷动作按权限执行并回传结果() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880012");

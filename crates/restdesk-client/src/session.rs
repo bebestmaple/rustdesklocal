@@ -29,8 +29,8 @@ use restdesk_protocol::message::{
     FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
     OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant, decode_file_chunk,
-    decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
+    decode_file_chunk, decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
     encode_image_payload, encode_json, is_valid_switch_uuid,
 };
 use restdesk_transport::Conn;
@@ -922,6 +922,16 @@ impl ClientSession {
             .map_err(|e| format!("编码音频开关失败：{e}"))?;
         write_locked(&self.writer, FrameKind::AudioControl, &payload)
             .map_err(|e| format!("发送音频开关失败：{e}"))
+    }
+
+    /// 通知被控端在会话结束时是否锁定桌面（参照 RustDesk 的 `lock-after-session-end`）。
+    pub fn send_lock_after_session_end(&self, enabled: bool) -> Result<(), String> {
+        let payload = encode_json(&SessionOptionMsg {
+            lock_after_session_end: Some(enabled),
+        })
+        .map_err(|e| format!("编码会话选项失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SessionOption, &payload)
+            .map_err(|e| format!("发送会话选项失败：{e}"))
     }
 
     /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。

@@ -642,6 +642,8 @@ pub struct SessionView {
     file_manager: Option<RemoteFileManager>,
     /// 只读模式：开启后仅观看，不向被控端发送任何键鼠/文本输入（参照 RustDesk Read-only）
     read_only: bool,
+    /// 会话结束后是否锁定被控端（参照 RustDesk lock-after-session-end）
+    lock_after_session_end: bool,
     /// 文字聊天窗口是否打开
     chat_open: bool,
     /// 聊天输入框内容
@@ -759,6 +761,7 @@ impl SessionView {
             notice: None,
             file_manager: None,
             read_only: false,
+            lock_after_session_end: false,
             chat_open: false,
             chat_input: String::new(),
             chat_log: Vec::new(),
@@ -790,6 +793,15 @@ impl SessionView {
         match self.session.send_system_action(action) {
             Ok(()) => self.set_notice(format!("已发送：{}", action.label())),
             Err(e) => self.set_notice(format!("{} 发送失败：{e}", action.label())),
+        }
+    }
+
+    /// 把“会话结束后锁定”当前有效状态同步给被控端（只读模式下强制关闭，与 RustDesk 一致）。
+    pub(super) fn sync_lock_after_session_end(&mut self) {
+        let enabled = self.lock_after_session_end && !self.read_only;
+        if let Err(e) = self.session.send_lock_after_session_end(enabled) {
+            log::warn!("同步会话结束后锁定选项失败: {e}");
+            self.set_notice(format!("设置会话结束后锁定失败：{e}"));
         }
     }
 

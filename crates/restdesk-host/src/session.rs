@@ -34,9 +34,10 @@ use restdesk_protocol::message::{
     FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SwitchSidesMsg, SystemActionMsg, TestDelayMsg, decode_file_chunk,
-    decode_image_payload, decode_json, decode_port_forward_data, encode_file_chunk,
-    encode_image_payload, encode_json, encode_port_forward_data, encode_video_payload,
+    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg, TestDelayMsg, decode_file_chunk, decode_image_payload, decode_json,
+    decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
+    encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -748,6 +749,8 @@ pub fn handle_connection(
     let mut bye_reason = String::new();
     // 当前会话中已建立的端口转发目标连接（编号 -> 写端）
     let mut port_forward: HashMap<u32, TcpStream> = HashMap::new();
+    // 主控端下发的“会话结束后锁定”选项（参照 RustDesk lock-after-session-end）
+    let mut lock_after_session_end = false;
 
     loop {
         match conn.read_frame() {
@@ -1013,6 +1016,14 @@ pub fn handle_connection(
                         };
                         if let Ok(bytes) = encode_json(&resp) {
                             let _ = write_locked(&writer, FrameKind::Privacy, &bytes);
+                        }
+                    }
+                }
+                FrameKind::SessionOption => {
+                    if let Ok(msg) = decode_json::<SessionOptionMsg>(&payload) {
+                        if let Some(enabled) = msg.lock_after_session_end {
+                            lock_after_session_end = enabled;
+                            log::info!("主控端设置会话结束后锁定：{enabled}");
                         }
                     }
                 }
@@ -1395,6 +1406,16 @@ pub fn handle_connection(
     // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）
     let _ = lock_privacy(&privacy).set_enabled(false);
     drop(privacy);
+    // 参照 RustDesk：仅在主控端开启“会话结束后锁定”、仍具备键鼠权限且非切换控制端时锁定被控端
+    if lock_after_session_end
+        && permission_enabled(&permissions_handle, PermissionKind::KeyboardMouse)
+        && bye_reason != "切换控制端"
+    {
+        match backend.perform_system_action(SystemActionKind::Lock) {
+            Ok(()) => log::info!("会话结束，已按主控端选项锁定被控端桌面"),
+            Err(e) => log::warn!("会话结束锁定被控端失败: {e}"),
+        }
+    }
     // 保留未接收完的 .part/.meta，供下次同指纹续传
     file_rx.preserve_partial();
     drop(session_guard);

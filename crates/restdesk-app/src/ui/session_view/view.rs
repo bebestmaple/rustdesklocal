@@ -265,6 +265,20 @@ impl SessionView {
                         toggle_sticky_meta = true;
                     }
                     ui.separator();
+                    let lock_resp = ui
+                        .add_enabled(
+                            !self.read_only,
+                            egui::Checkbox::new(&mut self.lock_after_session_end, "会话结束后锁定"),
+                        )
+                        .on_hover_text("会话断开后自动锁定被控端");
+                    if lock_resp.changed() {
+                        self.sync_lock_after_session_end();
+                        self.set_notice(if self.lock_after_session_end {
+                            "已开启：会话结束后锁定被控端"
+                        } else {
+                            "已关闭会话结束后锁定"
+                        });
+                    }
                     let ro = ui
                         .checkbox(&mut self.read_only, "只读")
                         .on_hover_text("仅观看，不发送键鼠与文本输入");
@@ -272,6 +286,8 @@ impl SessionView {
                         // 切换模式时释放远端可能残留的按键状态，避免卡键
                         self.release_all();
                         self.last_mouse = None;
+                        // 只读模式下不向被控端发送锁定选项（与 RustDesk 一致）
+                        self.sync_lock_after_session_end();
                         if self.read_only {
                             self.set_notice("已进入只读模式：仅观看，不发送键鼠输入");
                         } else {

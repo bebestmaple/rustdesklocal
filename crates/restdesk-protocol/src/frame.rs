@@ -104,6 +104,8 @@ pub enum FrameKind {
     SwitchBack = 37,
     /// 双向：延迟探针（被控端发送，主控端原样回显，用于视频 QoS 测量队列延迟）
     TestDelay = 38,
+    /// 客户端 -> 服务端：会话选项更新（可随会话中途切换）
+    SessionOption = 39,
 }
 
 impl FrameKind {
@@ -148,6 +150,7 @@ impl FrameKind {
             36 => Some(Self::SwitchSides),
             37 => Some(Self::SwitchBack),
             38 => Some(Self::TestDelay),
+            39 => Some(Self::SessionOption),
             _ => None,
         }
     }
@@ -334,11 +337,12 @@ mod tests {
             FrameKind::SwitchSides,
             FrameKind::SwitchBack,
             FrameKind::TestDelay,
+            FrameKind::SessionOption,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(39), None);
+        assert_eq!(FrameKind::from_u8(40), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

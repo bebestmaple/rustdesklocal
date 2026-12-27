@@ -1192,6 +1192,14 @@ pub struct AudioControlMsg {
     pub enabled: bool,
 }
 
+/// 客户端 -> 服务端：会话选项更新（可随会话中途切换，未携带的字段保持不变）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOptionMsg {
+    /// 会话结束后是否锁定被控端桌面（对应 RustDesk 的 `lock-after-session-end`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_after_session_end: Option<bool>,
+}
+
 /// 单个文件块的最大数据长度（256 KiB），用于拒绝异常大的块。
 pub const MAX_FILE_CHUNK_DATA: usize = 256 * 1024;
 
@@ -2253,6 +2261,21 @@ mod tests {
         assert_eq!(PermissionKind::Recording.zh_name(), "会话录制");
         assert!(Permissions::all().recording);
         assert_eq!(Permissions::default(), Permissions::all());
+    }
+
+    #[test]
+    fn 会话选项报文编解码且缺省字段保持未设置() {
+        let msg = SessionOptionMsg {
+            lock_after_session_end: Some(true),
+        };
+        let back: SessionOptionMsg = decode_json(&encode_json(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+        let empty = SessionOptionMsg::default();
+        let back: SessionOptionMsg = decode_json(&encode_json(&empty).unwrap()).unwrap();
+        assert_eq!(back, empty);
+        // 旧端或只带部分字段时，未携带的选项解析为 None（保持原值）。
+        let legacy: SessionOptionMsg = decode_json(b"{}").unwrap();
+        assert_eq!(legacy.lock_after_session_end, None);
     }
 
     #[test]
