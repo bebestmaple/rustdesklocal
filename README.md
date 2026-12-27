@@ -94,6 +94,23 @@ cargo build --release -p restdesk-app
 
 产物：`target\release\RustDeskLocal.exe`（调试版在 `target\debug\RustDeskLocal.exe`）。
 
+### 离线安装（发布包）
+
+GitHub Release 的 `RustDeskLocal-<版本>-windows-x64.zip` 为离线完整包，解压后包含 `RustDeskLocal.exe`、`README.md`、`LICENSE` 以及安装/卸载脚本：
+
+```powershell
+# 当前用户安装到 %LOCALAPPDATA%\Programs\RustDeskLocal，并创建桌面/开始菜单快捷方式
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+# 可选：以管理员身份运行 PowerShell 后同时安装后台服务
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallService
+
+# 卸载（默认保留配置与日志；加 -PurgeData 同时清除用户数据）
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\RustDeskLocal\uninstall.ps1"
+```
+
+也可以不安装，直接运行解压目录中的 `RustDeskLocal.exe`（绿色便携方式）。
+
 ### 2. 运行
 
 在两台处于同一局域网的不同 Windows 电脑上分别运行 `RustDeskLocal.exe`（**不能在同一台电脑上自己连自己**）。
@@ -122,6 +139,7 @@ netsh advfirewall firewall add rule name="RustDeskLocal 远程控制 (TCP 21118)
 RustDeskLocal                              启动图形界面（默认）
 RustDeskLocal --selftest                   程序自检：真实截屏 + 本机回环连接，保存证据帧与 selftest-report.txt
 RustDeskLocal --selftest --out <目录>      指定自检证据帧输出目录（默认 selftest-output）
+RustDeskLocal --export-diagnostics <输出.zip>   导出脱敏诊断包（配置摘要与脱敏日志）
 RustDeskLocal --service-status          查看后台服务安装/运行状态
 RustDeskLocal --install-service [--from-config <配置>]   安装并启动后台服务（需管理员权限）
 RustDeskLocal --uninstall-service       停止并卸载后台服务（需管理员权限）
@@ -242,7 +260,7 @@ RustDeskLocal --help / -h                  打印帮助
 │           ├── session/       会话帧解码管线与端口转发
 │           └── ui/            主题与会话视图（session_view/ 按渲染、文件管理、文件传输、剪贴板与控制窗口拆分）
 ├── docs/architecture.md       架构设计文档
-├── scripts/                   本地/CI 打包、更新元数据签名校验与 Release 发布脚本
+├── scripts/                   本地/CI 打包（含离线安装/卸载脚本）、更新元数据签名校验与 Release 发布脚本
 ├── .editorconfig              编辑器编码与缩进规范
 ├── .gitignore
 ├── Cargo.toml                 Cargo workspace 配置
@@ -283,6 +301,7 @@ pwsh -NoProfile -File ./scripts/sign-update.ps1 -Tag v0.1.0
 - 签名种子只存放在本地被忽略目录或 GitHub Actions Secret，不得提交仓库；CI 发布 tag 前需在仓库 Actions Secrets 中配置 `RUSTDESK_UPDATE_ED25519_SEED`，未配置时发布会失败，避免发布无签名的更新元数据。
 - 验签公钥内嵌在 `crates/restdesk-update/src/lib.rs` 的 `TRUSTED_UPDATE_PUBLIC_KEY`；`restdesk-update-signer check-key` 会校验新种子派生的公钥与内嵌公钥一致。
 - Release 先上传 zip/exe 及 `.sha256`，随后上传 `.json.sig`，最后上传 `rustdesklocal-update.json`；已发布签名更新元数据的 Release 不允许覆盖，修正产物需使用新 tag。
+- `scripts/package.ps1` 生成的 `RustDeskLocal-<版本>-windows-x64.zip` 即离线完整包，内含 `RustDeskLocal.exe`、`README.md`、`LICENSE`、`install.ps1` 与 `uninstall.ps1`；CI 对其生成 `.sha256` 校验文件。
 
 ## 许可
 

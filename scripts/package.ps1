@@ -59,6 +59,9 @@ try {
     Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "RustDeskLocal.exe")
     Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination (Join-Path $stage "README.md")
     Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $stage "LICENSE")
+    # 离线完整包附带当前用户安装/卸载脚本，解压后无需联网即可安装
+    Copy-Item -LiteralPath (Join-Path $root "scripts/offline/install.ps1") -Destination (Join-Path $stage "install.ps1")
+    Copy-Item -LiteralPath (Join-Path $root "scripts/offline/uninstall.ps1") -Destination (Join-Path $stage "uninstall.ps1")
 
     $zip = Join-Path $distPath "$baseName.zip"
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force
