@@ -295,12 +295,13 @@ pwsh -NoProfile -File ./scripts/package.ps1 -Version v0.1.0
 $env:RUSTDESK_UPDATE_ED25519_SEED = '<32 字节种子的规范 Base64>'
 pwsh -NoProfile -File ./scripts/sign-update.ps1 -Tag v0.1.0
 
-# 3. 推送 v* 标签后由 GitHub Actions 自动打包、签名、校验并发布 Release
+# 3. 推送 v* 标签后由 GitHub Actions 自动打包并发布 Release；配置了签名 Secret 时还会签名并上传更新元数据
 ```
 
-- 签名种子只存放在本地被忽略目录或 GitHub Actions Secret，不得提交仓库；CI 发布 tag 前需在仓库 Actions Secrets 中配置 `RUSTDESK_UPDATE_ED25519_SEED`，未配置时发布会失败，避免发布无签名的更新元数据。
+- 普通 push `main` 或 Pull Request 的 CI 只做格式检查、测试、Release 构建、离线包打包与 artifact 上传，**不需要配置任何 Secret**。
+- 推送 `v*` 标签时会自动打包并创建 GitHub Release：若仓库 Actions Secrets 配置了 `RUSTDESK_UPDATE_ED25519_SEED`，则同时生成并上传 Ed25519 签名更新元数据以支持应用内自动更新；未配置该 Secret 时仍会正常发布离线完整包与校验文件，但跳过更新元数据（客户端不会自动发现该版本，可手动下载安装）。签名种子只存放在本地被忽略目录或 GitHub Actions Secret，不得提交仓库。
 - 验签公钥内嵌在 `crates/restdesk-update/src/lib.rs` 的 `TRUSTED_UPDATE_PUBLIC_KEY`；`restdesk-update-signer check-key` 会校验新种子派生的公钥与内嵌公钥一致。
-- Release 先上传 zip/exe 及 `.sha256`，随后上传 `.json.sig`，最后上传 `rustdesklocal-update.json`；已发布签名更新元数据的 Release 不允许覆盖，修正产物需使用新 tag。
+- Release 先上传 zip/exe 及 `.sha256`，配置签名时随后上传 `.json.sig`，最后上传 `rustdesklocal-update.json`；已发布签名更新元数据的 Release 不允许覆盖，修正产物需使用新 tag。
 - `scripts/package.ps1` 生成的 `RustDeskLocal-<版本>-windows-x64.zip` 即离线完整包，内含 `RustDeskLocal.exe`、`README.md`、`LICENSE`、`install.ps1` 与 `uninstall.ps1`；CI 对其生成 `.sha256` 校验文件。
 
 ## 许可

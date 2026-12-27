@@ -2,19 +2,23 @@
 .SYNOPSIS
   将 dist/ 中已打包并签名的产物发布到 GitHub Release。
 .DESCRIPTION
-  需要已安装 gh CLI，并通过 GH_TOKEN/GITHUB_TOKEN 提供仓库写权限。
-  先上传制品与校验文件，再上传签名与更新元数据；更新元数据最后发布，
+  需要已安装 gh CLI，并通过 GH_TOKEN/GITHUB_TOKEN 提供仓库写权限（GitHub Actions 内置 token 即可）。
+  默认先上传制品与校验文件，再上传签名与更新元数据；更新元数据最后发布，
   已发布签名更新元数据的 Release 不允许覆盖，修正产物必须使用新的 tag。
 .PARAMETER Tag
   Git tag，例如 v0.1.0。
 .PARAMETER Dist
   打包产物目录，相对仓库根目录。
+.PARAMETER SkipUpdateMetadata
+  未配置更新签名种子时使用：只发布离线完整包与裸 exe 及校验文件，不上传更新元数据，
+  客户端自动更新不会发现该版本，需手动下载安装。
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$Tag,
-    [string]$Dist = "dist"
+    [string]$Dist = "dist",
+    [switch]$SkipUpdateMetadata
 )
 
 Set-StrictMode -Version Latest
@@ -47,12 +51,19 @@ try {
         $rawExe,
         "$rawExe.sha256"
     )
-    foreach ($asset in ($artifacts + @($signature, $metadata))) {
+    $requiredAssets = if ($SkipUpdateMetadata) { $artifacts } else { $artifacts + @($signature, $metadata) }
+    foreach ($asset in $requiredAssets) {
         if (-not (Test-Path -LiteralPath $asset)) {
-            throw "缺少发布资产：$asset（tag 发布前需运行 scripts/sign-update.ps1）"
+            $hint = if ($SkipUpdateMetadata) { "请先运行 scripts/package.ps1" } else { "tag 发布前需运行 scripts/sign-update.ps1" }
+            throw "缺少发布资产：$asset（$hint）"
         }
     }
 
+    $updateNote = if ($SkipUpdateMetadata) {
+        "- 本次未配置更新签名种子，未发布更新元数据；客户端不会自动发现此版本，请手动下载安装"
+    } else {
+        "- Ed25519 签名的更新元数据与 SHA256 校验，支持应用内自动更新"
+    }
     $notes = @"
 RustDeskLocal $Tag（Windows x64，仅局域网使用，MIT License）
 
@@ -63,7 +74,7 @@ RustDeskLocal $Tag（Windows x64，仅局域网使用，MIT License）
 - 文件传输（目录递归、断点续传）与独立远程文件管理器
 - 文字聊天（双向）、只读模式与会话键盘快捷键
 - 帧级加密、禁止本机连本机、系统托盘/开机自启/防火墙放行
-- Ed25519 签名的更新元数据与 SHA256 校验，支持应用内自动更新
+$updateNote
 - 离线完整包内含 install.ps1 / uninstall.ps1，可直接当前用户安装或卸载
 - 设置页与命令行均支持导出脱敏诊断包
 
@@ -82,6 +93,9 @@ RustDeskLocal $Tag（Windows x64，仅局域网使用，MIT License）
             $existingAssets = @((($existingJson -join "") | ConvertFrom-Json).assets | ForEach-Object { $_.name })
         }
         if ($existingAssets -contains $metadataName) {
+            if ($SkipUpdateMetadata) {
+                throw "Release $Tag 已发布签名更新元数据，不能用 -SkipUpdateMetadata 覆盖；请使用新的 tag"
+            }
             throw "Release $Tag 已发布签名更新元数据，不允许覆盖；请使用新的 tag 重新发布"
         }
     }
@@ -92,20 +106,26 @@ RustDeskLocal $Tag（Windows x64，仅局域网使用，MIT License）
         }
     }
 
-    # 制品先上传，随后上传签名，最后上传元数据供客户端发现更新
+    # 制品先上传；启用更新元数据时，随后上传签名，最后上传元数据供客户端发现更新
     & gh release upload $Tag @artifacts --clobber
     if ($LASTEXITCODE -ne 0) {
         throw "上传 Release 制品失败"
     }
-    & gh release upload $Tag $signature --clobber
-    if ($LASTEXITCODE -ne 0) {
-        throw "上传更新签名失败"
+    if (-not $SkipUpdateMetadata) {
+        & gh release upload $Tag $signature --clobber
+        if ($LASTEXITCODE -ne 0) {
+            throw "上传更新签名失败"
+        }
+        & gh release upload $Tag $metadata
+        if ($LASTEXITCODE -ne 0) {
+            throw "上传签名更新元数据失败"
+        }
     }
-    & gh release upload $Tag $metadata
-    if ($LASTEXITCODE -ne 0) {
-        throw "上传签名更新元数据失败"
+    if ($SkipUpdateMetadata) {
+        Write-Output "已发布 GitHub Release（未包含更新元数据）：$Tag"
+    } else {
+        Write-Output "已发布 GitHub Release：$Tag"
     }
-    Write-Output "已发布 GitHub Release：$Tag"
 }
 finally {
     Pop-Location
