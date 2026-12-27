@@ -3,6 +3,9 @@ use super::*;
 impl SessionView {
     /// 绘制会话界面（工具条 + 远程画面），返回用户操作。
     pub fn show(&mut self, ui: &mut egui::Ui) -> SessionAction {
+        if self.view_camera {
+            return self.show_view_camera(ui);
+        }
         let mut action = SessionAction::None;
 
         // 支持把文件或目录直接拖进窗口发送到被控端
@@ -778,6 +781,165 @@ impl SessionView {
                     });
                 });
         }
+
+        action
+    }
+
+    /// 查看摄像头会话界面（参照 RustDesk View Camera）：仅显示画面、摄像头切换、录制与截图。
+    fn show_view_camera(&mut self, ui: &mut egui::Ui) -> SessionAction {
+        let mut action = SessionAction::None;
+        let mut display_changed: Option<u32> = None;
+        let mut toggle_recording = false;
+
+        let (f11, esc) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::F11),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if f11 {
+            self.toggle_fullscreen(ui.ctx());
+        }
+        if esc && self.fullscreen {
+            self.toggle_fullscreen(ui.ctx());
+        }
+
+        egui::Panel::top("restdesk-session-toolbar")
+            .frame(
+                Frame::NONE
+                    .fill(colors::PANEL)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(1.0, colors::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("● 已连接").color(colors::SUCCESS).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  设备码 {}",
+                            self.info.hostname, self.info.device_id
+                        ))
+                        .strong(),
+                    );
+                    let enc_text = if self.session.is_encrypted() {
+                        "帧级加密"
+                    } else {
+                        "明文传输"
+                    };
+                    let enc_color = if self.session.is_encrypted() {
+                        colors::SUCCESS
+                    } else {
+                        colors::WARN
+                    };
+                    ui.label(RichText::new(enc_text).color(enc_color).small());
+                    ui.separator();
+
+                    // 摄像头下拉框
+                    let displays = self.displays.clone();
+                    let cur_label = displays
+                        .iter()
+                        .find(|d| d.index == self.current_display)
+                        .map(camera_label)
+                        .unwrap_or_else(|| format!("摄像头 {}", self.current_display + 1));
+                    let mut sel = self.current_display;
+                    egui::ComboBox::from_id_salt("restdesk-camera-combo")
+                        .selected_text(cur_label)
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for d in &displays {
+                                ui.selectable_value(&mut sel, d.index, camera_label(d));
+                            }
+                        });
+                    if sel != self.current_display {
+                        display_changed = Some(sel);
+                    }
+
+                    ui.separator();
+                    ui.label(theme::muted(format!(
+                        "{}×{}",
+                        self.texture_size.0, self.texture_size.1
+                    )));
+                    ui.label(theme::muted(format!("{:.0} fps", self.stats.fps)));
+                    ui.label(theme::muted(format!("{:.0} kbps", self.stats.kbps)));
+                    ui.label(theme::muted(format!("延迟 {} ms", self.stats.latency_ms)));
+                    if let Some((text, until)) = &self.notice {
+                        if Instant::now() < *until {
+                            ui.label(RichText::new(text.clone()).color(colors::WARN).small());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::danger_button("断开连接")).clicked() {
+                            self.session.close();
+                            action = SessionAction::Disconnect;
+                        }
+                        let full_label = if self.fullscreen {
+                            "退出全屏 (F11)"
+                        } else {
+                            "全屏 (F11)"
+                        };
+                        if ui.button(full_label).clicked() {
+                            self.toggle_fullscreen(ui.ctx());
+                        }
+                        if ui.button("截图").clicked() {
+                            self.save_screenshot();
+                        }
+                        let rec_label = if self.recording {
+                            RichText::new("● 录制中").color(colors::DANGER)
+                        } else {
+                            RichText::new("录制")
+                        };
+                        let rec_resp =
+                            ui.add_enabled(self.recording_allowed, egui::Button::new(rec_label));
+                        let rec_resp = if self.recording_allowed {
+                            rec_resp.on_hover_text(if self.recording {
+                                "停止会话录制"
+                            } else {
+                                "开始会话录制"
+                            })
+                        } else {
+                            rec_resp.on_disabled_hover_text("被控端未授予会话录制权限")
+                        };
+                        if rec_resp.clicked() {
+                            toggle_recording = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some(index) = display_changed {
+            self.request_display(index);
+        }
+        if toggle_recording {
+            self.toggle_recording();
+        }
+
+        let tex_id = self.texture.as_ref().map(|t| t.id());
+        let (fw, fh) = self.texture_size;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(colors::CANVAS))
+            .show(ui, |ui| {
+                let avail = ui.available_size();
+                let (response, painter) = ui.allocate_painter(avail, egui::Sense::hover());
+                let canvas_rect = response.rect;
+                painter.rect_filled(canvas_rect, 0.0, colors::CANVAS);
+                let Some(tex_id) = tex_id else {
+                    painter.text(
+                        canvas_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "正在等待摄像头画面…",
+                        egui::FontId::proportional(18.0),
+                        colors::MUTED,
+                    );
+                    return;
+                };
+                let img_rect = fit_rect(canvas_rect, fw, fh);
+                painter.image(
+                    tex_id,
+                    img_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            });
 
         action
     }

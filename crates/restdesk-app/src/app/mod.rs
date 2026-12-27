@@ -75,6 +75,8 @@ struct ConnectDialog {
     remember_device: bool,
     /// 本次连接的加密要求
     encryption: EncryptionMode,
+    /// 是否仅查看被控端摄像头（参照 RustDesk View Camera）
+    view_camera: bool,
     /// 上次连接失败的原因
     error: Option<String>,
     /// 是否正在后台连接中

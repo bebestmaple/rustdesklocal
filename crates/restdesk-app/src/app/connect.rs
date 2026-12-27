@@ -180,6 +180,7 @@ impl RustDeskLocalApp {
         // 被控端可设置为“点击同意”模式，此时无需输入密码，留空即可
         let client_name = format!("{} (RustDeskLocal)", self.hostname);
         let encryption = dialog.encryption;
+        let view_camera = dialog.view_camera;
         let client_device_id = self.cfg.device_id.clone();
         let now = Self::now_secs();
         let trust_tokens = self
@@ -201,6 +202,11 @@ impl RustDeskLocalApp {
                 opts.client_device_id = client_device_id;
                 opts.trust_tokens = trust_tokens;
                 opts.remember_device = remember_device;
+                opts.conn_type = if view_camera {
+                    restdesk_protocol::ConnType::ViewCamera
+                } else {
+                    restdesk_protocol::ConnType::Desktop
+                };
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -230,6 +236,7 @@ impl RustDeskLocalApp {
             totp_required: false,
             remember_device: true,
             encryption: self.cfg.encryption_mode,
+            view_camera: false,
             error: None,
             busy: false,
         });
@@ -293,6 +300,13 @@ impl RustDeskLocalApp {
                 || (!dialog.busy
                     && dialog.totp_required
                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+
+            ui.add_space(6.0);
+            ui.add_enabled(
+                !dialog.busy,
+                egui::Checkbox::new(&mut dialog.view_camera, "查看摄像头"),
+            )
+            .on_hover_text("连接后仅查看被控端摄像头画面，不进入桌面控制");
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {

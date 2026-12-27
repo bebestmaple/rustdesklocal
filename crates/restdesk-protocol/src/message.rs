@@ -84,6 +84,17 @@ impl VerificationMethod {
     }
 }
 
+/// 连接类型（参照 RustDesk 的 `ConnType`，用于区分远程桌面与查看摄像头会话）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnType {
+    /// 远程桌面控制
+    #[default]
+    Desktop,
+    /// 查看被控端摄像头画面（参照 RustDesk 的 View Camera）
+    ViewCamera,
+}
+
 /// 单次连接授予被控端能力的细项权限（参照 RustDesk 的 `enable-*` 权限开关）。
 ///
 /// 缺省全部为 `true`，以兼容未携带权限字段的旧版报文。
@@ -107,6 +118,9 @@ pub struct Permissions {
     /// 允许主控端本地录制会话（参照 RustDesk 的 enable-record-session 权限）
     #[serde(default = "default_true")]
     pub recording: bool,
+    /// 允许主控端查看被控端摄像头（参照 RustDesk 的 enable-camera 权限）
+    #[serde(default = "default_true")]
+    pub camera: bool,
 }
 
 fn default_true() -> bool {
@@ -130,17 +144,20 @@ pub enum PermissionKind {
     Audio,
     /// 会话录制（主控端本地保存录像）
     Recording,
+    /// 查看摄像头（参照 RustDesk 的 enable-camera 权限）
+    Camera,
 }
 
 impl PermissionKind {
     /// 全部权限细项（界面按固定顺序展示）。
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::KeyboardMouse,
         Self::Clipboard,
         Self::FileTransfer,
         Self::PrivacyMode,
         Self::Audio,
         Self::Recording,
+        Self::Camera,
     ];
 
     /// 中文名称。
@@ -152,6 +169,7 @@ impl PermissionKind {
             Self::PrivacyMode => "隐私屏",
             Self::Audio => "远程音频",
             Self::Recording => "会话录制",
+            Self::Camera => "查看摄像头",
         }
     }
 }
@@ -166,6 +184,7 @@ impl Permissions {
             privacy_mode: true,
             audio: true,
             recording: true,
+            camera: true,
         }
     }
 
@@ -178,6 +197,7 @@ impl Permissions {
             PermissionKind::PrivacyMode => self.privacy_mode,
             PermissionKind::Audio => self.audio,
             PermissionKind::Recording => self.recording,
+            PermissionKind::Camera => self.camera,
         }
     }
 
@@ -190,6 +210,7 @@ impl Permissions {
             PermissionKind::PrivacyMode => self.privacy_mode = enabled,
             PermissionKind::Audio => self.audio = enabled,
             PermissionKind::Recording => self.recording = enabled,
+            PermissionKind::Camera => self.camera = enabled,
         }
     }
 }
@@ -244,6 +265,9 @@ pub struct AuthRequest {
     /// 切换控制端回连时携带的一次性 UUID；普通密码连接为空
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub switch_uuid: String,
+    /// 连接类型：远程桌面或查看摄像头（参照 RustDesk 的 ConnType）
+    #[serde(default)]
+    pub conn_type: ConnType,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
@@ -299,6 +323,10 @@ pub enum AuthFail {
     BadTotp,
     /// 切换控制端授权无效、已使用或已过期
     SwitchRejected,
+    /// 被控端未授予查看摄像头权限
+    CameraNotAllowed,
+    /// 被控端没有可用摄像头
+    CameraUnavailable,
 }
 
 impl AuthFail {
@@ -318,6 +346,8 @@ impl AuthFail {
             Self::TotpRequired => "被控端已启用双重认证，请输入动态验证码",
             Self::BadTotp => "双重认证验证码错误",
             Self::SwitchRejected => "切换控制端授权无效、已使用或已过期",
+            Self::CameraNotAllowed => "被控端未允许查看摄像头",
+            Self::CameraUnavailable => "被控端没有可用的摄像头",
         }
     }
 }
@@ -400,6 +430,9 @@ pub struct SessionInfo {
     /// 被控端全部显示器列表
     #[serde(default)]
     pub displays: Vec<DisplayInfo>,
+    /// 本次会话连接类型（桌面或摄像头）
+    #[serde(default)]
+    pub conn_type: ConnType,
 }
 
 /// 服务端 -> 客户端：认证结果。
@@ -1437,6 +1470,7 @@ mod tests {
             privacy_mode: false,
             audio: true,
             recording: false,
+            camera: true,
         };
         let back: Permissions = decode_json(&encode_json(&perms).unwrap()).unwrap();
         assert_eq!(back, perms);
@@ -1463,6 +1497,7 @@ mod tests {
                 && !p.privacy_mode
                 && !p.audio
                 && !p.recording
+                && !p.camera
         );
         // 验证方式属性与序列化
         assert!(VerificationMethod::Both.allows_one_time());
@@ -1504,6 +1539,7 @@ mod tests {
             trust_token: "tok".into(),
             remember_device: true,
             switch_uuid: "0123456789abcdef0123456789abcdef".into(),
+            conn_type: ConnType::Desktop,
         };
         let json = String::from_utf8(encode_json(&req).unwrap()).unwrap();
         assert!(json.contains("\"switch_uuid\":\"0123456789abcdef0123456789abcdef\""));
@@ -1512,6 +1548,7 @@ mod tests {
         assert!(json.contains("\"want_control\":true"));
         assert!(json.contains("\"client_nonce\":\"0f1e\""));
         assert!(json.contains("\"encryption\":\"required\""));
+        assert!(json.contains("\"conn_type\":\"desktop\""));
         // 旧字段缺省时可反序列化
         let back: AuthRequest = decode_json(br#"{"client_name":"a","hmac":"b"}"#).unwrap();
         assert!(!back.want_control);
@@ -1547,6 +1584,33 @@ mod tests {
         assert_eq!(back.client_device_id, "");
         assert_eq!(back.trust_token, "");
         assert!(!back.remember_device);
+        assert_eq!(back.conn_type, ConnType::Desktop);
+        // 查看摄像头连接类型可往返
+        let cam = AuthRequest {
+            conn_type: ConnType::ViewCamera,
+            ..req
+        };
+        let cam_back: AuthRequest = decode_json(&encode_json(&cam).unwrap()).unwrap();
+        assert_eq!(cam_back.conn_type, ConnType::ViewCamera);
+    }
+
+    #[test]
+    fn 摄像头权限与失败原因() {
+        let mut p = Permissions::default();
+        assert!(p.camera);
+        assert!(p.get(PermissionKind::Camera));
+        p.set(PermissionKind::Camera, false);
+        assert!(!p.camera);
+        assert!(!p.get(PermissionKind::Camera));
+        assert_eq!(PermissionKind::Camera.zh_name(), "查看摄像头");
+        assert_eq!(
+            AuthFail::CameraNotAllowed.zh_message(),
+            "被控端未允许查看摄像头"
+        );
+        assert_eq!(
+            AuthFail::CameraUnavailable.zh_message(),
+            "被控端没有可用的摄像头"
+        );
     }
 
     #[test]
@@ -1561,6 +1625,7 @@ mod tests {
                 quality: 70,
                 display_index: 0,
                 displays: Vec::new(),
+                conn_type: ConnType::Desktop,
             },
             false,
             Permissions::default(),
@@ -1597,6 +1662,7 @@ mod tests {
                 origin_y: 0,
                 primary: true,
             }],
+            conn_type: ConnType::Desktop,
         };
         let ok = AuthResult::success(info.clone());
         assert!(ok.ok && ok.reason.is_none() && ok.info.as_ref() == Some(&info));

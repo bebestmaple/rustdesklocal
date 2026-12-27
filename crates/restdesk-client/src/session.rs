@@ -25,7 +25,7 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, DirOp, DirRequest, DirResponse,
+    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, DirOp, DirRequest, DirResponse,
     DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
     FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
     OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
@@ -132,6 +132,8 @@ pub struct ConnectOptions {
     pub remember_device: bool,
     /// 切换控制端后反向回连使用的一次性 UUID；普通连接留空
     pub switch_uuid: String,
+    /// 连接类型：远程桌面或查看摄像头（参照 RustDesk 的 ConnType）
+    pub conn_type: ConnType,
 }
 
 impl ConnectOptions {
@@ -152,6 +154,7 @@ impl ConnectOptions {
             trust_tokens: HashMap::new(),
             remember_device: false,
             switch_uuid: String::new(),
+            conn_type: ConnType::Desktop,
         }
     }
 }
@@ -559,6 +562,7 @@ impl ClientSession {
             .get(&challenge.device_id)
             .map(|grant| grant.token.clone())
             .unwrap_or_default();
+        let view_camera = options.conn_type == ConnType::ViewCamera;
         let request = AuthRequest {
             client_name: options.client_name,
             hmac,
@@ -570,9 +574,13 @@ impl ClientSession {
             trust_token,
             remember_device: options.remember_device,
             switch_uuid: switch_uuid.clone(),
+            conn_type: options.conn_type,
         };
         if !is_switch && challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
+        } else if !is_switch && view_camera {
+            // 被控端需要枚举并打开摄像头，留出比普通握手更宽裕的等待时间
+            conn.set_read_timeout(Some(Duration::from_secs(15)))?;
         }
         let request_payload =
             encode_json(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
@@ -716,6 +724,11 @@ impl ClientSession {
         &self.info
     }
 
+    /// 本次会话是否为查看摄像头会话（参照 RustDesk View Camera）。
+    pub fn is_view_camera(&self) -> bool {
+        self.info.conn_type == ConnType::ViewCamera
+    }
+
     /// 本次认证新授予的受信任设备令牌（如通过 2FA 并记住设备）。
     pub fn trust_grant(&self) -> Option<&TrustGrant> {
         self.trust_grant.as_ref()
@@ -748,12 +761,18 @@ impl ClientSession {
 
     /// 发送一条键鼠输入事件。
     pub fn send_input(&self, event: &InputEvent) -> Result<(), String> {
+        if self.is_view_camera() {
+            return Err("查看摄像头会话不支持远程输入".to_string());
+        }
         let payload = encode_json(event).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Input, &payload).map_err(|e| e.to_string())
     }
 
     /// 发送剪贴板文本到被控端（写入被控端系统剪贴板）。
     pub fn send_clipboard(&self, text: &str) -> Result<(), String> {
+        if self.is_view_camera() {
+            return Err("查看摄像头会话不支持剪贴板同步".to_string());
+        }
         let msg = ClipboardMsg {
             text: text.to_string(),
         };

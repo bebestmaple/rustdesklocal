@@ -19,9 +19,9 @@ use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState, SystemBackend};
 use restdesk_platform::ClipboardAccess;
 use restdesk_protocol::{
-    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, EncryptionMode, FrameKind, InputEvent, KeyCode,
-    MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, SystemActionKind,
-    VerificationMethod,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, ConnType, EncryptionMode, FrameKind, InputEvent,
+    KeyCode, MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode,
+    SystemActionKind, VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -425,6 +425,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         trust_token: String::new(),
         remember_device: false,
         switch_uuid: String::new(),
+        conn_type: restdesk_protocol::ConnType::Desktop,
     };
     conn.write_frame(FrameKind::Auth, &encode_json(&req).unwrap())
         .unwrap();
@@ -2592,5 +2593,154 @@ fn 被控端未授予录制权限时拒绝开始录制() {
     assert!(!dir.exists(), "被拒绝时不应创建录像目录");
     session.close();
     wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+/// 构造查看摄像头连接参数。
+fn view_camera_options(
+    addr: std::net::SocketAddr,
+    password: &str,
+    client_name: &str,
+) -> ConnectOptions {
+    let mut opts = ConnectOptions::new(addr, password, client_name);
+    opts.conn_type = ConnType::ViewCamera;
+    opts
+}
+
+#[test]
+fn 查看摄像头会话仅授予摄像头权限并可切换摄像头() {
+    let backend = TestBackend::new(320, 240).with_cameras(&[(160, 120), (64, 48)]);
+    let (mut host, state, addr) = start_test_host(&backend, "880020");
+    let mut session = ClientSession::connect(view_camera_options(addr, "880020", "摄像头主控端"))
+        .expect("摄像头连接应成功");
+    assert!(session.is_view_camera());
+    assert_eq!(session.info().conn_type, ConnType::ViewCamera);
+    assert_eq!(session.info().screen_width, 160);
+    assert_eq!(session.info().screen_height, 120);
+    assert_eq!(session.info().display_index, 0);
+    assert_eq!(session.info().displays.len(), 2);
+    assert_eq!(session.info().displays[0].name, "测试摄像头 1");
+    let perms = session.permissions();
+    assert!(perms.camera);
+    assert!(perms.recording);
+    assert!(!perms.keyboard_mouse, "摄像头会话不应开放键鼠控制");
+    assert!(!perms.clipboard, "摄像头会话不应开放剪贴板同步");
+    assert!(!perms.file_transfer, "摄像头会话不应开放文件传输");
+    assert!(!perms.privacy_mode, "摄像头会话不应开放隐私屏");
+    assert!(!perms.audio, "摄像头会话不应开放远程音频");
+    assert!(
+        state.active().is_some_and(|active| active.is_view_camera()),
+        "被控端应标记为查看摄像头会话"
+    );
+    assert_eq!(
+        backend.screen_created_count(),
+        0,
+        "摄像头会话不应创建屏幕采集源"
+    );
+    assert_eq!(backend.camera_created_count(), 1);
+
+    // 收到摄像头画面：尺寸与摄像头一致，JPEG 合法
+    let frame = match wait_for(&session, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientEvent::Frame(_))
+    }) {
+        Some(ClientEvent::Frame(frame)) => frame,
+        _ => panic!("应收到摄像头画面"),
+    };
+    assert_eq!((frame.width, frame.height), (160, 120));
+    assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
+    assert_eq!(&frame.jpeg[frame.jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+    // 主控端侧拒绝发送输入，被控端也不产生输入事件
+    let input_err = session
+        .send_input(&InputEvent::MouseMove { x: 10, y: 10 })
+        .unwrap_err();
+    assert!(input_err.contains("查看摄像头"), "错误信息: {input_err}");
+    sleep(Duration::from_millis(120));
+    assert!(
+        backend.input_events().is_empty(),
+        "摄像头会话不应注入键鼠事件"
+    );
+
+    // 被控端动态权限也不能把摄像头会话切换成桌面控制权限
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, true));
+    let active = state.active().expect("应有活跃摄像头会话");
+    assert!(!active.permissions().keyboard_mouse);
+    assert!(active.permissions().camera);
+
+    // 切换到第二台摄像头
+    session.send_display(1).unwrap();
+    let display = wait_for(
+        &session,
+        Duration::from_secs(5),
+        |ev| matches!(ev, ClientEvent::Display(info) if info.index == 1),
+    );
+    match display {
+        Some(ClientEvent::Display(info)) => {
+            assert_eq!(info.name, "测试摄像头 2");
+            assert_eq!((info.width, info.height), (64, 48));
+        }
+        _ => panic!("应收到第二台摄像头的显示切换响应"),
+    }
+    let second_frame = wait_for(
+        &session,
+        Duration::from_secs(5),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.width == 64 && frame.height == 48),
+    );
+    assert!(second_frame.is_some(), "切换后应收到第二台摄像头尺寸的画面");
+    assert!(
+        wait_until(Duration::from_secs(2), || backend.camera_created_count()
+            >= 2),
+        "切换摄像头应创建新的摄像头采集源"
+    );
+    assert_eq!(backend.screen_created_count(), 0);
+
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 查看摄像头在未授权或无摄像头时返回明确原因() {
+    // 未授权查看摄像头
+    let backend = TestBackend::new(64, 48).with_camera(160, 120);
+    let (mut host, state, addr) = start_test_host(&backend, "880021");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::Camera, false);
+    state.set_default_permissions(perms);
+    let err = match ClientSession::connect(view_camera_options(addr, "880021", "无权限主控端"))
+    {
+        Ok(mut s) => {
+            s.close();
+            panic!("未授权摄像头时本应连接失败");
+        }
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        ConnectError::Auth(AuthFail::CameraNotAllowed)
+    ));
+    assert!(wait_until(Duration::from_secs(3), || !state.is_busy()));
+    assert_eq!(backend.camera_created_count(), 0);
+    assert_eq!(backend.screen_created_count(), 0);
+    host.stop();
+
+    // 被控端没有摄像头
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880022");
+    let err = match ClientSession::connect(view_camera_options(addr, "880022", "无摄像头主控端"))
+    {
+        Ok(mut s) => {
+            s.close();
+            panic!("没有摄像头时本应连接失败");
+        }
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        ConnectError::Auth(AuthFail::CameraUnavailable)
+    ));
+    assert!(wait_until(Duration::from_secs(3), || !state.is_busy()));
+    assert_eq!(backend.camera_created_count(), 0);
+    assert_eq!(backend.screen_created_count(), 0);
     host.stop();
 }

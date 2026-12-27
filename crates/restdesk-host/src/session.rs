@@ -31,14 +31,15 @@ use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge,
-    ChatMsg, ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg, DownloadStart,
-    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
-    MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
-    PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk,
-    decode_image_payload, decode_json, decode_port_forward_data, encode_file_chunk,
-    encode_image_payload, encode_json, encode_port_forward_data, encode_video_payload,
+    ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, DirRequest, DisplayInfo, DisplayMsg,
+    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
+    InputEvent, MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg,
+    PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
+    decode_file_chunk, decode_image_payload, decode_json, decode_port_forward_data,
+    encode_file_chunk, encode_image_payload, encode_json, encode_port_forward_data,
+    encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -380,6 +381,32 @@ pub fn handle_connection(
     if switch_verified {
         session_guard.client().set_from_switch(true);
     }
+    let view_camera = req.conn_type == ConnType::ViewCamera;
+    let client_info = session_guard.client();
+    let permissions_handle = client_info.permissions_handle();
+    if view_camera {
+        // 参照 RustDesk View Camera：仅需摄像头查看权限，其余交互权限固定关闭
+        let current_permissions = client_info.permissions();
+        if !current_permissions.camera {
+            log::info!("被控端未允许查看摄像头，拒绝 {peer}");
+            reject(&mut conn, AuthFail::CameraNotAllowed);
+            return;
+        }
+        client_info.mark_view_camera();
+        let mut restricted = Permissions {
+            keyboard_mouse: false,
+            clipboard: false,
+            file_transfer: false,
+            privacy_mode: false,
+            audio: false,
+            recording: current_permissions.recording,
+            camera: true,
+        };
+        restricted.set(PermissionKind::Recording, current_permissions.recording);
+        *permissions_handle
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = restricted;
+    }
     // 切换回连以一次性 UUID 作为会话密钥派生的共享口令，其余模式使用实际命中的密码口令
     let session_secret = if switch_verified {
         switch_uuid.clone()
@@ -390,58 +417,112 @@ pub fn handle_connection(
         }
     };
 
-    // ---- 5. 枚举显示器并创建当前显示器采集源 ----
+    // ---- 5. 枚举显示器或摄像头并创建当前采集源 ----
     let capture_options = state.screen_capture_options();
-    let mut displays = backend.list_displays();
-    if displays.is_empty() {
-        // 后端未实现多显示器枚举时回退为单显示器
-        match backend.create_screen_with_options(capture_options) {
-            Ok(s) => {
-                let (w, h) = s.dimensions();
-                displays.push(DisplayInfo {
-                    index: 0,
-                    name: "显示器 1".to_string(),
-                    width: w,
-                    height: h,
-                    origin_x: 0,
-                    origin_y: 0,
-                    primary: true,
-                });
-            }
+    let mut displays;
+    let cur_display_raw: DisplayInfo;
+    let screen: Box<dyn ScreenSource>;
+    if view_camera {
+        displays = backend.list_cameras();
+        if displays.is_empty() {
+            log::info!("被控端没有可用摄像头，拒绝 {peer}");
+            reject(&mut conn, AuthFail::CameraUnavailable);
+            return;
+        }
+        displays.sort_by_key(|d| d.index);
+        let Some(first) = displays.first().cloned() else {
+            log::info!("被控端没有可用摄像头，拒绝 {peer}");
+            reject(&mut conn, AuthFail::CameraUnavailable);
+            return;
+        };
+        let camera = match backend.create_camera(first.index) {
+            Ok(s) => s,
             Err(e) => {
-                log::error!("创建屏幕采集源失败: {e}");
+                log::error!("创建摄像头采集源失败: {e}");
+                reject(&mut conn, AuthFail::CameraUnavailable);
+                return;
+            }
+        };
+        let (w, h) = camera.dimensions();
+        if w == 0 || h == 0 {
+            log::error!("摄像头分辨率无效: {w}x{h}");
+            reject(&mut conn, AuthFail::CameraUnavailable);
+            return;
+        }
+        cur_display_raw = DisplayInfo {
+            width: w,
+            height: h,
+            ..first
+        };
+        screen = camera;
+    } else {
+        displays = backend.list_displays();
+        if displays.is_empty() {
+            // 后端未实现多显示器枚举时回退为单显示器
+            match backend.create_screen_with_options(capture_options) {
+                Ok(s) => {
+                    let (w, h) = s.dimensions();
+                    displays.push(DisplayInfo {
+                        index: 0,
+                        name: "显示器 1".to_string(),
+                        width: w,
+                        height: h,
+                        origin_x: 0,
+                        origin_y: 0,
+                        primary: true,
+                    });
+                }
+                Err(e) => {
+                    log::error!("创建屏幕采集源失败: {e}");
+                    reject(&mut conn, AuthFail::Internal);
+                    return;
+                }
+            }
+        }
+        displays.sort_by_key(|d| (d.origin_x, d.origin_y, d.index));
+        let Some(cur) = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+            .cloned()
+        else {
+            log::error!("没有可用的显示器");
+            reject(&mut conn, AuthFail::Internal);
+            return;
+        };
+        screen = match backend.create_screen_for_with_options(cur.index, capture_options) {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("创建显示器采集源失败: {e}");
                 reject(&mut conn, AuthFail::Internal);
                 return;
             }
-        }
-    }
-    displays.sort_by_key(|d| (d.origin_x, d.origin_y, d.index));
-    let Some(cur_display) = displays
-        .iter()
-        .find(|d| d.primary)
-        .or_else(|| displays.first())
-        .cloned()
-    else {
-        log::error!("没有可用的显示器");
-        reject(&mut conn, AuthFail::Internal);
-        return;
-    };
-    let display_index = cur_display.index;
-    let screen = match backend.create_screen_for_with_options(display_index, capture_options) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("创建显示器采集源失败: {e}");
+        };
+        let (w, h) = screen.dimensions();
+        if w == 0 || h == 0 || cur.width == 0 || cur.height == 0 {
+            log::error!("屏幕尺寸无效: {w}x{h}");
             reject(&mut conn, AuthFail::Internal);
             return;
         }
-    };
+        cur_display_raw = cur;
+    }
+    let display_index = cur_display_raw.index;
     let (sw, sh) = screen.dimensions();
-    if sw == 0 || sh == 0 || cur_display.width == 0 || cur_display.height == 0 {
-        log::error!("屏幕尺寸无效: {sw}x{sh}");
+    if sw == 0 || sh == 0 {
+        log::error!("采集源尺寸无效: {sw}x{sh}");
         reject(&mut conn, AuthFail::Internal);
         return;
     }
-    // 以实际采集源尺寸修正显示器信息，保证主控端坐标映射一致
+    // 以实际采集源尺寸修正显示器/摄像头信息，保证主控端坐标与显示一致
+    let cur_display = DisplayInfo {
+        width: sw,
+        height: sh,
+        ..cur_display_raw
+    };
+    if view_camera && let Some(item) = displays.iter_mut().find(|d| d.index == display_index) {
+        item.width = sw;
+        item.height = sh;
+    }
     let cur_display = DisplayInfo {
         width: sw,
         height: sh,
@@ -462,6 +543,7 @@ pub fn handle_connection(
         quality: ctl.quality.load(Ordering::Relaxed),
         display_index,
         displays: displays.clone(),
+        conn_type: req.conn_type,
     };
 
     // 在回复认证成功之前获取剪贴板基准，避免主控端收到成功响应后立即复制的内容被误当成“旧内容”而漏同步
@@ -492,8 +574,6 @@ pub fn handle_connection(
 
     // ---- 5.5 回复认证成功（明文帧），随后按协商结果启用双向帧级加密 ----
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
-    let client_info = session_guard.client();
-    let permissions_handle = client_info.permissions_handle();
     client_info.set_encrypted(encrypted);
     if write_json(
         &mut conn,
@@ -511,8 +591,9 @@ pub fn handle_connection(
         state.refresh_password();
     }
     log::info!(
-        "主控端 {}（{peer}）认证通过，屏幕 {sw}x{sh}（{} 台显示器），加密={}，权限={:?}，开始远程会话",
+        "主控端 {}（{peer}）认证通过，{} {sw}x{sh}（{} 个），加密={}，权限={:?}，开始会话",
         client_info.name,
+        if view_camera { "摄像头" } else { "屏幕" },
         displays.len(),
         if encrypted { "开启" } else { "关闭" },
         client_info.permissions()
@@ -611,6 +692,7 @@ pub fn handle_connection(
                     &backend,
                     &state,
                     &privacy,
+                    view_camera,
                 );
             })
     };
@@ -804,6 +886,19 @@ pub fn handle_connection(
     loop {
         match conn.read_frame() {
             Ok((kind, payload)) => match kind {
+                // 参照 RustDesk：View Camera 会话只允许摄像头查看相关消息，忽略输入/文件/剪贴板等
+                _ if view_camera
+                    && !matches!(
+                        kind,
+                        FrameKind::Ping
+                            | FrameKind::TestDelay
+                            | FrameKind::Quality
+                            | FrameKind::Display
+                            | FrameKind::Bye
+                    ) =>
+                {
+                    log::debug!("查看摄像头会话忽略非摄像头消息: {kind:?}");
+                }
                 FrameKind::Input => match decode_json::<InputEvent>(&payload) {
                     Ok(ev) => {
                         if permission_enabled(&permissions_handle, PermissionKind::KeyboardMouse) {
@@ -1115,6 +1210,70 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::Display => {
+                    if view_camera {
+                        if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
+                            let reply_info = if req.index == current_index
+                                || req.index == ALL_DISPLAYS_INDEX
+                            {
+                                DisplayMsg::from_info(&current_display)
+                            } else if let Some(info) =
+                                displays.iter().find(|d| d.index == req.index).cloned()
+                            {
+                                match backend.create_camera(info.index) {
+                                    Ok(new_screen) => {
+                                        let (w, h) = new_screen.dimensions();
+                                        if w == 0 || h == 0 {
+                                            log::warn!("摄像头 {} 尺寸无效", info.index);
+                                            DisplayMsg::from_info(&current_display)
+                                        } else {
+                                            {
+                                                let mut slot = lock_mutex(&screen_slot);
+                                                slot.screen = new_screen;
+                                                slot.generation = slot.generation.wrapping_add(1);
+                                                slot.display_index = info.index;
+                                                slot.magnifier = false;
+                                            }
+                                            let info = DisplayInfo {
+                                                width: w,
+                                                height: h,
+                                                ..info
+                                            };
+                                            if let Some(item) =
+                                                displays.iter_mut().find(|d| d.index == info.index)
+                                            {
+                                                *item = info.clone();
+                                            }
+                                            input_sink.set_viewport(
+                                                info.origin_x,
+                                                info.origin_y,
+                                                info.width,
+                                                info.height,
+                                            );
+                                            log::info!(
+                                                "切换摄像头到 {}（{}x{}）",
+                                                info.name,
+                                                info.width,
+                                                info.height
+                                            );
+                                            current_index = info.index;
+                                            current_display = info.clone();
+                                            DisplayMsg::from_info(&info)
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("切换摄像头失败: {e}");
+                                        DisplayMsg::from_info(&current_display)
+                                    }
+                                }
+                            } else {
+                                DisplayMsg::from_info(&current_display)
+                            };
+                            if let Ok(bytes) = encode_json(&reply_info) {
+                                let _ = write_locked(&writer, FrameKind::Display, &bytes);
+                            }
+                        }
+                        continue;
+                    }
                     if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
                         // 全部显示器合并视图：按虚拟桌面坐标拼接各显示器采集源
                         if req.index == ALL_DISPLAYS_INDEX && current_index != ALL_DISPLAYS_INDEX {
@@ -2057,6 +2216,7 @@ fn stream_loop(
     backend: &Arc<dyn HostBackend>,
     state: &HostState,
     privacy: &Mutex<Box<dyn PrivacyShield>>,
+    view_camera: bool,
 ) {
     let mut frame = ScreenFrame::default();
     let mut jpeg: Vec<u8> = Vec::with_capacity(512 * 1024);
@@ -2077,7 +2237,8 @@ fn stream_loop(
 
     while !stop.load(Ordering::Relaxed) {
         // 0.1 隐私屏状态同步：本机 Ctrl+P 退出或放大镜降级切换后恢复对应采集源
-        if last_privacy_sync.elapsed() >= Duration::from_millis(200) {
+        // 摄像头会话不涉及隐私屏，跳过采集源重建
+        if !view_camera && last_privacy_sync.elapsed() >= Duration::from_millis(200) {
             last_privacy_sync = Instant::now();
             reconcile_privacy_capture(backend, state, slot, privacy);
         }

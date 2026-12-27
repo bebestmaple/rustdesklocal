@@ -248,6 +248,16 @@ pub fn display_label(d: &DisplayInfo) -> String {
     format!("{name}（{}×{}）{primary}", d.width, d.height)
 }
 
+/// 摄像头下拉框/提示使用的标签。
+pub(super) fn camera_label(d: &DisplayInfo) -> String {
+    let name = if d.name.trim().is_empty() {
+        format!("摄像头 {}", d.index + 1)
+    } else {
+        d.name.clone()
+    };
+    format!("{name}（{}×{}）", d.width, d.height)
+}
+
 // ============================================================
 // 码率/帧率统计
 // ============================================================
@@ -682,6 +692,8 @@ pub struct SessionView {
     recording: bool,
     /// 被控端是否授予会话录制权限
     recording_allowed: bool,
+    /// 是否为查看摄像头会话（参照 RustDesk View Camera）
+    view_camera: bool,
     /// 本会话录像保存目录（来自设置页 `video-save-directory` 配置，空值回退默认目录）
     recording_dir: PathBuf,
 }
@@ -696,13 +708,18 @@ impl SessionView {
         recording_dir: PathBuf,
     ) -> Self {
         let info = session.info().clone();
+        let view_camera = session.is_view_camera();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
         let mut displays = info.displays.clone();
         if displays.is_empty() {
             displays.push(DisplayInfo {
                 index: info.display_index,
-                name: "显示器 1".to_string(),
+                name: if view_camera {
+                    "摄像头 1".to_string()
+                } else {
+                    "显示器 1".to_string()
+                },
                 width: info.screen_width,
                 height: info.screen_height,
                 origin_x: 0,
@@ -710,15 +727,15 @@ impl SessionView {
                 primary: true,
             });
         }
-        // 下拉框末尾追加“全部显示器”合并视图（被控端按虚拟桌面坐标拼接）
-        if let Some(merged) = merged_display_info(&displays) {
+        // 下拉框末尾追加“全部显示器”合并视图（摄像头会话不提供合并视图）
+        if !view_camera && let Some(merged) = merged_display_info(&displays) {
             displays.push(merged);
         }
         let fps = info.fps.clamp(1, 60);
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
-        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音
-        let audio_allowed = session.permissions().audio;
+        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头会话不启用
+        let audio_allowed = !view_camera && session.permissions().audio;
         let audio_enabled = audio_allowed;
         let recording_allowed = session.permissions().recording;
         Self {
@@ -729,7 +746,7 @@ impl SessionView {
             texture_size: (0, 0),
             error: None,
             stats: SessionStats::new(Instant::now()),
-            clipboard_sync: true,
+            clipboard_sync: !view_camera,
             local_clipboard,
             last_clip_seq,
             last_synced_clip: None,
@@ -785,6 +802,7 @@ impl SessionView {
             voice_pending: false,
             recording: false,
             recording_allowed,
+            view_camera,
             recording_dir,
         }
     }
@@ -1133,7 +1151,19 @@ impl SessionView {
                     self.texture = None;
                     self.texture_size = (0, 0);
                     self.last_mouse = None;
-                    self.set_notice(format!("已切换显示器：{}", display_label(&info)));
+                    let label = if self.view_camera {
+                        camera_label(&info)
+                    } else {
+                        display_label(&info)
+                    };
+                    self.set_notice(format!(
+                        "已切换{}：{label}",
+                        if self.view_camera {
+                            "摄像头"
+                        } else {
+                            "显示器"
+                        }
+                    ));
                 }
                 Ok(ClientEvent::FileTransfer(update)) => {
                     if update.finished {
@@ -1250,7 +1280,7 @@ impl SessionView {
         if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
             self.last_clip_poll = now;
             let seq = self.local_clipboard.sequence_number();
-            if self.clipboard_sync {
+            if self.clipboard_sync && !self.view_camera {
                 if seq != self.last_clip_seq {
                     self.last_clip_seq = seq;
                     self.sync_local_clipboard();

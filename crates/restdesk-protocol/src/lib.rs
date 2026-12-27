@@ -26,8 +26,8 @@ pub use frame::{
 pub use key::KeyCode;
 pub use message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
-    AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, DirEntryInfo, DirOp,
-    DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart, FILE_CHUNK_HEADER_LEN,
+    AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, DirEntryInfo,
+    DirOp, DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart, FILE_CHUNK_HEADER_LEN,
     FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
     IMAGE_PAYLOAD_HEADER_LEN, ImagePayloadData, InputEvent, KeyboardMode, MAX_AUDIO_FRAME_DATA,
     MAX_FILE_CHUNK_DATA, MAX_PORT_FORWARD_CHUNK, MouseButton, OwnedClipboardImage, OwnedVideoFrame,

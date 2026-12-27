@@ -85,6 +85,7 @@ impl ServiceHostClient {
             PermissionKind::PrivacyMode => PermissionIpc::PrivacyMode,
             PermissionKind::Audio => PermissionIpc::Audio,
             PermissionKind::Recording => PermissionIpc::Recording,
+            PermissionKind::Camera => PermissionIpc::Camera,
         };
         match self.request(HostCommand::SetActivePermission { kind, enabled })? {
             HostReply::Bool { value } => Ok(value),

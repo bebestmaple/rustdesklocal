@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use restdesk_platform::system::{default_receive_dir, default_recording_dir};
 use restdesk_platform::{
     AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
-    ScreenCaptureOptions, ScreenSource, create_clipboard, create_input_sink, create_privacy_shield,
-    create_screen_source, create_screen_source_for, create_screen_source_for_with_options,
-    create_screen_source_with_options, list_displays,
+    ScreenCaptureOptions, ScreenSource, create_camera_source, create_clipboard, create_input_sink,
+    create_privacy_shield, create_screen_source, create_screen_source_for,
+    create_screen_source_for_with_options, create_screen_source_with_options, list_cameras,
+    list_displays,
 };
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
@@ -72,6 +73,19 @@ pub trait HostBackend: Send + Sync {
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         let _ = index;
         self.create_screen()
+    }
+    /// 是否支持查看摄像头（参照 RustDesk View Camera）。
+    fn supports_camera(&self) -> bool {
+        false
+    }
+    /// 枚举本机摄像头（以显示器结构承载序号、名称与分辨率）。
+    fn list_cameras(&self) -> Vec<DisplayInfo> {
+        Vec::new()
+    }
+    /// 按序号创建摄像头采集源。
+    fn create_camera(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        let _ = index;
+        Err(PlatformError::Unsupported("摄像头采集"))
     }
     /// 按采集选项与显示器序号创建采集源（默认忽略选项）。
     fn create_screen_for_with_options(
@@ -171,6 +185,29 @@ impl HostBackend for SystemBackend {
 
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         create_screen_source_for(index)
+    }
+
+    fn supports_camera(&self) -> bool {
+        cfg!(windows)
+    }
+
+    fn list_cameras(&self) -> Vec<DisplayInfo> {
+        list_cameras()
+            .into_iter()
+            .map(|cam| DisplayInfo {
+                index: cam.index,
+                name: cam.name,
+                width: cam.width,
+                height: cam.height,
+                origin_x: 0,
+                origin_y: 0,
+                primary: cam.index == 0,
+            })
+            .collect()
+    }
+
+    fn create_camera(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        create_camera_source(index)
     }
 
     fn create_screen_for_with_options(
@@ -415,6 +452,8 @@ pub struct ActiveClient {
     from_switch: Arc<AtomicBool>,
     /// 当前会话的实时权限（被控端本机页可随会话切换）
     permissions: Arc<RwLock<Permissions>>,
+    /// 是否为查看摄像头会话（参照 RustDesk View Camera，仅允许摄像头相关权限）
+    view_camera: Arc<AtomicBool>,
 }
 
 impl ActiveClient {
@@ -431,6 +470,7 @@ impl ActiveClient {
             encrypted: Arc::new(AtomicBool::new(false)),
             from_switch: Arc::new(AtomicBool::new(false)),
             permissions: Arc::new(RwLock::new(permissions)),
+            view_camera: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -444,8 +484,22 @@ impl ActiveClient {
         *self.permissions.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 是否为查看摄像头会话。
+    pub fn is_view_camera(&self) -> bool {
+        self.view_camera.load(Ordering::Relaxed)
+    }
+
+    /// 标记本会话为查看摄像头会话（同时只允许调整录制权限）。
+    pub fn mark_view_camera(&self) {
+        self.view_camera.store(true, Ordering::Relaxed);
+    }
+
     /// 修改某一项会话权限。
     pub fn set_permission(&self, kind: PermissionKind, enabled: bool) {
+        // 摄像头会话只允许主控端查看摄像头与录制，其他权限固定关闭，避免本机误开
+        if self.is_view_camera() && kind != PermissionKind::Recording {
+            return;
+        }
         let mut p = self.permissions.write().unwrap_or_else(|e| e.into_inner());
         p.set(kind, enabled);
     }

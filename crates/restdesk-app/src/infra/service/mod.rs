@@ -154,6 +154,7 @@ fn active_client_view(client: ActiveClient) -> ActiveClientView {
         encrypted: client.is_encrypted(),
         permissions: client.permissions(),
         from_switch: client.is_from_switch(),
+        view_camera: client.is_view_camera(),
     }
 }
 

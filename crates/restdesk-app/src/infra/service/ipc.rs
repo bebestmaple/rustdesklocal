@@ -110,6 +110,7 @@ pub enum PermissionIpc {
     PrivacyMode,
     Audio,
     Recording,
+    Camera,
 }
 
 impl PermissionIpc {
@@ -122,6 +123,7 @@ impl PermissionIpc {
             Self::PrivacyMode => restdesk_protocol::PermissionKind::PrivacyMode,
             Self::Audio => restdesk_protocol::PermissionKind::Audio,
             Self::Recording => restdesk_protocol::PermissionKind::Recording,
+            Self::Camera => restdesk_protocol::PermissionKind::Camera,
         }
     }
 }
@@ -201,6 +203,9 @@ pub struct ActiveClientView {
     pub permissions: Permissions,
     /// 本次会话是否通过切换控制端回连建立
     pub from_switch: bool,
+    /// 是否为查看摄像头会话（参照 RustDesk View Camera）
+    #[serde(default)]
+    pub view_camera: bool,
 }
 
 /// 被控端收到切换控制端请求后，待桌面端取出并发起反向连接的任务。

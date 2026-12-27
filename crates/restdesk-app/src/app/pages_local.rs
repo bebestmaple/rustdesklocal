@@ -380,9 +380,17 @@ impl RustDeskLocalApp {
                         match self.host_snapshot.active.clone() {
                             Some(client) => {
                                 ui.label(
-                                    RichText::new(format!("正在被控：{}", client.name))
-                                        .strong()
-                                        .color(colors::SUCCESS),
+                                    RichText::new(format!(
+                                        "{}：{}",
+                                        if client.view_camera {
+                                            "正在查看摄像头"
+                                        } else {
+                                            "正在被控"
+                                        },
+                                        client.name
+                                    ))
+                                    .strong()
+                                    .color(colors::SUCCESS),
                                 );
                                 ui.label(theme::muted(format!("来源地址：{}", client.addr)));
                                 ui.label(theme::muted(format!(
@@ -395,22 +403,18 @@ impl RustDeskLocalApp {
                                     theme::format_bytes(client.bytes),
                                     client.fps
                                 )));
-                                ui.label(theme::muted(format!(
-                                    "隐私屏：{}",
-                                    if client.privacy_on { "已开启" } else { "未开启" }
-                                )));
-                                ui.label(theme::muted(format!(
-                                    "传输加密：{} · 本机键鼠锁定：{}",
-                                    if client.encrypted { "加密" } else { "明文" },
-                                    if client.privacy_locked { "已锁定" } else { "未锁定" }
-                                )));
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("本次会话权限").size(13.0));
-                                let mut perms = client.permissions;
-                                for kind in PermissionKind::ALL {
-                                    let mut enabled = perms.get(kind);
-                                    if ui.checkbox(&mut enabled, kind.zh_name()).changed() {
-                                        if let Err(e) = self.host_set_active_permission(kind, enabled)
+                                if client.view_camera {
+                                    ui.label(theme::muted(format!(
+                                        "传输加密：{}",
+                                        if client.encrypted { "加密" } else { "明文" }
+                                    )));
+                                    let mut recording = client.permissions.recording;
+                                    if ui.checkbox(&mut recording, "会话录制").changed() {
+                                        if let Err(e) = self
+                                            .host_set_active_permission(
+                                                PermissionKind::Recording,
+                                                recording,
+                                            )
                                         {
                                             self.push_toast(
                                                 format!("切换会话权限失败：{e}"),
@@ -418,12 +422,38 @@ impl RustDeskLocalApp {
                                             );
                                         }
                                     }
-                                    perms.set(kind, enabled);
+                                } else {
+                                    ui.label(theme::muted(format!(
+                                        "隐私屏：{}",
+                                        if client.privacy_on { "已开启" } else { "未开启" }
+                                    )));
+                                    ui.label(theme::muted(format!(
+                                        "传输加密：{} · 本机键鼠锁定：{}",
+                                        if client.encrypted { "加密" } else { "明文" },
+                                        if client.privacy_locked { "已锁定" } else { "未锁定" }
+                                    )));
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new("本次会话权限").size(13.0));
+                                    let mut perms = client.permissions;
+                                    for kind in PermissionKind::ALL {
+                                        let mut enabled = perms.get(kind);
+                                        if ui.checkbox(&mut enabled, kind.zh_name()).changed() {
+                                            if let Err(e) =
+                                                self.host_set_active_permission(kind, enabled)
+                                            {
+                                                self.push_toast(
+                                                    format!("切换会话权限失败：{e}"),
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        perms.set(kind, enabled);
+                                    }
                                 }
-                                if ui.button("打开文字聊天").clicked() {
+                                if !client.view_camera && ui.button("打开文字聊天").clicked() {
                                     self.host_chat_open = true;
                                 }
-                                if client.from_switch {
+                                if !client.view_camera && client.from_switch {
                                     ui.add_space(4.0);
                                     let btn = egui::Button::new(
                                         RichText::new("切回控制端").color(Color32::WHITE),

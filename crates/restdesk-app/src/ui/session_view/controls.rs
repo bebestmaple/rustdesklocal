@@ -204,10 +204,18 @@ impl SessionView {
             return;
         }
         match self.session.send_display(index) {
-            Ok(()) => self.set_notice("正在切换显示器…"),
+            Ok(()) => self.set_notice(if self.view_camera {
+                "正在切换摄像头…"
+            } else {
+                "正在切换显示器…"
+            }),
             Err(e) => {
-                log::warn!("切换显示器失败: {e}");
-                self.set_notice(format!("切换显示器失败：{e}"));
+                log::warn!("切换采集源失败: {e}");
+                self.set_notice(if self.view_camera {
+                    format!("切换摄像头失败：{e}")
+                } else {
+                    format!("切换显示器失败：{e}")
+                });
             }
         }
     }

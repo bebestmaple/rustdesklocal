@@ -33,6 +33,10 @@ pub struct TestBackend {
     audio: bool,
     /// 测试观测：音频线程每次创建采集时传入的输入设备名称
     audio_inputs: Arc<Mutex<Vec<String>>>,
+    /// 合成摄像头列表（序号、名称、分辨率）
+    cameras: Vec<DisplayInfo>,
+    /// 测试观测：创建摄像头采集源的次数
+    camera_created: Arc<AtomicUsize>,
 }
 
 impl TestBackend {
@@ -74,6 +78,8 @@ impl TestBackend {
             system_actions: Arc::new(Mutex::new(Vec::new())),
             audio: false,
             audio_inputs: Arc::new(Mutex::new(Vec::new())),
+            cameras: Vec::new(),
+            camera_created: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -81,6 +87,43 @@ impl TestBackend {
     pub fn with_audio(mut self) -> Self {
         self.audio = true;
         self
+    }
+
+    /// 启用一台合成摄像头（默认无摄像头，避免普通会话测试受影响）。
+    pub fn with_camera(mut self, width: u32, height: u32) -> Self {
+        self.cameras = vec![DisplayInfo {
+            index: 0,
+            name: "测试摄像头".into(),
+            width,
+            height,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+        }];
+        self
+    }
+
+    /// 启用多台合成摄像头，序号按传入顺序从 0 递增。
+    pub fn with_cameras(mut self, cameras: &[(u32, u32)]) -> Self {
+        self.cameras = cameras
+            .iter()
+            .enumerate()
+            .map(|(i, (w, h))| DisplayInfo {
+                index: i as u32,
+                name: format!("测试摄像头 {}", i + 1),
+                width: *w,
+                height: *h,
+                origin_x: 0,
+                origin_y: 0,
+                primary: i == 0,
+            })
+            .collect();
+        self
+    }
+
+    /// 已创建过的摄像头采集源数量。
+    pub fn camera_created_count(&self) -> usize {
+        self.camera_created.load(Ordering::Relaxed)
     }
 
     /// 已执行过的远程系统快捷动作。
@@ -372,6 +415,24 @@ impl HostBackend for TestBackend {
 
     fn list_displays(&self) -> Vec<DisplayInfo> {
         self.displays.clone()
+    }
+
+    fn supports_camera(&self) -> bool {
+        !self.cameras.is_empty()
+    }
+
+    fn list_cameras(&self) -> Vec<DisplayInfo> {
+        self.cameras.clone()
+    }
+
+    fn create_camera(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        let cam = self
+            .cameras
+            .iter()
+            .find(|c| c.index == index)
+            .ok_or_else(|| PlatformError::Api(format!("摄像头序号不存在: {index}")))?;
+        self.camera_created.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(SyntheticScreenSource::new(cam.width, cam.height)))
     }
 
     fn create_input(&self) -> Box<dyn InputSink> {

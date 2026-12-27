@@ -14,6 +14,7 @@
 
 pub mod audio;
 pub mod audio_codec;
+pub mod camera;
 pub mod clipboard;
 pub mod input;
 pub mod keymap;
@@ -25,6 +26,8 @@ pub mod system;
 mod windows;
 #[cfg(windows)]
 mod windows_audio;
+#[cfg(windows)]
+mod windows_camera;
 #[cfg(windows)]
 mod windows_dxgi;
 #[cfg(windows)]
@@ -41,6 +44,7 @@ pub use audio::{
 pub use audio_codec::{
     AudioEncoder, AudioPlayback, AudioPlayer, MAX_AUDIO_ZERO_COUNT, VoiceCaptureHandle,
 };
+pub use camera::{CameraInfo, create_camera_source, list_cameras};
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
 pub use privacy::{
