@@ -337,14 +337,19 @@ fn 后台录制在切换显示器分辨率及时间戳回退时拆分文件() {
     // 同一显示器同分辨率两帧
     switch.write_frame(&owned(0, 100, 80, jpeg(10, 1)), 0);
     switch.write_frame(&owned(40, 100, 80, jpeg(12, 2)), 0);
+    // 遵循 RustDesk MIN_SECS=1：每个分段文件需持续满 1 秒才会保留
+    std::thread::sleep(std::time::Duration::from_millis(1050));
     // 分辨率变化 → 另起文件
     switch.write_frame(&owned(50, 200, 160, jpeg(14, 3)), 0);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
     // 显示器切换 → 另起文件
     switch.write_frame(&owned(60, 200, 160, jpeg(16, 4)), 1);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
     // 非法帧被跳过并记录错误
     switch.write_frame(&owned(70, 200, 160, vec![0, 1, 2, 3]), 1);
     // 时间戳回退 → 另起文件
     switch.write_frame(&owned(30, 200, 160, jpeg(18, 5)), 1);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
 
     let summary = switch.stop().unwrap();
     assert!(!switch.is_recording());
@@ -435,6 +440,7 @@ fn 被控端传入方向录制写出_incoming_前缀文件并可使用原始帧�
     let frame = jpeg(12, 5);
     switch.write_frame_data(0, 80, 60, 2, &frame);
     switch.write_frame_data(33, 80, 60, 2, &frame);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
     let summary = switch.stop().unwrap();
     assert_eq!(summary.frames, 2);
     assert_eq!(summary.files.len(), 1);
@@ -450,4 +456,29 @@ fn 被控端传入方向录制写出_incoming_前缀文件并可使用原始帧�
     let bytes = std::fs::read(&summary.files[0]).unwrap();
     assert_eq!(&bytes[0..4], b"RIFF");
     assert_eq!(&bytes[8..12], b"AVI ");
+}
+
+#[test]
+fn 不足一秒的录像在停止时自动删除() {
+    let tmp = TempDir::new("short");
+    let switch = RecorderSwitch::new();
+    switch
+        .start(
+            tmp.0.clone(),
+            "123456789".to_string(),
+            RecordingDirection::Outgoing,
+        )
+        .unwrap();
+    switch.write_frame_data(0, 80, 60, 0, &jpeg(12, 1));
+    // 立即停止：写入器存在时间不足 MIN_RECORDING_SECS，收尾后文件应被删除
+    let summary = switch.stop().unwrap();
+    assert_eq!(summary.frames, 1);
+    assert!(summary.files.is_empty(), "不足 1 秒的录像不应记入保存列表");
+    assert_eq!(summary.duration_ms, 0);
+    let avi_count = std::fs::read_dir(&tmp.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "avi"))
+        .count();
+    assert_eq!(avi_count, 0, "不足 1 秒的录像文件应已删除");
 }

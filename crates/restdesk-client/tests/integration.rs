@@ -2221,10 +2221,24 @@ fn 会话录制将远端画面写入_mjpeg_avi_并在停止时收尾() {
     }
     assert!(frames >= 3, "应在录制期间收到至少 3 帧，实际 {frames}");
 
+    // 录像需满 1 秒才会保留（RustDesk MIN_SECS 规则），期间继续读取事件避免队列堆积
+    let deadline = Instant::now() + Duration::from_millis(1100);
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Frame(_)) => frames += 1,
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
     let summary = session.stop_recording().unwrap();
     assert!(!session.is_recording());
     assert!(summary.files.len() >= 1, "应至少生成一个录像文件");
-    assert_eq!(summary.frames, frames, "录制帧数应与收到的画面帧数一致");
+    assert!(
+        summary.frames >= frames,
+        "录制帧数应不少于测试期间取出的画面帧数：录制 {}，取出 {frames}",
+        summary.frames
+    );
     assert!(summary.duration_ms > 0);
     assert!(
         summary.errors.is_empty(),
@@ -2273,7 +2287,8 @@ fn 断开会话时自动收尾正在进行的录像() {
         .is_some(),
         "应收到视频帧"
     );
-    // 未手动停止录制，直接关闭会话：close/Drop 应自动收尾并写入索引
+    // 未手动停止录制，持续超过 1 秒后直接关闭会话：close/Drop 应自动收尾并写入索引
+    sleep(Duration::from_millis(1100));
     session.close();
     let files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
@@ -2340,6 +2355,8 @@ fn 被控端开启传入会话自动录制时写入_incoming_录像且不依赖�
         .is_some(),
         "应收到视频帧"
     );
+    // 被控端传入录制需满 1 秒才会保留（RustDesk MIN_SECS 规则）
+    sleep(Duration::from_millis(1100));
     session.close();
     assert!(
         wait_until(Duration::from_secs(4), || !state.is_busy()),

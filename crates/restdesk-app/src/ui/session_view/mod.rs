@@ -821,8 +821,12 @@ impl SessionView {
     pub(super) fn toggle_recording(&mut self) {
         if self.recording {
             match self.session.stop_recording() {
-                Ok(summary) if summary.files.is_empty() => {
+                Ok(summary) if summary.files.is_empty() && summary.frames == 0 => {
                     self.set_notice("已停止录制（未录制到画面）");
+                }
+                Ok(summary) if summary.files.is_empty() => {
+                    // 参照 RustDesk：不足 1 秒的录像收尾时自动删除
+                    self.set_notice("已停止录制（录像不足 1 秒，未保存）");
                 }
                 Ok(summary) if summary.files.len() == 1 => {
                     self.set_notice(format!("录像已保存：{}", summary.files[0].display()));

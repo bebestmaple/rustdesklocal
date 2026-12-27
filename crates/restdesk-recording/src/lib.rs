@@ -14,12 +14,15 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use restdesk_protocol::ALL_DISPLAYS_INDEX;
 use restdesk_protocol::OwnedVideoFrame;
 
 /// 录像文件扩展名（MJPEG AVI）。
 pub const RECORDING_EXTENSION: &str = "avi";
+/// 录像最短保留时长（整秒）；收尾时不足该时长的文件会被删除（对应 RustDesk `record.rs` 的 `MIN_SECS = 1`）。
+pub const MIN_RECORDING_SECS: u64 = 1;
 /// AVI 单文件大小上限（RIFF 32 位长度字段限制为 4 GiB，预留尾部索引与对齐余量）。
 const MAX_AVI_BYTES: u64 = u32::MAX as u64 - 65_536;
 /// 单次录制保留的错误条目上限，避免持续失败时无限占用内存。
@@ -631,6 +634,8 @@ struct OpenRecorder {
     width: u16,
     height: u16,
     writer: MjpegAviWriter<File>,
+    /// 写入器创建时刻（首帧到达时创建，对应 RustDesk `RecorderApi` 的 `start: Instant::now()`）
+    started: Instant,
 }
 
 fn push_error(errors: &mut Vec<String>, msg: String) {
@@ -654,6 +659,18 @@ fn finish_current(
             // 未写入任何帧的空文件直接清理，避免在录像目录留下无法播放的文件
             drop(file);
             let _ = std::fs::remove_file(&rec.path);
+        }
+        // 参照 RustDesk 的 `MIN_SECS` 规则：不足 1 秒的录像收尾后直接删除，不记入保存列表
+        Ok((file, summary)) if rec.started.elapsed() < Duration::from_secs(MIN_RECORDING_SECS) => {
+            drop(file);
+            let _ = std::fs::remove_file(&rec.path);
+            log::info!(
+                "录像不足 {} 秒，已删除：{}（{} 帧，{} ms）",
+                MIN_RECORDING_SECS,
+                rec.path.display(),
+                summary.frames,
+                summary.duration_ms
+            );
         }
         Ok((_file, summary)) => {
             log::info!(
@@ -693,6 +710,7 @@ fn open_recorder(
                     width,
                     height,
                     writer,
+                    started: Instant::now(),
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
