@@ -490,6 +490,7 @@ impl RustDeskLocalApp {
         new_cfg.auto_record_outgoing = self.settings_auto_record_outgoing;
         new_cfg.auto_record_incoming = self.settings_auto_record_incoming;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
+        new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
         new_cfg.encryption_mode = self.settings_encryption;
         new_cfg.privacy_lock_input = self.settings_privacy_lock;
         new_cfg.keyboard_mode = self.settings_keyboard_mode;
@@ -555,8 +556,7 @@ impl RustDeskLocalApp {
         // 无需重启即可生效的项：帧率、质量、密码验证/审批、权限、IP 规则、传输加密
         if let Some(h) = &self.host {
             service::apply_live_settings(&h.state(), &new_cfg);
-            // 本地模式下录像目录随设置热更新，后续会话按新目录保存录像；
-            // 服务模式固定使用 ProgramData 服务目录，不在此处覆盖。
+            // 本地模式下录像目录随设置热更新，后续会话按新目录保存录像。
             h.state().set_recording_dir(&new_cfg.recording_directory());
         }
         self.cfg = new_cfg;
@@ -600,6 +600,32 @@ impl RustDeskLocalApp {
             Err(e) => {
                 self.settings_message = Some((format!("保存录像目录失败: {e}"), true));
                 self.push_toast("保存录像目录失败", true);
+            }
+        }
+    }
+
+    /// 立即保存服务模式传入录像目录并通知后台服务热更新。
+    pub(super) fn set_service_recording_dir_now(&mut self, dir: String) {
+        let trimmed = dir.trim().to_string();
+        let mut cfg = AppConfig::load(&self.cfg_path);
+        cfg.service_recording_dir = trimmed.clone();
+        match cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+            Ok(()) => {
+                let service_dir = cfg.service_recording_directory();
+                self.settings_service_recording_dir = trimmed;
+                self.cfg.service_recording_dir = cfg.service_recording_dir.clone();
+                if let Err(e) = self.host_reload_config() {
+                    self.settings_message =
+                        Some((format!("服务录像目录保存后应用失败: {e}"), true));
+                    self.push_toast("后台服务应用录像目录失败", true);
+                    return;
+                }
+                let _ = std::fs::create_dir_all(&service_dir);
+                self.push_toast("服务录像目录已更新", false);
+            }
+            Err(e) => {
+                self.settings_message = Some((format!("保存服务录像目录失败: {e}"), true));
+                self.push_toast("保存服务录像目录失败", true);
             }
         }
     }

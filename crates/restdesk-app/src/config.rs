@@ -90,6 +90,10 @@ pub struct AppConfig {
     /// 本机录像保存目录（对应 RustDesk 本地配置项 `video-save-directory`；为空时使用 `Videos\RustDeskLocal`）
     #[serde(default)]
     pub recording_dir: String,
+    /// 后台服务模式传入录像保存目录（对应 RustDesk `windows-service-video-save-directory`；
+    /// 仅接受绝对路径，为空或非法时回退 `%ProgramData%\RustDeskLocal\recording`）
+    #[serde(default)]
+    pub service_recording_dir: String,
     /// 被控端传输加密设置（关闭 / 优先 / 强制，默认优先）
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
@@ -156,6 +160,7 @@ impl Default for AppConfig {
             auto_record_outgoing: false,
             auto_record_incoming: false,
             recording_dir: String::new(),
+            service_recording_dir: String::new(),
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             keyboard_mode: KeyboardMode::Translate,
@@ -183,6 +188,11 @@ impl AppConfig {
     /// 保留相对路径原样（不做 `~` 展开），空值使用用户录像目录。
     pub fn recording_directory(&self) -> PathBuf {
         effective_recording_dir(&self.recording_dir)
+    }
+
+    /// 后台服务模式传入录像保存目录。
+    pub fn service_recording_directory(&self) -> PathBuf {
+        effective_service_recording_dir(&self.service_recording_dir)
     }
 
     /// 记录一次成功连接：写入最近连接（按地址去重、最近在前、超过上限截断）。
@@ -231,6 +241,17 @@ pub fn effective_recording_dir(value: &str) -> PathBuf {
         default_recording_dir()
     } else {
         PathBuf::from(trimmed)
+    }
+}
+
+/// 解析后台服务录像保存目录：去首尾空白后必须为绝对路径，否则回退默认服务目录。
+/// 对应 RustDesk `validate_windows_service_video_save_directory` 的取值规则。
+pub fn effective_service_recording_dir(value: &str) -> PathBuf {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        restdesk_platform::system::service_recording_dir()
     }
 }
 
@@ -385,6 +406,12 @@ impl AppConfig {
         let recording_dir = self.recording_dir.trim().to_string();
         if recording_dir != self.recording_dir {
             self.recording_dir = recording_dir;
+            changed = true;
+        }
+        // 后台服务录像目录同样只裁剪空白；非绝对路径在解析时忽略并回退默认服务目录。
+        let service_recording_dir = self.service_recording_dir.trim().to_string();
+        if service_recording_dir != self.service_recording_dir {
+            self.service_recording_dir = service_recording_dir;
             changed = true;
         }
         if !self.fixed_password.is_empty() {
@@ -805,6 +832,32 @@ mod tests {
         assert!(!cfg.auto_record_outgoing);
         assert!(!cfg.auto_record_incoming);
         assert!(cfg.recording_dir.is_empty());
+        assert!(cfg.service_recording_dir.is_empty());
+    }
+
+    #[test]
+    fn 服务录像目录仅接受绝对路径且空值回退默认目录() {
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            service_recording_dir: r"  D:\SvcRec  ".into(),
+            ..Default::default()
+        };
+        assert!(cfg.sanitize("seed"));
+        assert_eq!(cfg.service_recording_dir, r"D:\SvcRec");
+        assert_eq!(
+            cfg.service_recording_directory(),
+            PathBuf::from(r"D:\SvcRec")
+        );
+        assert!(!cfg.sanitize("seed"));
+
+        // 空值与相对路径均回退默认服务目录
+        for invalid in ["   ", "recordings", r#""D:\SvcRec""#] {
+            cfg.service_recording_dir = invalid.into();
+            assert_eq!(
+                cfg.service_recording_directory(),
+                restdesk_platform::system::service_recording_dir()
+            );
+        }
     }
 
     #[test]

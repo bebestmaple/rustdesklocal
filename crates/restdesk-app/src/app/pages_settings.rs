@@ -153,14 +153,16 @@ impl RustDeskLocalApp {
                 ui.checkbox(&mut self.settings_auto_record_outgoing, "自动录制传出会话");
                 ui.add_space(4.0);
 
-                // 参照 RustDesk：服务模式下传入录像落在服务目录且只展示；用户目录可打开并更改
+                // 服务模式下传入录像落在可配置的服务目录；用户目录用于传出会话录制
                 let user_dir =
                     crate::config::effective_recording_dir(&self.settings_recording_dir);
                 let user_dir_exists = user_dir.is_dir();
                 let user_dir_text = user_dir.display().to_string();
-                let service_dir = self
-                    .service_installed
-                    .then(restdesk_platform::system::service_recording_dir);
+                let service_dir = self.service_installed.then(|| {
+                    crate::config::effective_service_recording_dir(
+                        &self.settings_service_recording_dir,
+                    )
+                });
                 if let Some(svc_dir) = &service_dir {
                     let svc_exists = svc_dir.is_dir();
                     let svc_text = svc_dir.display().to_string();
@@ -174,6 +176,17 @@ impl RustDeskLocalApp {
                             }
                         } else {
                             ui.weak(&svc_text);
+                        }
+                        if ui.button("更改").clicked() {
+                            let picked = crate::infra::file_dialog::pick_directory(
+                                "选择服务录像保存目录",
+                                svc_exists.then_some(svc_dir.as_path()),
+                            );
+                            if let Some(dir) = picked {
+                                self.set_service_recording_dir_now(
+                                    dir.to_string_lossy().to_string(),
+                                );
+                            }
                         }
                     });
                 }

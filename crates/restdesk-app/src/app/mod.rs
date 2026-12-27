@@ -174,6 +174,8 @@ pub struct RustDeskLocalApp {
     settings_auto_record_outgoing: bool,
     /// 设置页：录像保存目录（空串表示使用默认 `Videos\RustDeskLocal`）
     settings_recording_dir: String,
+    /// 设置页：后台服务模式传入录像保存目录（空串表示使用默认 ProgramData 目录）
+    settings_service_recording_dir: String,
     settings_fixed_pwd: String,
     /// 设置页：是否启用双重认证（2FA）
     settings_totp_enabled: bool,
@@ -275,6 +277,7 @@ impl RustDeskLocalApp {
             settings_auto_record_outgoing: cfg.auto_record_outgoing,
             settings_auto_record_incoming: cfg.auto_record_incoming,
             settings_recording_dir: cfg.recording_dir.clone(),
+            settings_service_recording_dir: cfg.service_recording_dir.clone(),
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
             settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,

@@ -255,8 +255,16 @@ impl WorkerRuntime {
         let cfg = AppConfig::load_or_init_scoped(&path, &seed, SecretScope::Machine);
         let receive_dir = restdesk_platform::system::service_receive_dir();
         let _ = fs::create_dir_all(&receive_dir);
-        // 服务模式（LocalSystem）录像写到 ProgramData 下的安装数据目录
-        let recording_dir = restdesk_platform::system::service_recording_dir();
+        // 服务模式录像目录：取配置中的绝对路径，否则回退 ProgramData 下的安装数据目录
+        let recording_dir = cfg.service_recording_directory();
+        if !cfg.service_recording_dir.trim().is_empty()
+            && !std::path::Path::new(cfg.service_recording_dir.trim()).is_absolute()
+        {
+            log::warn!(
+                "配置的服务录像目录不是绝对路径，已回退默认目录: {}",
+                cfg.service_recording_dir
+            );
+        }
         let mut rt = Self {
             token,
             cfg,
@@ -372,6 +380,11 @@ impl WorkerRuntime {
             || old.discovery_port != new_cfg.discovery_port
             || (new_cfg.discovery_enabled && self.discovery.is_none());
         self.cfg = new_cfg;
+        let recording_dir = self.cfg.service_recording_directory();
+        if recording_dir != self.recording_dir {
+            log::info!("服务模式录像目录已更新为 {}", recording_dir.display());
+            self.recording_dir = recording_dir;
+        }
 
         let host_rebuilt = host_restart || self.host.is_none();
         if host_rebuilt {
@@ -380,6 +393,7 @@ impl WorkerRuntime {
             self.restart_discovery();
         } else if let Some(h) = &self.host {
             apply_live_settings(&h.state(), &self.cfg);
+            h.state().set_recording_dir(&self.recording_dir);
             if discovery_restart {
                 self.restart_discovery();
             }
