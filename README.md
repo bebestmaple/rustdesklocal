@@ -73,7 +73,8 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **端口转发**：参照 RustDesk 的本地端口转发，会话内可把本机 `127.0.0.1` 端口经被控端转发到其可达的局域网目标地址（如 `127.0.0.1:3389`），支持多连接与随时停止；被控端只允许连接私有/回环地址。
 - **自动更新**：设置页可手动检查更新，也可开启启动时自动检查；从 GitHub Releases 读取签名更新元数据（`rustdesklocal-update.json` 与 `.sig`），验证 Ed25519 签名后下载新版 `RustDeskLocal.exe`，按签名元数据校验大小与 SHA256，替换当前程序后自动重启（仅 Windows）。
 - **防火墙放行与 UAC 提权**：设置页提供「以管理员身份重启（UAC 提权）」按钮（参照 RustDesk Elevate 通过 `ShellExecuteW(runas)` 重新启动自身，成功后退出当前实例）；防火墙规则块默认折叠，展开后可「一键放行（需管理员权限）」调用 `netsh` 添加 UDP 发现与 TCP 控制入站规则，并展示可复制的命令。
-- **命令行**：`--selftest`（真实截屏 + 本机回环连接自检）、`--version`、`--help`。
+- **脱敏诊断包**：设置页「文件位置」可点击「导出诊断包…」选择保存位置，或命令行运行 `--export-diagnostics <输出.zip>`。诊断包包含 `summary.json`、`config.redacted.json`、脱敏后的桌面端与后台服务日志（`logs/desktop|service/*.log*`）及 `manifest.json`；仅保留版本、系统架构、功能开关与计数，IPv4/IPv6 地址、设备码、主机名与用户目录用户名均替换为占位符，不包含密码、密钥、IP 规则、收藏/最近连接设备或路径。该功能为项目额外排障加固，并非照搬 RustDesk 既有功能。
+- **命令行**：`--selftest`（真实截屏 + 本机回环连接自检）、`--export-diagnostics <输出.zip>`（导出脱敏诊断包）、`--version`、`--help`。
 
 ---
 
@@ -190,6 +191,7 @@ RustDeskLocal --help / -h                  打印帮助
 | 后台服务日志 | `%ProgramData%\RustDeskLocal\logs\service.log`（服务与 worker 共用） |
 | 文件接收目录 | 本地模式：`%USERPROFILE%\Downloads\RustDeskLocal`；服务模式：`%PUBLIC%\Downloads\RustDeskLocal`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
 | 自检证据帧与报告 | `--selftest` 时由 `--out` 指定，默认 `selftest-output\` |
+| 脱敏诊断包 | 设置页「导出诊断包…」选择位置，或 `--export-diagnostics <输出.zip>`；可离线解压查看，不含密码、密钥、设备码、主机名与 IP 地址 |
 
 配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（`aeadv1:<nonce_hex>:<ciphertext_hex>` 密文，密钥在同目录 `config.key`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`ip_whitelist`、`ip_blacklist`、`fps`、`quality`、`dxgi_capture`（默认 `true`，是否使用 DirectX 捕获屏幕）、`adaptive_bitrate`（默认 `true`，是否启用自适应码率）、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。永久密码不写明文，仅接受跨平台 `aeadv1:` 密文；非法或无法解密的密文会被清空并告警。配置缺少新增字段时使用默认值（权限默认全部允许，`dxgi_capture` 与 `adaptive_bitrate` 默认开启）；非法字段加载时自动修正。
 
@@ -236,7 +238,7 @@ RustDeskLocal --help / -h                  打印帮助
 │           ├── shortcuts.rs   远程会话快捷键配置、默认绑定、匹配、冲突与键名映射
 │           ├── selftest.rs    程序自检
 │           ├── app/           主应用（状态与入口、生命周期、连接流程、页面、快捷键配置子页、纯函数辅助）
-│           ├── infra/         基础设施（日志、密钥保护、后台服务与 IPC、系统集成、自动更新、原生对话框、按键映射）
+│           ├── infra/         基础设施（日志、脱敏诊断包、密钥保护、后台服务与 IPC、系统集成、自动更新、原生对话框、按键映射）
 │           ├── session/       会话帧解码管线与端口转发
 │           └── ui/            主题与会话视图（session_view/ 按渲染、文件管理、文件传输、剪贴板与控制窗口拆分）
 ├── docs/architecture.md       架构设计文档
@@ -255,7 +257,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 75 + 传输 24 + 平台 75 + 被控端 87 + 主控端 70（12 单测 + 58 集成）+ 录制 9 + 更新验签 10 + 桌面端 105 = 455 项；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
+# 全量单元/集成测试（协议 75 + 传输 24 + 平台 75 + 被控端 87 + 主控端 70（12 单测 + 58 集成）+ 录制 9 + 更新验签 10 + 桌面端 110 = 460 项；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
 cargo test --workspace
 
 # 构建发布版

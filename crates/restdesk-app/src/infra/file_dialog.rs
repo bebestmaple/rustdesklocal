@@ -169,20 +169,34 @@ pub fn pick_folder() -> Vec<PathBuf> {
 
 /// 统一把截图保存路径的扩展名规范为 `.png`（用户填写其它扩展名或无扩展名时自动替换）。
 pub fn ensure_png_extension(path: PathBuf) -> PathBuf {
-    let is_png = path
+    ensure_extension(path, "png")
+}
+
+/// 统一把诊断包保存路径的扩展名规范为 `.zip`。
+pub fn ensure_zip_extension(path: PathBuf) -> PathBuf {
+    ensure_extension(path, "zip")
+}
+
+fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
+    let is_ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if is_png {
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if is_ext {
         path
     } else {
-        path.with_extension("png")
+        path.with_extension(ext)
     }
 }
 
-/// 弹出系统“另存为”对话框让用户选择截图保存位置；取消时返回 `None`。
+/// 弹出系统“另存为”对话框的公共实现。
 #[cfg(windows)]
-pub fn pick_save_png(default_name: &str) -> Option<PathBuf> {
+fn pick_save_file(
+    default_name: &str,
+    title_text: &str,
+    filter_text: &str,
+    ext: &str,
+) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
         OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -194,11 +208,12 @@ pub fn pick_save_png(default_name: &str) -> Option<PathBuf> {
     if default_wide.len() < BUF_LEN {
         buf[..default_wide.len()].copy_from_slice(&default_wide);
     }
-    let filter: Vec<u16> = "PNG 图片\0*.png\0所有文件\0*.*\0\0"
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
+    let title: Vec<u16> = title_text
         .encode_utf16()
+        .chain(std::iter::once(0))
         .collect();
-    let title: Vec<u16> = "保存远程截图\0".encode_utf16().collect();
-    let ext: Vec<u16> = "png\0".encode_utf16().collect();
+    let ext: Vec<u16> = ext.encode_utf16().chain(std::iter::once(0)).collect();
 
     // SAFETY: OPENFILENAMEW 全零初始化后按官方字段填充；缓冲、过滤器、标题与扩展名在调用期间保持有效。
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
@@ -219,14 +234,42 @@ pub fn pick_save_png(default_name: &str) -> Option<PathBuf> {
     if len == 0 {
         return None;
     }
-    Some(ensure_png_extension(PathBuf::from(
-        String::from_utf16_lossy(&buf[..len]),
-    )))
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// 弹出系统“另存为”对话框让用户选择截图保存位置；取消时返回 `None`。
+#[cfg(windows)]
+pub fn pick_save_png(default_name: &str) -> Option<PathBuf> {
+    pick_save_file(
+        default_name,
+        "保存远程截图",
+        "PNG 图片\0*.png\0所有文件\0*.*\0\0",
+        "png",
+    )
+    .map(ensure_png_extension)
+}
+
+/// 弹出系统“另存为”对话框让用户选择诊断包保存位置；取消时返回 `None`。
+#[cfg(windows)]
+pub fn pick_save_zip(default_name: &str) -> Option<PathBuf> {
+    pick_save_file(
+        default_name,
+        "保存脱敏诊断包",
+        "ZIP 压缩包\0*.zip\0所有文件\0*.*\0\0",
+        "zip",
+    )
+    .map(ensure_zip_extension)
 }
 
 /// 非 Windows 平台没有系统另存为对话框，直接返回 `None`。
 #[cfg(not(windows))]
 pub fn pick_save_png(_default_name: &str) -> Option<PathBuf> {
+    None
+}
+
+/// 非 Windows 平台没有系统另存为对话框，直接返回 `None`。
+#[cfg(not(windows))]
+pub fn pick_save_zip(_default_name: &str) -> Option<PathBuf> {
     None
 }
 
@@ -294,6 +337,22 @@ mod tests {
         assert_eq!(
             ensure_png_extension(PathBuf::from(r"C:\tmp\shot.jpg")),
             PathBuf::from(r"C:\tmp\shot.png")
+        );
+    }
+
+    #[test]
+    fn 诊断包路径自动规范为zip扩展名() {
+        assert_eq!(
+            ensure_zip_extension(PathBuf::from(r"C:\tmp\diag.zip")),
+            PathBuf::from(r"C:\tmp\diag.zip")
+        );
+        assert_eq!(
+            ensure_zip_extension(PathBuf::from(r"C:\tmp\diag.ZIP")),
+            PathBuf::from(r"C:\tmp\diag.ZIP")
+        );
+        assert_eq!(
+            ensure_zip_extension(PathBuf::from(r"C:\tmp\diag")),
+            PathBuf::from(r"C:\tmp\diag.zip")
         );
     }
 }

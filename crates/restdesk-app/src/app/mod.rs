@@ -216,6 +216,8 @@ pub struct RustDeskLocalApp {
     /// 当前系统里实际生效的开机自启状态
     autostart_current: bool,
     settings_message: Option<(String, bool)>,
+    /// 设置页：诊断包导出结果（文案，是否失败）
+    diagnostics_message: Option<(String, bool)>,
     /// 系统托盘图标（创建失败时为 None，关闭窗口即退出）
     tray: Option<Tray>,
     /// 是否已由用户选择“退出 RustDeskLocal”（区分关闭到托盘）
@@ -302,6 +304,7 @@ impl RustDeskLocalApp {
             settings_autostart: autostart_current,
             autostart_current,
             settings_message: None,
+            diagnostics_message: None,
             tray,
             quitting: false,
             startup_hidden: false,

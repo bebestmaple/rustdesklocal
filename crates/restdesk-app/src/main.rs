@@ -1,4 +1,4 @@
-//! RustDeskLocal 入口：默认启动桌面图形界面；支持 `--selftest` 程序自检、`--version`、`--help`。
+//! RustDeskLocal 入口：默认启动桌面图形界面；支持 `--selftest` 程序自检、`--export-diagnostics` 导出脱敏诊断包、`--version`、`--help`。
 //!
 //! 关于控制台窗口：
 //! - 调试版（`cargo build` / `cargo run`）保留控制台子系统，方便直接看到日志与 `--selftest` 输出；
@@ -37,6 +37,8 @@ pub enum Cli {
     ServiceStatus,
     /// 运行程序自检，并把证据帧保存到指定目录
     SelfTest { out_dir: PathBuf },
+    /// 导出脱敏诊断包（配置摘要与脱敏日志）到指定 ZIP 文件
+    ExportDiagnostics { out: PathBuf },
     /// 打印版本号
     Version,
     /// 打印帮助
@@ -53,6 +55,7 @@ pub fn parse_args(args: &[String]) -> Cli {
     let mut token: Option<String> = None;
     let mut install_service = false;
     let mut from_config: Option<PathBuf> = None;
+    let mut diagnostics_out: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -60,6 +63,26 @@ pub fn parse_args(args: &[String]) -> Cli {
             "-h" | "--help" => return Cli::Help,
             "-V" | "--version" => return Cli::Version,
             "--selftest" => selftest = true,
+            "--export-diagnostics" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) if !v.is_empty() => diagnostics_out = Some(PathBuf::from(v)),
+                    _ => {
+                        return Cli::Error(
+                            "--export-diagnostics 需要指定一个输出 ZIP 文件".to_string(),
+                        );
+                    }
+                }
+            }
+            other if other.starts_with("--export-diagnostics=") => {
+                let value = &other["--export-diagnostics=".len()..];
+                if value.is_empty() {
+                    return Cli::Error(
+                        "--export-diagnostics 需要指定一个输出 ZIP 文件".to_string(),
+                    );
+                }
+                diagnostics_out = Some(PathBuf::from(value));
+            }
             "--service" => return Cli::Service,
             "--service-worker" => service_worker = true,
             "--install-service" => install_service = true,
@@ -113,6 +136,9 @@ pub fn parse_args(args: &[String]) -> Cli {
     if install_service {
         return Cli::InstallService { from_config };
     }
+    if let Some(out) = diagnostics_out {
+        return Cli::ExportDiagnostics { out };
+    }
     if selftest {
         Cli::SelfTest {
             out_dir: out_dir.unwrap_or_else(|| PathBuf::from("selftest-output")),
@@ -130,6 +156,7 @@ fn print_help() {
          \x20 RustDeskLocal                 启动图形界面（默认）\n\
          \x20 RustDeskLocal --selftest      运行程序自检：真实截屏 + 本机回环连接，保存证据帧\n\
          \x20 RustDeskLocal --selftest --out <目录>   指定自检证据帧输出目录（默认 selftest-output）\n\
+         \x20 RustDeskLocal --export-diagnostics <输出.zip>   导出脱敏诊断包（配置摘要与脱敏日志）\n\
          \x20 RustDeskLocal --service-status          查看后台服务安装/运行状态\n\
          \x20 RustDeskLocal --install-service [--from-config <配置>]   安装并启动后台服务（需管理员权限）\n\
          \x20 RustDeskLocal --uninstall-service       停止并卸载后台服务（需管理员权限）\n\
@@ -228,6 +255,7 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Cli::SelfTest { out_dir } => run_selftest_cli(&out_dir),
+        Cli::ExportDiagnostics { out } => run_diagnostics_cli(&out),
         Cli::Service => ExitCode::from(infra::service::daemon::run_service_dispatcher() as u8),
         Cli::ServiceWorker { token } => {
             ExitCode::from(infra::service::worker::run_worker(token) as u8)
@@ -240,6 +268,29 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Cli::Gui => run_gui(),
+    }
+}
+
+/// 命令行导出脱敏诊断包。
+fn run_diagnostics_cli(out: &Path) -> ExitCode {
+    let installed = infra::service::is_installed();
+    let (cfg_path, scope) = config::resolve_config_target(installed);
+    let cfg = config::AppConfig::load_scoped(&cfg_path, scope);
+    match infra::diagnostics::export_diagnostics_zip(out, &cfg, &cfg_path) {
+        Ok(report) => {
+            println!(
+                "已导出脱敏诊断包：{}（{} 个文件，其中日志 {} 个，{} 字节）",
+                report.path.display(),
+                report.file_count,
+                report.log_count,
+                report.bytes
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("导出诊断包失败: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -514,6 +565,30 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&args(&["--selftest", "--out="])),
+            Cli::Error(_)
+        ));
+    }
+
+    #[test]
+    fn 诊断包导出参数() {
+        assert_eq!(
+            parse_args(&args(&["--export-diagnostics", "d:/diag.zip"])),
+            Cli::ExportDiagnostics {
+                out: PathBuf::from("d:/diag.zip")
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--export-diagnostics=d:/diag.zip"])),
+            Cli::ExportDiagnostics {
+                out: PathBuf::from("d:/diag.zip")
+            }
+        );
+        assert!(matches!(
+            parse_args(&args(&["--export-diagnostics"])),
+            Cli::Error(_)
+        ));
+        assert!(matches!(
+            parse_args(&args(&["--export-diagnostics="])),
             Cli::Error(_)
         ));
     }

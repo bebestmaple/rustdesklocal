@@ -523,6 +523,46 @@ impl RustDeskLocalApp {
                     ui.label(theme::muted("文件接收目录："));
                     ui.monospace(self.host_snapshot.receive_dir.clone());
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("导出诊断包…").clicked()
+                        && let Some(path) = crate::infra::file_dialog::pick_save_zip(
+                            "RustDeskLocal-diagnostics.zip",
+                        )
+                    {
+                        match crate::infra::diagnostics::export_diagnostics_zip(
+                            &path,
+                            &self.cfg,
+                            &self.cfg_path,
+                        ) {
+                            Ok(report) => {
+                                self.diagnostics_message = Some((
+                                    format!("已导出（{} 个文件）", report.file_count),
+                                    false,
+                                ));
+                                self.push_toast("诊断包已导出", false);
+                            }
+                            Err(e) => {
+                                self.diagnostics_message =
+                                    Some((format!("导出失败：{e}"), true));
+                                self.push_toast("诊断包导出失败", true);
+                            }
+                        }
+                    }
+                    theme::help_icon(
+                        ui,
+                        "收集脱敏后的配置摘要与日志并保存为 ZIP；不包含密码、密钥、设备码、主机名与 IP 地址。",
+                    );
+                    if let Some((msg, is_err)) = &self.diagnostics_message {
+                        ui.label(
+                            RichText::new(msg.clone()).color(if *is_err {
+                                colors::DANGER
+                            } else {
+                                colors::SUCCESS
+                            }),
+                        );
+                    }
+                });
             });
 
             ui.add_space(14.0);
