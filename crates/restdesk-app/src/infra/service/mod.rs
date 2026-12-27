@@ -202,9 +202,9 @@ pub fn local_receive_dir() -> PathBuf {
     restdesk_platform::system::default_receive_dir()
 }
 
-/// 桌面端本地模式使用的默认录像目录（`Videos\RustDeskLocal`）。
-pub fn local_recording_dir() -> PathBuf {
-    restdesk_platform::system::default_recording_dir()
+/// 桌面端本地模式使用的录像目录：取配置中的 `recording_dir`，为空时回退 `Videos\RustDeskLocal`。
+pub fn local_recording_dir(cfg: &AppConfig) -> PathBuf {
+    cfg.recording_directory()
 }
 
 #[cfg(test)]
@@ -251,5 +251,25 @@ mod tests {
         assert!(svc.state().adaptive_bitrate());
         assert!(svc.state().audio_input().is_empty());
         assert!(!svc.state().auto_record_incoming());
+    }
+
+    #[test]
+    fn 本地录像目录优先使用自定义目录且空值回退默认() {
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "123456789".into();
+        assert_eq!(
+            local_recording_dir(&cfg),
+            restdesk_platform::system::default_recording_dir()
+        );
+        cfg.recording_dir = r"  D:\RemoteRecordings  ".into();
+        assert_eq!(
+            local_recording_dir(&cfg),
+            PathBuf::from(r"D:\RemoteRecordings")
+        );
+        cfg.recording_dir = "   ".into();
+        assert_eq!(
+            local_recording_dir(&cfg),
+            restdesk_platform::system::default_recording_dir()
+        );
     }
 }

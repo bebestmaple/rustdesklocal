@@ -172,6 +172,8 @@ pub struct RustDeskLocalApp {
     settings_auto_record_incoming: bool,
     /// 设置页：传出会话连接成功后自动录制
     settings_auto_record_outgoing: bool,
+    /// 设置页：录像保存目录（空串表示使用默认 `Videos\RustDeskLocal`）
+    settings_recording_dir: String,
     settings_fixed_pwd: String,
     /// 设置页：是否启用双重认证（2FA）
     settings_totp_enabled: bool,
@@ -272,6 +274,7 @@ impl RustDeskLocalApp {
             audio_input_devices: restdesk_platform::list_audio_input_devices(),
             settings_auto_record_outgoing: cfg.auto_record_outgoing,
             settings_auto_record_incoming: cfg.auto_record_incoming,
+            settings_recording_dir: cfg.recording_dir.clone(),
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
             settings_keep_awake_incoming: cfg.keep_awake_incoming,
             settings_minimize_tray: cfg.minimize_to_tray,

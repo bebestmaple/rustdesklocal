@@ -676,6 +676,8 @@ pub struct SessionView {
     recording: bool,
     /// 被控端是否授予会话录制权限
     recording_allowed: bool,
+    /// 本会话录像保存目录（来自设置页 `video-save-directory` 配置，空值回退默认目录）
+    recording_dir: PathBuf,
 }
 
 impl SessionView {
@@ -685,6 +687,7 @@ impl SessionView {
         ctx: &egui::Context,
         keyboard_mode: KeyboardMode,
         privacy_lock_input: bool,
+        recording_dir: PathBuf,
     ) -> Self {
         let info = session.info().clone();
         let local_clipboard = create_clipboard();
@@ -773,6 +776,7 @@ impl SessionView {
             audio_allowed,
             recording: false,
             recording_allowed,
+            recording_dir,
         }
     }
 
@@ -813,7 +817,7 @@ impl SessionView {
         }
     }
 
-    /// 切换会话录制：开始前需被控端授予录制权限，录像保存在本机默认录像目录。
+    /// 切换会话录制：开始前需被控端授予录制权限，录像保存在本机配置的录像目录。
     pub(super) fn toggle_recording(&mut self) {
         if self.recording {
             match self.session.stop_recording() {
@@ -842,13 +846,10 @@ impl SessionView {
         if !self.recording_allowed {
             return;
         }
-        match self.session.start_recording() {
+        match self.session.start_recording_in(&self.recording_dir) {
             Ok(()) => {
                 self.recording = true;
-                self.set_notice(format!(
-                    "开始录制：{}",
-                    restdesk_platform::system::default_recording_dir().display()
-                ));
+                self.set_notice(format!("开始录制：{}", self.recording_dir.display()));
             }
             Err(e) => self.set_notice(format!("开始录制失败：{e}")),
         }

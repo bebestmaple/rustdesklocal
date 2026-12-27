@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use restdesk_platform::system::default_recording_dir;
 use restdesk_protocol::{
     ApprovalMode, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, KeyboardMode,
     Permissions, TrustGrant, TrustedClient, VerificationMethod, device, normalize_ip_rules,
@@ -86,6 +87,9 @@ pub struct AppConfig {
     /// 传入会话（本机被控）自动录制到被控端本机录像目录（参照 RustDesk 的自动录制传入会话）
     #[serde(default)]
     pub auto_record_incoming: bool,
+    /// 本机录像保存目录（对应 RustDesk 本地配置项 `video-save-directory`；为空时使用 `Videos\RustDeskLocal`）
+    #[serde(default)]
+    pub recording_dir: String,
     /// 被控端传输加密设置（关闭 / 优先 / 强制，默认优先）
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
@@ -151,6 +155,7 @@ impl Default for AppConfig {
             audio_input: String::new(),
             auto_record_outgoing: false,
             auto_record_incoming: false,
+            recording_dir: String::new(),
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             keyboard_mode: KeyboardMode::Translate,
@@ -172,6 +177,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 本机录像保存目录：配置非空时使用配置值，否则回退默认 `Videos\RustDeskLocal`。
+    ///
+    /// 对应 RustDesk `video_save_directory(false)` 的取值规则：只裁剪首尾空白，
+    /// 保留相对路径原样（不做 `~` 展开），空值使用用户录像目录。
+    pub fn recording_directory(&self) -> PathBuf {
+        effective_recording_dir(&self.recording_dir)
+    }
+
     /// 记录一次成功连接：写入最近连接（按地址去重、最近在前、超过上限截断）。
     pub fn record_recent(&mut self, addr: &str, hostname: &str, now_ms: u64) {
         let addr = addr.trim();
@@ -208,6 +221,16 @@ impl AppConfig {
     /// 是否已收藏某个地址。
     pub fn is_favorite(&self, addr: &str) -> bool {
         self.favorites.iter().any(|a| a == addr)
+    }
+}
+
+/// 解析录像保存目录：去首尾空白后非空取配置值，否则回退默认用户录像目录。
+pub fn effective_recording_dir(value: &str) -> PathBuf {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        default_recording_dir()
+    } else {
+        PathBuf::from(trimmed)
     }
 }
 
@@ -356,6 +379,12 @@ impl AppConfig {
         // 音频输入设备名称来自系统枚举，保留原样（不裁剪空格），仅拒绝明显异常的超长值
         if self.audio_input.chars().count() > 256 {
             self.audio_input.clear();
+            changed = true;
+        }
+        // 录像目录只去掉配置中误带的周围空白；为空表示使用默认用户录像目录。
+        let recording_dir = self.recording_dir.trim().to_string();
+        if recording_dir != self.recording_dir {
+            self.recording_dir = recording_dir;
             changed = true;
         }
         if !self.fixed_password.is_empty() {
@@ -581,6 +610,7 @@ mod tests {
         cfg.audio_input = " 麦克风 (测试设备) ".into();
         cfg.auto_record_outgoing = true;
         cfg.auto_record_incoming = true;
+        cfg.recording_dir = r"D:\Recordings\RustDeskLocal".into();
         cfg.save(&path).unwrap();
         // 落盘文件不得出现明文永久密码
         let disk = fs::read_to_string(&path).unwrap();
@@ -774,6 +804,32 @@ mod tests {
         assert!(cfg.audio_input.is_empty());
         assert!(!cfg.auto_record_outgoing);
         assert!(!cfg.auto_record_incoming);
+        assert!(cfg.recording_dir.is_empty());
+    }
+
+    #[test]
+    fn 录像目录裁剪空白且空值回退默认目录() {
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            recording_dir: r"  D:\Rec  ".into(),
+            ..Default::default()
+        };
+        assert!(cfg.sanitize("seed"));
+        assert_eq!(cfg.recording_dir, r"D:\Rec");
+        assert_eq!(cfg.recording_directory(), PathBuf::from(r"D:\Rec"));
+        assert!(!cfg.sanitize("seed"));
+
+        cfg.recording_dir = "   ".into();
+        assert!(cfg.sanitize("seed"));
+        assert!(cfg.recording_dir.is_empty());
+        assert_eq!(
+            cfg.recording_directory(),
+            restdesk_platform::system::default_recording_dir()
+        );
+        // 相对路径按原样保留（与 RustDesk 用户目录选项一致）
+        cfg.recording_dir = "records".into();
+        assert!(!cfg.sanitize("seed"));
+        assert_eq!(cfg.recording_directory(), PathBuf::from("records"));
     }
 
     #[test]

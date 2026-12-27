@@ -293,6 +293,38 @@ mod imp {
         }
     }
 
+    /// 在系统文件管理器中打开指定目录（用于设置页点击录像目录路径）。
+    pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        if path.as_os_str().is_empty() || !path.is_dir() {
+            return Err(format!("目录不存在: {}", path.display()));
+        }
+        let folder_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        // SAFETY: 路径与动词均以 0 结尾且在调用期间有效；ShellExecuteW 不保留指针。
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                folder_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("打开目录失败（返回码 {}）", result as isize))
+        }
+    }
+
     /// 系统托盘句柄（保持存活期间托盘图标显示）。
     pub struct Tray {
         _icon: tray_icon::TrayIcon,
@@ -382,6 +414,10 @@ mod imp {
         Err("管理员提权仅支持 Windows".to_string())
     }
 
+    pub fn open_folder(_path: &std::path::Path) -> Result<(), String> {
+        Err("打开目录仅支持 Windows".to_string())
+    }
+
     pub fn set_keep_awake(_enabled: bool) {}
 
     pub fn tray_quit_requested() -> bool {
@@ -402,8 +438,8 @@ mod imp {
 }
 
 pub use imp::{
-    Tray, apply_firewall_rules, autostart_enabled, restart_elevated, set_autostart, set_keep_awake,
-    tray_quit_requested,
+    Tray, apply_firewall_rules, autostart_enabled, open_folder, restart_elevated, set_autostart,
+    set_keep_awake, tray_quit_requested,
 };
 
 #[cfg(test)]

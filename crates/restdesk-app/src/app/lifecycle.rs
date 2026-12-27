@@ -8,7 +8,7 @@ impl RustDeskLocalApp {
             &self.cfg,
             &self.hostname,
             service::local_receive_dir(),
-            service::local_recording_dir(),
+            service::local_recording_dir(&self.cfg),
             backend,
         ) {
             Ok(svc) => {
@@ -489,6 +489,7 @@ impl RustDeskLocalApp {
         new_cfg.audio_input = self.settings_audio_input.clone();
         new_cfg.auto_record_outgoing = self.settings_auto_record_outgoing;
         new_cfg.auto_record_incoming = self.settings_auto_record_incoming;
+        new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.encryption_mode = self.settings_encryption;
         new_cfg.privacy_lock_input = self.settings_privacy_lock;
         new_cfg.keyboard_mode = self.settings_keyboard_mode;
@@ -554,6 +555,9 @@ impl RustDeskLocalApp {
         // 无需重启即可生效的项：帧率、质量、密码验证/审批、权限、IP 规则、传输加密
         if let Some(h) = &self.host {
             service::apply_live_settings(&h.state(), &new_cfg);
+            // 本地模式下录像目录随设置热更新，后续会话按新目录保存录像；
+            // 服务模式固定使用 ProgramData 服务目录，不在此处覆盖。
+            h.state().set_recording_dir(&new_cfg.recording_directory());
         }
         self.cfg = new_cfg;
         let msg = format!(
@@ -573,6 +577,31 @@ impl RustDeskLocalApp {
         self.settings_message = Some((msg, false));
         self.push_toast("设置已保存", false);
         self.refresh_host_snapshot(true);
+    }
+
+    /// 立即保存录像保存目录（对应 RustDesk `video-save-directory` 选择后即时生效），
+    /// 并热更新本地被控端的传入录像目录；服务模式固定使用 ProgramData 服务目录。
+    pub(super) fn set_recording_dir_now(&mut self, dir: String) {
+        let trimmed = dir.trim().to_string();
+        let mut cfg = AppConfig::load(&self.cfg_path);
+        cfg.recording_dir = trimmed.clone();
+        match cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+            Ok(()) => {
+                let directory = cfg.recording_directory();
+                self.settings_recording_dir = trimmed;
+                self.cfg.recording_dir = cfg.recording_dir;
+                if let Some(h) = &self.host {
+                    if !self.service_installed {
+                        h.state().set_recording_dir(&directory);
+                    }
+                }
+                self.push_toast("录像目录已更新", false);
+            }
+            Err(e) => {
+                self.settings_message = Some((format!("保存录像目录失败: {e}"), true));
+                self.push_toast("保存录像目录失败", true);
+            }
+        }
     }
 
     /// 底部悬浮提示条。

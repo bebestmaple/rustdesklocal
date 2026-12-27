@@ -145,12 +145,63 @@ impl RustDeskLocalApp {
                     ui.label(RichText::new("录制").strong().size(15.0));
                     theme::help_icon(
                         ui,
-                        "传入会话由被控端录制到其本机录像目录；传出会话在连接成功后录制到本机，受被控端“会话录制”权限约束。",
+                        "传入会话由被控端录制到其本机录像目录；传出会话在连接成功后录制到本机，受被控端“会话录制”权限约束。点击目录路径可打开，选择新目录后立即保存生效。",
                     );
                 });
                 ui.add_space(6.0);
                 ui.checkbox(&mut self.settings_auto_record_incoming, "自动录制传入会话");
                 ui.checkbox(&mut self.settings_auto_record_outgoing, "自动录制传出会话");
+                ui.add_space(4.0);
+
+                // 参照 RustDesk：服务模式下传入录像落在服务目录且只展示；用户目录可打开并更改
+                let user_dir =
+                    crate::config::effective_recording_dir(&self.settings_recording_dir);
+                let user_dir_exists = user_dir.is_dir();
+                let user_dir_text = user_dir.display().to_string();
+                let service_dir = self
+                    .service_installed
+                    .then(restdesk_platform::system::service_recording_dir);
+                if let Some(svc_dir) = &service_dir {
+                    let svc_exists = svc_dir.is_dir();
+                    let svc_text = svc_dir.display().to_string();
+                    ui.horizontal(|ui| {
+                        ui.label("传入：");
+                        if svc_exists {
+                            if ui.link(&svc_text).clicked() {
+                                if let Err(e) = system_integration::open_folder(svc_dir) {
+                                    self.settings_message = Some((e, true));
+                                }
+                            }
+                        } else {
+                            ui.weak(&svc_text);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label(if service_dir.is_some() {
+                        "传出："
+                    } else {
+                        "目录："
+                    });
+                    if user_dir_exists {
+                        if ui.link(&user_dir_text).clicked() {
+                            if let Err(e) = system_integration::open_folder(&user_dir) {
+                                self.settings_message = Some((e, true));
+                            }
+                        }
+                    } else {
+                        ui.weak(&user_dir_text);
+                    }
+                    if ui.button("更改").clicked() {
+                        let picked = crate::infra::file_dialog::pick_directory(
+                            "选择录像保存目录",
+                            user_dir_exists.then_some(user_dir.as_path()),
+                        );
+                        if let Some(dir) = picked {
+                            self.set_recording_dir_now(dir.to_string_lossy().to_string());
+                        }
+                    }
+                });
             });
 
             // ---- 自动更新（参照 RustDesk 的自动更新） ----

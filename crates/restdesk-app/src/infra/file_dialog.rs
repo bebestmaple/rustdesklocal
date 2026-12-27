@@ -1,9 +1,9 @@
-//! Windows 多选文件对话框（`GetOpenFileNameW`）与选择结果解析。
+//! Windows 文件/文件夹选择对话框（`GetOpenFileNameW`、`SHBrowseForFolderW` 等）与选择结果解析。
 //!
 //! 解析逻辑抽成纯函数 [`parse_open_file_buffer`]，便于在无窗口环境下单元测试；
-//! 非 Windows 平台返回空列表（远程会话中的“发送文件”按钮仅在 Windows 上可用）。
+//! 非 Windows 平台返回空结果（远程会话中的“发送文件”等入口仅在 Windows 上可用）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 解析 `GetOpenFileNameW` 多选缓冲按 NUL 切分后的结果：
 /// - 空列表：用户取消或没有选择；
@@ -83,9 +83,30 @@ pub fn pick_files() -> Vec<PathBuf> {
     parse_open_file_buffer(&items)
 }
 
-/// 弹出系统“选择文件夹”对话框让用户选择要发送的目录；取消时返回空列表。
+/// 文件夹选择回调：对话框初始化完成后定位到调用方指定的初始目录。
 #[cfg(windows)]
-pub fn pick_folder() -> Vec<PathBuf> {
+unsafe extern "system" fn init_folder_selection(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    _lparam: windows_sys::Win32::Foundation::LPARAM,
+    lpdata: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    use windows_sys::Win32::UI::Shell::{BFFM_INITIALIZED, BFFM_SETSELECTIONW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    if msg == BFFM_INITIALIZED && lpdata != 0 {
+        // wParam = TRUE 表示 lpdata 是目录路径字符串；lpdata 生命周期覆盖整个模态对话框调用
+        unsafe {
+            SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, lpdata);
+        }
+    }
+    0
+}
+
+/// 弹出系统文件夹选择对话框，支持自定义标题与初始目录；取消时返回 `None`。
+#[cfg(windows)]
+pub fn pick_directory(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
         BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
@@ -94,36 +115,56 @@ pub fn pick_folder() -> Vec<PathBuf> {
 
     // 显示名缓冲：max_path * 4 个宽字符足够长路径显示
     let mut display_name = vec![0u16; 1024];
-    let title: Vec<u16> = "选择要发送的文件夹\0".encode_utf16().collect();
-    // SAFETY: BROWSEINFOW 为纯 C 结构体，全零初始化后填充字段；title 与显示名缓冲在调用期间有效。
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let initial_wide: Vec<u16> = initial_dir
+        .filter(|p| p.is_dir())
+        .map(|p| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    // SAFETY: BROWSEINFOW 为纯 C 结构体，全零初始化后填充字段；title、初始目录与显示名缓冲在调用期间有效。
     let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
     bi.pszDisplayName = display_name.as_mut_ptr();
     bi.lpszTitle = title.as_ptr();
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    if !initial_wide.is_empty() {
+        bi.lpfn = Some(init_folder_selection);
+        bi.lParam = initial_wide.as_ptr() as isize;
+    }
 
     let pidl = unsafe { SHBrowseForFolderW(&bi) };
     if pidl.is_null() {
-        return Vec::new();
+        return None;
     }
     let mut path_buf = vec![0u16; 32 * 1024];
     let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
     // PIDL 由 Shell 分配，必须用 CoTaskMemFree 释放
     unsafe { CoTaskMemFree(pidl as *const core::ffi::c_void) };
     if ok == 0 {
-        return Vec::new();
+        return None;
     }
     let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
     if len == 0 {
-        return Vec::new();
+        return None;
     }
     let path = String::from_utf16_lossy(&path_buf[..len]);
-    vec![PathBuf::from(path)]
+    Some(PathBuf::from(path))
 }
 
-/// 非 Windows 平台没有系统文件夹对话框，直接返回空列表。
+/// 非 Windows 平台没有系统文件夹对话框，直接返回 `None`。
 #[cfg(not(windows))]
+pub fn pick_directory(_title: &str, _initial_dir: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+/// 弹出系统“选择文件夹”对话框让用户选择要发送的目录；取消时返回空列表。
 pub fn pick_folder() -> Vec<PathBuf> {
-    Vec::new()
+    pick_directory("选择要发送的文件夹", None)
+        .into_iter()
+        .collect()
 }
 
 /// 统一把截图保存路径的扩展名规范为 `.png`（用户填写其它扩展名或无扩展名时自动替换）。
