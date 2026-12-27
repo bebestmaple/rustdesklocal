@@ -753,6 +753,9 @@ pub enum InputEvent {
         alt: bool,
         meta: bool,
     },
+    /// 主控端本机光标位置（参照 RustDesk show_my_cursor / 白板叠加层）：
+    /// 仅在被控端画面上叠加主控端指针，不注入本机输入；只读模式下也可发送。
+    PeerCursor { x: i32, y: i32, visible: bool },
 }
 
 /// 双向：剪贴板文本。
@@ -1878,6 +1881,16 @@ mod tests {
                 shift: true,
                 alt: false,
                 meta: true,
+            },
+            InputEvent::PeerCursor {
+                x: 123,
+                y: -45,
+                visible: true,
+            },
+            InputEvent::PeerCursor {
+                x: 0,
+                y: 0,
+                visible: false,
             },
         ];
         for ev in events {

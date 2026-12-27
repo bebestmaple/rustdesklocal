@@ -155,6 +155,9 @@ struct ScreenSlot {
     generation: u64,
     /// 当前采集源对应的显示器编号（全部显示器合并视图为 [`ALL_DISPLAYS_INDEX`]）
     display_index: u32,
+    /// 当前采集源左上角在虚拟桌面中的坐标（用于把主控端本机光标换算到画面坐标）
+    origin_x: i32,
+    origin_y: i32,
     /// 当前采集源是否以隐私屏放大镜兼容模式创建
     magnifier: bool,
 }
@@ -730,8 +733,12 @@ pub fn handle_connection(
         screen,
         generation: 0,
         display_index,
+        origin_x: cur_display.origin_x,
+        origin_y: cur_display.origin_y,
         magnifier: false,
     }));
+    // 主控端本机光标叠加位置（虚拟桌面坐标；None 表示不显示）
+    let peer_cursor: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
     let producer: Option<thread::JoinHandle<()>> = if file_transfer {
         None
     } else {
@@ -745,6 +752,7 @@ pub fn handle_connection(
         let backend = Arc::clone(&backend);
         let state = Arc::clone(&state);
         let privacy = Arc::clone(&privacy);
+        let peer_cursor = Arc::clone(&peer_cursor);
         thread::Builder::new()
             .name("restdesk-host-stream".to_string())
             .spawn(move || {
@@ -759,6 +767,7 @@ pub fn handle_connection(
                     &backend,
                     &state,
                     &privacy,
+                    &peer_cursor,
                     view_camera,
                 );
             })
@@ -1027,7 +1036,13 @@ pub fn handle_connection(
                 }
                 FrameKind::Input => match decode_json::<InputEvent>(&payload) {
                     Ok(ev) => {
-                        if permission_enabled(&permissions_handle, PermissionKind::KeyboardMouse) {
+                        if let InputEvent::PeerCursor { x, y, visible } = ev {
+                            // 主控端本机光标仅用于画面叠加，不注入本机输入，不要求键鼠控制权限
+                            *lock_mutex(&peer_cursor) = visible.then_some((x, y));
+                        } else if permission_enabled(
+                            &permissions_handle,
+                            PermissionKind::KeyboardMouse,
+                        ) {
                             input_sink.dispatch(&ev);
                         } else {
                             log::debug!("键盘/鼠标权限未开启，忽略输入事件");
@@ -1378,6 +1393,8 @@ pub fn handle_connection(
                                                 slot.screen = new_screen;
                                                 slot.generation = slot.generation.wrapping_add(1);
                                                 slot.display_index = info.index;
+                                                slot.origin_x = info.origin_x;
+                                                slot.origin_y = info.origin_y;
                                                 slot.magnifier = false;
                                             }
                                             let info = DisplayInfo {
@@ -1437,6 +1454,8 @@ pub fn handle_connection(
                                         slot.screen = Box::new(merged);
                                         slot.generation = slot.generation.wrapping_add(1);
                                         slot.display_index = ALL_DISPLAYS_INDEX;
+                                        slot.origin_x = info.origin_x;
+                                        slot.origin_y = info.origin_y;
                                         slot.magnifier = magnifier;
                                     }
                                     input_sink.set_viewport(
@@ -1485,6 +1504,8 @@ pub fn handle_connection(
                                                 slot.screen = new_screen;
                                                 slot.generation = slot.generation.wrapping_add(1);
                                                 slot.display_index = info.index;
+                                                slot.origin_x = info.origin_x;
+                                                slot.origin_y = info.origin_y;
                                                 slot.magnifier = magnifier;
                                             }
                                             let info = DisplayInfo {
@@ -2514,6 +2535,7 @@ fn stream_loop(
     backend: &Arc<dyn HostBackend>,
     state: &HostState,
     privacy: &Mutex<Box<dyn PrivacyShield>>,
+    peer_cursor: &Mutex<Option<(i32, i32)>>,
     view_camera: bool,
 ) {
     let mut frame = ScreenFrame::default();
@@ -2618,10 +2640,14 @@ fn stream_loop(
         let mut capture_err: Option<String> = None;
         let slot_gen;
         let slot_display;
+        let slot_origin_x;
+        let slot_origin_y;
         {
             let mut guard = lock_mutex(slot);
             slot_gen = guard.generation;
             slot_display = guard.display_index;
+            slot_origin_x = guard.origin_x;
+            slot_origin_y = guard.origin_y;
             if let Err(e) = guard.screen.capture(&mut frame) {
                 capture_err = Some(e.to_string());
             }
@@ -2630,6 +2656,14 @@ fn stream_loop(
             log::warn!("采集屏幕失败: {e}");
             sleep_interruptible(Duration::from_millis(250), stop);
             continue;
+        }
+        // 1.1 主控端开启“显示本机光标”时，在画面上叠加其指针（不注入本机输入）
+        if let Some((px, py)) = *lock_mutex(peer_cursor) {
+            crate::peer_cursor::draw_peer_cursor(
+                &mut frame,
+                px - slot_origin_x,
+                py - slot_origin_y,
+            );
         }
         if last_gen != Some(slot_gen) {
             // 显示器已切换：重置去重并强制发送关键帧

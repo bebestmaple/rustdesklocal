@@ -690,7 +690,17 @@ impl SessionView {
             ) {
                 if self.last_mouse.get(&window_key).copied() != Some((rx, ry)) {
                     self.last_mouse.insert(window_key, (rx, ry));
-                    self.send(InputEvent::MouseMove { x: rx, y: ry });
+                    if self.show_my_cursor {
+                        // 参照 RustDesk show_my_cursor：只把本机指针位置发给被控端叠加显示，
+                        // 不发送键鼠输入（只读模式下也可用）
+                        self.send_raw(InputEvent::PeerCursor {
+                            x: rx,
+                            y: ry,
+                            visible: true,
+                        });
+                    } else {
+                        self.send(InputEvent::MouseMove { x: rx, y: ry });
+                    }
                 }
             }
         }

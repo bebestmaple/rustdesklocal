@@ -1547,6 +1547,43 @@ fn 一次性密码成功使用后轮换且旧密码失效() {
 }
 
 #[test]
+fn 只读会话仍接收显示本机光标叠加且不注入输入() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::KeyboardMouse, false);
+    state.set_default_permissions(perms);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "只读主控端")).unwrap();
+    let first = wait_for(&session, Duration::from_secs(4), |ev| {
+        matches!(ev, ClientEvent::Frame(_))
+    });
+    let Some(ClientEvent::Frame(first)) = first else {
+        panic!("应先收到初始视频帧");
+    };
+    // 键鼠权限关闭（只读）时，“显示本机光标”事件仍应驱动新帧且不注入输入
+    session
+        .send_input(&InputEvent::PeerCursor {
+            x: 12,
+            y: 10,
+            visible: true,
+        })
+        .unwrap();
+    let updated = wait_for(
+        &session,
+        Duration::from_secs(3),
+        |ev| matches!(ev, ClientEvent::Frame(f) if f.seq > first.seq),
+    );
+    assert!(updated.is_some(), "叠加本机光标后应推送新画面");
+    assert!(
+        backend.input_events().is_empty(),
+        "本机光标不应注入被控端输入"
+    );
+    session.close();
+    host.stop();
+}
+
+#[test]
 fn 会话权限限制键鼠与剪贴板并可实时恢复() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880012");

@@ -11,6 +11,7 @@ pub mod audio;
 pub mod dir_ops;
 pub mod encode;
 pub mod file_rx;
+pub mod peer_cursor;
 pub mod service;
 pub mod session;
 pub mod switch;

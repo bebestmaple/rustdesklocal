@@ -264,9 +264,14 @@ impl SessionView {
             return;
         }
         self.read_only = read_only;
-        if !read_only {
+        if !read_only && self.show_my_cursor {
             // 与 RustDesk 一致：退出只读模式时同时关闭“显示本机光标”
             self.show_my_cursor = false;
+            self.send_raw(InputEvent::PeerCursor {
+                x: 0,
+                y: 0,
+                visible: false,
+            });
         }
         self.release_all();
         self.last_mouse.clear();
@@ -286,6 +291,13 @@ impl SessionView {
         self.show_my_cursor = enabled;
         if enabled && !self.read_only {
             self.set_read_only(true);
+        } else if !enabled {
+            // 通知被控端立即清除画面叠加的本机光标
+            self.send_raw(InputEvent::PeerCursor {
+                x: 0,
+                y: 0,
+                visible: false,
+            });
         }
         self.set_notice(if enabled {
             "已显示本机光标"
