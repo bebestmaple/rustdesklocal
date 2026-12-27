@@ -520,7 +520,10 @@ mod tests {
     #[ignore = "需要真实交互式桌面，手动执行"]
     fn 真实_优先_dxgi_采集源不可用时回退仍可抓帧() {
         crate::windows::enable_dpi_awareness();
-        let mut src = match create_screen_source(ScreenCaptureOptions { prefer_dxgi: true }) {
+        let mut src = match create_screen_source(ScreenCaptureOptions {
+            prefer_dxgi: true,
+            ..Default::default()
+        }) {
             Ok(s) => s,
             Err(PlatformError::NoDisplay) => return,
             Err(e) => panic!("创建采集源失败: {e}"),
@@ -545,7 +548,13 @@ mod tests {
     #[test]
     fn 采集选项默认优先_dxgi_且可关闭() {
         assert!(ScreenCaptureOptions::default().prefer_dxgi);
-        assert!(!ScreenCaptureOptions { prefer_dxgi: false }.prefer_dxgi);
+        assert!(
+            !ScreenCaptureOptions {
+                prefer_dxgi: false,
+                ..Default::default()
+            }
+            .prefer_dxgi
+        );
     }
 
     #[test]

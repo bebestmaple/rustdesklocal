@@ -102,11 +102,24 @@ pub fn bgra_rows_to_rgb(
 pub struct ScreenCaptureOptions {
     /// Windows 上是否优先使用 DXGI 桌面复制采集；初始化或采集失败时自动回退 GDI。
     pub prefer_dxgi: bool,
+    /// 隐私屏兼容降级：改用放大镜（Magnification API）采集并排除隐私遮罩窗口。
+    pub magnifier_privacy: bool,
+}
+
+impl ScreenCaptureOptions {
+    /// 返回复用当前选项、仅覆盖隐私屏放大镜采集标记的新选项。
+    pub fn with_magnifier_privacy(mut self, enabled: bool) -> Self {
+        self.magnifier_privacy = enabled;
+        self
+    }
 }
 
 impl Default for ScreenCaptureOptions {
     fn default() -> Self {
-        Self { prefer_dxgi: true }
+        Self {
+            prefer_dxgi: true,
+            magnifier_privacy: false,
+        }
     }
 }
 
@@ -130,7 +143,11 @@ pub fn create_screen_source_with_options(
 ) -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(windows)]
     {
-        crate::windows_dxgi::create_screen_source(options)
+        if options.magnifier_privacy {
+            crate::windows_mag::create_magnifier_screen_source()
+        } else {
+            crate::windows_dxgi::create_screen_source(options)
+        }
     }
     #[cfg(not(windows))]
     {
@@ -163,7 +180,11 @@ pub fn create_screen_source_for_with_options(
 ) -> Result<Box<dyn ScreenSource>, PlatformError> {
     #[cfg(windows)]
     {
-        crate::windows_dxgi::create_screen_source_for(index, options)
+        if options.magnifier_privacy {
+            crate::windows_mag::create_magnifier_screen_source_for(index)
+        } else {
+            crate::windows_dxgi::create_screen_source_for(index, options)
+        }
     }
     #[cfg(not(windows))]
     {

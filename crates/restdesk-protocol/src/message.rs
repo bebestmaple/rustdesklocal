@@ -1008,15 +1008,18 @@ impl QualityMsg {
     }
 }
 
-/// 隐私屏实现方式（参照 RustDesk：自动优先抓屏排除）。
+/// 隐私屏实现方式（参照 RustDesk：抓屏排除优先，Magnifier 兼容降级）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
-    /// 自动：优先使用 Win10 2004+ 的抓屏排除（WDA_EXCLUDEFROMCAPTURE）
+    /// 自动：优先使用 Win10 2004+ 的抓屏排除（WDA_EXCLUDEFROMCAPTURE），
+    /// 不支持时降级为放大镜（Magnification API）采集并排除遮罩窗口
     #[default]
     Auto,
     /// 强制使用抓屏排除（不支持则失败）
     ExcludeFromCapture,
+    /// 强制使用放大镜（Magnification API）采集并排除遮罩窗口
+    Magnifier,
 }
 
 /// 双向：隐私屏开关与生效状态。
@@ -1837,6 +1840,12 @@ mod tests {
         assert_eq!(legacy.mode, PrivacyMode::Auto);
         let st = PrivacyMsg::state(true, true, "已开启");
         assert!(st.enabled && st.input_locked && st.message == "已开启");
+        // Magnifier 兼容模式可按 snake_case 往返
+        let mag = PrivacyMsg::request(true, false, PrivacyMode::Magnifier);
+        let mag_back: PrivacyMsg = decode_json(&encode_json(&mag).unwrap()).unwrap();
+        assert_eq!(mag_back, mag);
+        let mag_json = String::from_utf8(encode_json(&mag).unwrap()).unwrap();
+        assert!(mag_json.contains("magnifier"));
 
         let offer = FileOffer {
             id: 7,

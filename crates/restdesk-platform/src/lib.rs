@@ -27,6 +27,8 @@ mod windows;
 mod windows_audio;
 #[cfg(windows)]
 mod windows_dxgi;
+#[cfg(windows)]
+mod windows_mag;
 
 use std::fmt;
 

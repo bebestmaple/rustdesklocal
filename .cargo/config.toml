@@ -1,0 +1,5 @@
+# Windows 下通过固定路径运行测试可执行文件：
+# Cargo 默认会把测试包命名为 <name>-<hash>.exe，每次源码改动都会变化并触发防火墙弹窗；
+# 这里定位仓库根目录下的 scripts/test-runner.ps1，把测试包复制到 target/test-bin/<稳定名称>.exe 后再执行。
+[target.'cfg(windows)']
+runner = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "& { param($exe) $rest = @($args); $d = Split-Path -Parent $exe; while ($d -and -not (Test-Path (Join-Path $d 'scripts/test-runner.ps1'))) { $d = Split-Path -Parent $d }; if ($d) { & (Join-Path $d 'scripts/test-runner.ps1') $exe @rest; exit $LASTEXITCODE }; & $exe @rest; exit $LASTEXITCODE }"]

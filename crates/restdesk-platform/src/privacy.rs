@@ -4,8 +4,9 @@
 //! 实现要点（Windows）：
 //! - 每个显示器各创建一个遮罩窗口（多显示器完整遮蔽），扩展样式取
 //!   `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`；
-//! - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`（Windows 10 2004+）让遮罩窗口不出现在 GDI `BitBlt`
-//!   抓屏结果中：主控端仍能看到并操作真实桌面，而被控端本地屏幕只看到黑色遮罩与提示文字；
+//! - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`（Windows 10 2004+）让遮罩窗口不出现在抓屏
+//!   结果中；不支持时降级为放大镜（Magnification API）采集，并在放大镜过滤列表中排除遮罩窗口：
+//!   主控端仍能看到并操作真实桌面，而被控端本地屏幕只看到黑色遮罩与提示文字；
 //! - 可选本地输入锁定：安装低级键盘/鼠标钩子，吞掉本机输入，但放行带
 //!   [`crate::windows::INJECT_EXTRA_INFO`] 标记的远程注入事件；本机按 `Ctrl+P` 可立即退出隐私屏；
 //! - 遮罩窗口与钩子分别运行在独立线程并自建消息循环，关闭时通过 `PostMessage(WM_CLOSE)` /
@@ -15,12 +16,19 @@ use restdesk_protocol::PrivacyMode;
 
 use crate::PlatformError;
 
+/// 隐私屏遮罩窗口类名（放大镜采集按类名排除该窗口）。
+#[cfg(windows)]
+pub(crate) const PRIVACY_OVERLAY_CLASS: &str = "RestDeskPrivacyOverlay";
+/// 隐私屏遮罩窗口标题（放大镜采集按类名与标题精确匹配）。
+#[cfg(windows)]
+pub(crate) const PRIVACY_OVERLAY_TITLE: &str = "RustDeskLocal 隐私屏";
+
 /// 隐私屏启动选项。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrivacyOptions {
     /// 是否同时锁定被控端本机键盘鼠标（远程注入的输入不受影响；被控端可按 Ctrl+P 退出）
     pub lock_input: bool,
-    /// 隐私屏实现方式（目前 Auto 与 ExcludeFromCapture 均使用抓屏排除）
+    /// 隐私屏实现方式（Auto 优先抓屏排除，不支持时降级 Magnifier）
     pub mode: PrivacyMode,
 }
 
@@ -66,11 +74,27 @@ pub trait PrivacyShield: Send {
     fn input_locked(&self) -> bool {
         false
     }
+
+    /// 开启前预判：按给定模式开启时是否需要切换为放大镜采集。
+    ///
+    /// 被控端在创建遮罩前调用，避免切到放大镜采集前有一帧把遮罩画面推给主控端。
+    fn planned_magnifier_capture(&self, mode: PrivacyMode) -> bool {
+        mode == PrivacyMode::Magnifier
+    }
+
+    /// 当前生效的隐私屏是否依赖放大镜采集（抓屏排除不可用时的兼容降级）。
+    fn uses_magnifier_capture(&self) -> bool {
+        false
+    }
 }
 
 /// 当前平台支持的隐私屏实现方式列表（用于界面展示）。
 pub fn list_privacy_modes() -> Vec<PrivacyMode> {
-    vec![PrivacyMode::Auto, PrivacyMode::ExcludeFromCapture]
+    vec![
+        PrivacyMode::Auto,
+        PrivacyMode::ExcludeFromCapture,
+        PrivacyMode::Magnifier,
+    ]
 }
 
 /// 创建当前平台的隐私屏遮罩控制器。
@@ -128,7 +152,7 @@ mod win {
         GetStockObject, HBRUSH, HDC, HMONITOR, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
         SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -143,11 +167,11 @@ mod win {
     };
 
     use crate::PlatformError;
-    use crate::privacy::{PrivacyOptions, PrivacyReport, PrivacyShield};
+    use crate::privacy::{
+        PRIVACY_OVERLAY_CLASS, PRIVACY_OVERLAY_TITLE, PrivacyOptions, PrivacyReport, PrivacyShield,
+    };
     use crate::windows::INJECT_EXTRA_INFO;
 
-    const WINDOW_CLASS: &str = "RestDeskPrivacyOverlay";
-    const WINDOW_TITLE: &str = "RustDeskLocal 隐私屏";
     const TITLE_TEXT: &str = "RustDeskLocal 隐私屏已开启";
     const SUBTITLE_TEXT: &str = "远程会话进行中，本机屏幕已遮蔽；远端关闭隐私屏或断开后自动恢复";
     const LOCK_SUBTITLE_TEXT: &str = "本机键鼠已锁定，按 Ctrl+P 可退出隐私屏；远端控制不受影响";
@@ -339,15 +363,60 @@ mod win {
         list
     }
 
+    /// 当前系统是否支持 `WDA_EXCLUDEFROMCAPTURE`（Windows 10 2004 / build 19041 及以上）。
+    ///
+    /// 与 RustDesk 一致按系统版本预判，避免先创建遮罩再失败回退时出现抓屏泄漏窗口。
+    fn exclude_from_capture_supported() -> bool {
+        #[repr(C)]
+        struct OsVersionInfoW {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform_id: u32,
+            csd_version: [u16; 128],
+        }
+        unsafe {
+            let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+            if ntdll.is_null() {
+                return false;
+            }
+            let proc = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr() as *const u8);
+            let Some(proc) = proc else {
+                return false;
+            };
+            let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 =
+                std::mem::transmute(proc);
+            let mut info = OsVersionInfoW {
+                size: std::mem::size_of::<OsVersionInfoW>() as u32,
+                major: 0,
+                minor: 0,
+                build: 0,
+                platform_id: 0,
+                csd_version: [0; 128],
+            };
+            if rtl_get_version(&mut info) != 0 {
+                return false;
+            }
+            info.major > 10 || (info.major == 10 && info.build >= 19041)
+        }
+    }
+
+    /// 当前系统是否支持放大镜采集（Magnification API）。
+    fn magnifier_supported() -> bool {
+        crate::windows_mag::is_magnifier_supported()
+    }
+
     /// 遮罩线程主函数：为每个显示器创建遮罩窗口并进入消息循环，直到全部窗口被关闭。
     fn overlay_thread(
         hwnds: Arc<Mutex<Vec<isize>>>,
         tx: mpsc::Sender<Result<(), String>>,
         viewport: Vec<(i32, i32, i32, i32)>,
+        exclude_capture: bool,
     ) {
         unsafe {
             let hinstance: HINSTANCE = GetModuleHandleW(ptr::null());
-            let class_name = wide(WINDOW_CLASS);
+            let class_name = wide(PRIVACY_OVERLAY_CLASS);
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wndproc),
@@ -363,7 +432,7 @@ mod win {
             // 类可能已被前一次开启注册过，重复注册会失败但类仍然有效
             RegisterClassW(&wc);
 
-            let title = wide(WINDOW_TITLE);
+            let title = wide(PRIVACY_OVERLAY_TITLE);
             let ex_style = WS_EX_TOPMOST
                 | WS_EX_LAYERED
                 | WS_EX_TRANSPARENT
@@ -396,14 +465,14 @@ mod win {
                 }
                 // 分层窗口：alpha=255 完全不透明；WS_EX_TRANSPARENT 让鼠标穿透
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-                // 抓屏排除：Win10 2004+ 才支持；任一显示器不支持则整体回滚
-                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                // 抓屏排除：Win10 2004+ 才支持；放大镜兼容模式跳过此步，改由采集端排除遮罩窗口
+                if exclude_capture && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
                     DestroyWindow(hwnd);
                     for old in &created {
                         DestroyWindow(*old as HWND);
                     }
                     let _ = tx.send(Err(
-                        "当前系统不支持隐私屏（需要 Windows 10 2004 及以上）".into()
+                        "当前系统不支持抓屏排除（需要 Windows 10 2004 及以上）".into()
                     ));
                     return;
                 }
@@ -579,6 +648,8 @@ mod win {
         hook: Option<ActiveHook>,
         last_lock_input: bool,
         last_hwnds: Arc<Mutex<Vec<isize>>>,
+        /// 当前遮罩是否依赖放大镜采集（未使用抓屏排除）
+        magnifier: bool,
     }
 
     impl Default for WindowsPrivacyShield {
@@ -597,6 +668,7 @@ mod win {
                 hook: None,
                 last_lock_input: false,
                 last_hwnds: Arc::new(Mutex::new(Vec::new())),
+                magnifier: false,
             }
         }
 
@@ -623,9 +695,10 @@ mod win {
                 }
             }
             self.last_lock_input = false;
+            self.magnifier = false;
         }
 
-        fn show(&mut self, lock_input: bool) -> Result<(), PlatformError> {
+        fn show(&mut self, lock_input: bool, exclude_capture: bool) -> Result<(), PlatformError> {
             if self.overlay.is_some() {
                 return Ok(());
             }
@@ -636,7 +709,7 @@ mod win {
             let viewport = overlay_rects();
             let join = thread::Builder::new()
                 .name("restdesk-privacy".to_string())
-                .spawn(move || overlay_thread(thread_hwnds, tx, viewport))
+                .spawn(move || overlay_thread(thread_hwnds, tx, viewport, exclude_capture))
                 .map_err(|e| PlatformError::Api(format!("创建隐私屏线程失败: {e}")))?;
             match rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(Ok(())) => {
@@ -656,6 +729,7 @@ mod win {
                 }
             }
             self.active.store(true, Ordering::SeqCst);
+            self.magnifier = !exclude_capture;
             if lock_input {
                 // 安装键鼠钩子；失败则整体回滚，避免“显示已锁定但实际未锁定”
                 let (htx, hrx) = mpsc::channel();
@@ -734,27 +808,60 @@ mod win {
                     message: "隐私屏已关闭".to_string(),
                 });
             }
-            // Auto 与 ExcludeFromCapture 目前均采用 RustDesk 首选的抓屏排除方案
+            // 参照 RustDesk 的实现优先级：
+            // - ExcludeFromCapture：强制抓屏排除；
+            // - Magnifier：强制放大镜采集并排除遮罩窗口；
+            // - Auto：Win10 2004+ 优先抓屏排除，旧系统或不支持时降级放大镜。
             let want_lock = options.lock_input;
+            let planned_magnifier = match options.mode {
+                PrivacyMode::ExcludeFromCapture => false,
+                PrivacyMode::Magnifier => true,
+                PrivacyMode::Auto => !exclude_from_capture_supported(),
+            };
+            if planned_magnifier && !magnifier_supported() {
+                return Ok(PrivacyReport {
+                    enabled: false,
+                    input_locked: false,
+                    message: "当前系统不支持隐私屏（抓屏排除与放大镜采集均不可用）".to_string(),
+                });
+            }
+            let success_message = |lock: bool, magnifier: bool| -> &'static str {
+                match (lock, magnifier) {
+                    (true, true) => {
+                        "已开启隐私屏（放大镜兼容模式）并锁定本机键鼠（按 Ctrl+P 可退出）"
+                    }
+                    (true, false) => "已开启隐私屏并锁定本机键鼠（按 Ctrl+P 可退出）",
+                    (false, true) => "已开启隐私屏（放大镜兼容模式）",
+                    (false, false) => "已开启隐私屏",
+                }
+            };
             if self.is_enabled() && self.overlay.is_some() {
                 let cur_lock = self.hook.is_some() && self.lock_active.load(Ordering::SeqCst);
-                if cur_lock == want_lock {
-                    let msg = if want_lock {
-                        "已开启隐私屏并锁定本机键鼠（按 Ctrl+P 可退出）"
-                    } else {
-                        "已开启隐私屏"
-                    };
+                if cur_lock == want_lock && self.magnifier == planned_magnifier {
+                    let msg = success_message(want_lock, self.magnifier);
                     return Ok(self.report(msg));
                 }
                 self.hide();
             }
-            match self.show(want_lock) {
+            let mut result = self.show(want_lock, !planned_magnifier);
+            if result.is_err()
+                && options.mode == PrivacyMode::Auto
+                && !planned_magnifier
+                && magnifier_supported()
+            {
+                // 版本满足但实际设置抓屏排除失败：自动降级为放大镜采集
+                match self.show(want_lock, false) {
+                    Ok(()) => result = Ok(()),
+                    Err(e) => {
+                        result = Err(PlatformError::Api(format!(
+                            "抓屏排除失败且放大镜降级失败：{e}"
+                        )));
+                    }
+                }
+            }
+            match result {
                 Ok(()) => {
-                    let msg = if want_lock {
-                        "已开启隐私屏并锁定本机键鼠（按 Ctrl+P 可退出）"
-                    } else {
-                        "已开启隐私屏"
-                    };
+                    let msg = success_message(want_lock, self.magnifier);
                     Ok(self.report(msg))
                 }
                 Err(e) => Ok(PrivacyReport {
@@ -767,6 +874,18 @@ mod win {
 
         fn input_locked(&self) -> bool {
             self.is_enabled() && self.hook.is_some() && self.lock_active.load(Ordering::SeqCst)
+        }
+
+        fn planned_magnifier_capture(&self, mode: PrivacyMode) -> bool {
+            match mode {
+                PrivacyMode::ExcludeFromCapture => false,
+                PrivacyMode::Magnifier => true,
+                PrivacyMode::Auto => !exclude_from_capture_supported(),
+            }
+        }
+
+        fn uses_magnifier_capture(&self) -> bool {
+            self.is_enabled() && self.magnifier
         }
     }
 
@@ -854,6 +973,35 @@ mod tests {
         let modes = list_privacy_modes();
         assert!(modes.contains(&PrivacyMode::Auto));
         assert!(modes.contains(&PrivacyMode::ExcludeFromCapture));
+        assert!(modes.contains(&PrivacyMode::Magnifier));
+    }
+
+    #[test]
+    fn 隐私屏放大镜模式可开关并标记放大镜采集() {
+        let _guard = lock_overlay_tests();
+        if !cfg!(windows) {
+            return;
+        }
+        let mut shield = create_privacy_shield();
+        let opts = PrivacyOptions {
+            lock_input: false,
+            mode: PrivacyMode::Magnifier,
+        };
+        let report = match shield.set_options(true, &opts) {
+            Ok(r) => r,
+            Err(PlatformError::Unsupported(_)) => return,
+            Err(e) => panic!("开启放大镜隐私屏失败: {e}"),
+        };
+        if report.enabled {
+            assert!(shield.uses_magnifier_capture());
+            assert!(report.message.contains("放大镜"));
+            let off = shield.set_options(false, &opts).unwrap();
+            assert!(!off.enabled);
+            assert!(!shield.uses_magnifier_capture());
+        } else {
+            // 系统不支持放大镜 API 时返回可读原因
+            assert!(!report.message.is_empty());
+        }
     }
 
     #[test]

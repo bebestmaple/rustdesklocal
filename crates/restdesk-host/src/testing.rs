@@ -23,6 +23,10 @@ pub struct TestBackend {
     input: RecordingInputSink,
     clipboard: Arc<Mutex<MemoryClipboard>>,
     screen_created: Arc<AtomicUsize>,
+    /// 测试观测：以放大镜兼容模式创建的采集源数量
+    magnifier_screen_created: Arc<AtomicUsize>,
+    /// 测试观测：最近一次创建采集源是否要求放大镜兼容采集
+    last_capture_magnifier: Arc<AtomicBool>,
     privacy: RecordingPrivacy,
     displays: Vec<DisplayInfo>,
     system_actions: Arc<Mutex<Vec<SystemActionKind>>>,
@@ -63,6 +67,8 @@ impl TestBackend {
             input: RecordingInputSink::new(),
             clipboard: Arc::new(Mutex::new(MemoryClipboard::new())),
             screen_created: Arc::new(AtomicUsize::new(0)),
+            magnifier_screen_created: Arc::new(AtomicUsize::new(0)),
+            last_capture_magnifier: Arc::new(AtomicBool::new(false)),
             privacy: RecordingPrivacy::new(),
             displays,
             system_actions: Arc::new(Mutex::new(Vec::new())),
@@ -116,6 +122,26 @@ impl TestBackend {
     /// 已创建过的屏幕采集源数量。
     pub fn screen_created_count(&self) -> usize {
         self.screen_created.load(Ordering::Relaxed)
+    }
+
+    /// 测试观测：以放大镜兼容模式创建过的采集源数量。
+    pub fn magnifier_screen_created_count(&self) -> usize {
+        self.magnifier_screen_created.load(Ordering::Relaxed)
+    }
+
+    /// 测试观测：最近一次创建采集源是否要求放大镜兼容采集。
+    pub fn last_capture_magnifier(&self) -> bool {
+        self.last_capture_magnifier.load(Ordering::Relaxed)
+    }
+
+    /// 记录采集选项，供隐私屏放大镜降级测试断言。
+    fn record_capture_options(&self, options: restdesk_platform::ScreenCaptureOptions) {
+        self.last_capture_magnifier
+            .store(options.magnifier_privacy, Ordering::Relaxed);
+        if options.magnifier_privacy {
+            self.magnifier_screen_created
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -222,6 +248,8 @@ pub struct RecordingPrivacy {
     input_locked: Arc<AtomicBool>,
     last_lock_input: Arc<AtomicBool>,
     last_mode: Arc<Mutex<Option<PrivacyMode>>>,
+    /// 当前是否以放大镜兼容模式提供隐私屏
+    magnifier_capture: Arc<AtomicBool>,
 }
 
 impl RecordingPrivacy {
@@ -285,6 +313,11 @@ impl restdesk_platform::PrivacyShield for RecordingPrivacy {
         self.last_lock_input
             .store(options.lock_input, Ordering::Relaxed);
         *self.last_mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(options.mode);
+        // 模拟平台：仅显式指定 Magnifier 时使用放大镜采集（Auto 仍走抓屏排除）
+        self.magnifier_capture.store(
+            enabled && options.mode == PrivacyMode::Magnifier,
+            Ordering::Relaxed,
+        );
         Ok(PrivacyReport {
             enabled,
             input_locked: locked,
@@ -302,6 +335,10 @@ impl restdesk_platform::PrivacyShield for RecordingPrivacy {
 
     fn input_locked(&self) -> bool {
         self.input_locked.load(Ordering::Relaxed)
+    }
+
+    fn uses_magnifier_capture(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed) && self.magnifier_capture.load(Ordering::Relaxed)
     }
 }
 
@@ -322,6 +359,15 @@ impl HostBackend for TestBackend {
             .ok_or_else(|| PlatformError::Api(format!("显示器序号不存在: {index}")))?;
         self.screen_created.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(SyntheticScreenSource::new(d.width, d.height)))
+    }
+
+    fn create_screen_for_with_options(
+        &self,
+        index: u32,
+        options: restdesk_platform::ScreenCaptureOptions,
+    ) -> Result<Box<dyn ScreenSource>, PlatformError> {
+        self.record_capture_options(options);
+        self.create_screen_for(index)
     }
 
     fn list_displays(&self) -> Vec<DisplayInfo> {

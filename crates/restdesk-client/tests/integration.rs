@@ -547,6 +547,61 @@ fn 系统不支持隐私屏时返回关闭状态() {
     host.stop();
 }
 
+#[test]
+fn 隐私屏放大镜兼容模式切换采集源() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 强制 Magnifier 模式：被控端应先切换为放大镜兼容采集，再创建遮罩
+    let created_before = backend.magnifier_screen_created_count();
+    session
+        .send_privacy(true, false, PrivacyMode::Magnifier)
+        .unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Privacy(_))
+    });
+    assert!(
+        matches!(ev, Some(ClientEvent::Privacy(true))),
+        "应收到开启确认: {ev:?}"
+    );
+    assert_eq!(backend.privacy().last_mode(), Some(PrivacyMode::Magnifier));
+    assert!(backend.privacy().is_enabled());
+    assert!(
+        backend.magnifier_screen_created_count() > created_before,
+        "应以放大镜兼容模式创建采集源"
+    );
+    assert!(backend.last_capture_magnifier());
+    assert!(wait_until(Duration::from_secs(3), || {
+        state
+            .active()
+            .is_some_and(|a| a.is_privacy_on() && !a.is_privacy_locked())
+    }));
+
+    // 关闭隐私屏后应恢复普通采集源
+    session
+        .send_privacy(false, false, PrivacyMode::Magnifier)
+        .unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Privacy(_))
+    });
+    assert!(
+        matches!(ev, Some(ClientEvent::Privacy(false))),
+        "应收到关闭确认: {ev:?}"
+    );
+    assert!(!backend.privacy().is_enabled());
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            !backend.last_capture_magnifier()
+        }),
+        "关闭隐私屏后应恢复普通采集源"
+    );
+
+    session.close();
+    host.stop();
+}
+
 /// 收集文件传输事件，直到收齐 `expect_count` 个已结束的文件。
 fn collect_finished_transfers(
     session: &ClientSession,

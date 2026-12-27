@@ -23,7 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
-    AudioPlayer, ClipboardAccess, PrivacyOptions, PrivacyShield, ScreenFrame, ScreenSource,
+    AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
+    ScreenSource,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
@@ -139,6 +140,8 @@ struct ScreenSlot {
     generation: u64,
     /// 当前采集源对应的显示器编号（全部显示器合并视图为 [`ALL_DISPLAYS_INDEX`]）
     display_index: u32,
+    /// 当前采集源是否以隐私屏放大镜兼容模式创建
+    magnifier: bool,
 }
 
 /// 远端剪贴板文件批次表（按批次号保存可供下载的本地绝对路径）。
@@ -575,10 +578,13 @@ pub fn handle_connection(
     } else {
         None
     };
+    let privacy: Arc<Mutex<Box<dyn PrivacyShield>>> =
+        Arc::new(Mutex::new(backend.create_privacy()));
     let screen_slot = Arc::new(Mutex::new(ScreenSlot {
         screen,
         generation: 0,
         display_index,
+        magnifier: false,
     }));
     let producer = {
         let writer = Arc::clone(&writer);
@@ -588,6 +594,9 @@ pub fn handle_connection(
         let client_info = client_info.clone();
         let qos = Arc::clone(&qos);
         let recorder = incoming_recorder.clone();
+        let backend = Arc::clone(&backend);
+        let state = Arc::clone(&state);
+        let privacy = Arc::clone(&privacy);
         thread::Builder::new()
             .name("restdesk-host-stream".to_string())
             .spawn(move || {
@@ -599,6 +608,9 @@ pub fn handle_connection(
                     &stop,
                     &client_info,
                     recorder.as_deref(),
+                    &backend,
+                    &state,
+                    &privacy,
                 );
             })
     };
@@ -669,8 +681,6 @@ pub fn handle_connection(
         cur_display.width,
         cur_display.height,
     );
-    let privacy: Arc<Mutex<Box<dyn PrivacyShield>>> =
-        Arc::new(Mutex::new(backend.create_privacy()));
     let privacy_monitor = {
         let privacy = Arc::clone(&privacy);
         let writer = Arc::clone(&writer);
@@ -1028,16 +1038,37 @@ pub fn handle_connection(
                             log::info!("隐私屏权限未开启，拒绝主控端开启请求");
                             (false, false, "被控端未授予隐私屏权限".to_string())
                         } else {
-                            match lock_privacy(&privacy).set_options(msg.enabled, &options) {
-                                Ok(report) => (report.enabled, report.input_locked, report.message),
-                                Err(e) => {
-                                    log::warn!("切换隐私屏失败: {e}");
-                                    // 开启失败时确保遮罩处于关闭状态
-                                    let _ = lock_privacy(&privacy).set_enabled(false);
-                                    (false, false, format!("开启隐私屏失败: {e}"))
+                            // 预先切换到放大镜采集（RustDesk 在抓屏排除不可用时使用），
+                            // 避免遮罩已出现但采集源尚未切换时把遮罩画面推给主控端
+                            let mut pre_error: Option<String> = None;
+                            if msg.enabled
+                                && lock_privacy(&privacy).planned_magnifier_capture(msg.mode)
+                            {
+                                if let Err(e) =
+                                    switch_capture_for_privacy(&backend, &state, &screen_slot, true)
+                                {
+                                    log::warn!("切换放大镜采集失败: {e}");
+                                    pre_error = Some(e.to_string());
+                                }
+                            }
+                            if let Some(e) = pre_error {
+                                (false, false, format!("开启隐私屏失败：{e}"))
+                            } else {
+                                match lock_privacy(&privacy).set_options(msg.enabled, &options) {
+                                    Ok(report) => {
+                                        (report.enabled, report.input_locked, report.message)
+                                    }
+                                    Err(e) => {
+                                        log::warn!("切换隐私屏失败: {e}");
+                                        // 开启失败时确保遮罩处于关闭状态
+                                        let _ = lock_privacy(&privacy).set_enabled(false);
+                                        (false, false, format!("开启隐私屏失败: {e}"))
+                                    }
                                 }
                             }
                         };
+                        // 让采集源与隐私屏实际生效方式一致（含降级成功或开启失败回滚）
+                        reconcile_privacy_capture(&backend, &state, &screen_slot, &privacy);
                         client_info.set_privacy(enabled);
                         client_info.set_privacy_locked(locked);
                         log::info!(
@@ -1087,8 +1118,11 @@ pub fn handle_connection(
                     if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
                         // 全部显示器合并视图：按虚拟桌面坐标拼接各显示器采集源
                         if req.index == ALL_DISPLAYS_INDEX && current_index != ALL_DISPLAYS_INDEX {
-                            let reply_info = match backend
-                                .create_all_screens_with_options(state.screen_capture_options())
+                            let magnifier = lock_privacy(&privacy).uses_magnifier_capture();
+                            let options = state
+                                .screen_capture_options()
+                                .with_magnifier_privacy(magnifier);
+                            let reply_info = match backend.create_all_screens_with_options(options)
                             {
                                 Ok(merged) => {
                                     let info = merged.info().clone();
@@ -1097,6 +1131,7 @@ pub fn handle_connection(
                                         slot.screen = Box::new(merged);
                                         slot.generation = slot.generation.wrapping_add(1);
                                         slot.display_index = ALL_DISPLAYS_INDEX;
+                                        slot.magnifier = magnifier;
                                     }
                                     input_sink.set_viewport(
                                         info.origin_x,
@@ -1128,10 +1163,11 @@ pub fn handle_connection(
                         let target = displays.iter().find(|d| d.index == req.index).cloned();
                         let reply_info = match target {
                             Some(info) if info.index != current_index => {
-                                match backend.create_screen_for_with_options(
-                                    info.index,
-                                    state.screen_capture_options(),
-                                ) {
+                                let magnifier = lock_privacy(&privacy).uses_magnifier_capture();
+                                let options = state
+                                    .screen_capture_options()
+                                    .with_magnifier_privacy(magnifier);
+                                match backend.create_screen_for_with_options(info.index, options) {
                                     Ok(new_screen) => {
                                         let (w, h) = new_screen.dimensions();
                                         if w == 0 || h == 0 {
@@ -1143,6 +1179,7 @@ pub fn handle_connection(
                                                 slot.screen = new_screen;
                                                 slot.generation = slot.generation.wrapping_add(1);
                                                 slot.display_index = info.index;
+                                                slot.magnifier = magnifier;
                                             }
                                             let info = DisplayInfo {
                                                 width: w,
@@ -1953,6 +1990,61 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     }
 }
 
+/// 按当前显示器与隐私屏放大镜标记重建采集源并替换插槽。
+///
+/// 用于隐私屏抓屏排除不可用时切换到放大镜采集（或关闭隐私屏后切回普通采集）。
+fn switch_capture_for_privacy(
+    backend: &Arc<dyn HostBackend>,
+    state: &HostState,
+    slot: &Mutex<ScreenSlot>,
+    magnifier: bool,
+) -> Result<(), PlatformError> {
+    let display_index = lock_mutex(slot).display_index;
+    let options = state
+        .screen_capture_options()
+        .with_magnifier_privacy(magnifier);
+    let new_screen: Box<dyn ScreenSource> = if display_index == ALL_DISPLAYS_INDEX {
+        Box::new(backend.create_all_screens_with_options(options)?)
+    } else {
+        backend.create_screen_for_with_options(display_index, options)?
+    };
+    let mut guard = lock_mutex(slot);
+    if guard.display_index != display_index {
+        // 创建采集源期间显示器已被切换，丢弃本次结果，由切换逻辑负责
+        return Ok(());
+    }
+    guard.screen = new_screen;
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.magnifier = magnifier;
+    log::info!(
+        "隐私屏采集方式已切换为{}（显示器 {}）",
+        if magnifier {
+            "放大镜兼容模式"
+        } else {
+            "普通采集"
+        },
+        display_index
+    );
+    Ok(())
+}
+
+/// 让采集源与隐私屏实际状态保持一致（例如被控端本机按 Ctrl+P 退出隐私屏后恢复普通采集）。
+fn reconcile_privacy_capture(
+    backend: &Arc<dyn HostBackend>,
+    state: &HostState,
+    slot: &Mutex<ScreenSlot>,
+    privacy: &Mutex<Box<dyn PrivacyShield>>,
+) {
+    let want_magnifier = lock_privacy(privacy).uses_magnifier_capture();
+    let current_magnifier = lock_mutex(slot).magnifier;
+    if want_magnifier == current_magnifier {
+        return;
+    }
+    if let Err(e) = switch_capture_for_privacy(backend, state, slot, want_magnifier) {
+        log::warn!("切换隐私屏采集方式失败（放大镜={want_magnifier}）: {e}");
+    }
+}
+
 /// 推流线程主循环（支持显示器切换、缩放与视频 QoS 自适应）。
 fn stream_loop(
     slot: &Mutex<ScreenSlot>,
@@ -1962,6 +2054,9 @@ fn stream_loop(
     stop: &AtomicBool,
     client: &ActiveClient,
     recorder: Option<&RecorderSwitch>,
+    backend: &Arc<dyn HostBackend>,
+    state: &HostState,
+    privacy: &Mutex<Box<dyn PrivacyShield>>,
 ) {
     let mut frame = ScreenFrame::default();
     let mut jpeg: Vec<u8> = Vec::with_capacity(512 * 1024);
@@ -1978,8 +2073,14 @@ fn stream_loop(
     let mut qos_frames: u32 = 0;
     let mut qos_bytes: u64 = 0;
     let mut last_qos_tick = Instant::now();
+    let mut last_privacy_sync = Instant::now() - Duration::from_millis(200);
 
     while !stop.load(Ordering::Relaxed) {
+        // 0.1 隐私屏状态同步：本机 Ctrl+P 退出或放大镜降级切换后恢复对应采集源
+        if last_privacy_sync.elapsed() >= Duration::from_millis(200) {
+            last_privacy_sync = Instant::now();
+            reconcile_privacy_capture(backend, state, slot, privacy);
+        }
         // 0. 视频 QoS 节拍：每秒更新实际码率与编码帧数，发送 TestDelay 探针或检查探针超时。
         if last_qos_tick.elapsed() >= QOS_TICK {
             last_qos_tick = Instant::now();

@@ -1219,6 +1219,7 @@ impl HostState {
     pub fn screen_capture_options(&self) -> ScreenCaptureOptions {
         ScreenCaptureOptions {
             prefer_dxgi: self.dxgi_capture(),
+            ..Default::default()
         }
     }
 
@@ -2069,13 +2070,25 @@ mod tests {
     fn 采集选项透传到单屏_全屏与会话状态() {
         let backend = OptionsRecordingBackend::default();
         backend
-            .create_screen_with_options(ScreenCaptureOptions { prefer_dxgi: false })
+            .create_screen_with_options(ScreenCaptureOptions {
+                prefer_dxgi: false,
+                ..Default::default()
+            })
             .unwrap();
         backend
-            .create_screen_for_with_options(0, ScreenCaptureOptions { prefer_dxgi: true })
+            .create_screen_for_with_options(
+                0,
+                ScreenCaptureOptions {
+                    prefer_dxgi: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let merged = backend
-            .create_all_screens_with_options(ScreenCaptureOptions { prefer_dxgi: false })
+            .create_all_screens_with_options(ScreenCaptureOptions {
+                prefer_dxgi: false,
+                ..Default::default()
+            })
             .unwrap();
         assert_eq!(merged.dimensions(), (32, 18));
         assert_eq!(
