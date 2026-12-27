@@ -114,8 +114,8 @@ impl RustDeskLocalApp {
 
     /// 收到对端切换控制端请求后，后台反向连接对方并自动打开发起方桌面会话。
     fn start_switch_connect(&mut self, req: PendingSwitchView) {
-        if self.session.is_some() || self.switch_connecting.is_some() {
-            log::warn!("当前已有远程会话或正在切换控制端，忽略新的切换回连请求");
+        if self.switch_connecting.is_some() {
+            log::warn!("正在切换控制端，忽略新的切换回连请求");
             return;
         }
         let addr: SocketAddr = match req.target_addr.parse() {

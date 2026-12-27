@@ -535,7 +535,8 @@ impl SessionView {
             .frame(Frame::NONE.fill(colors::CANVAS))
             .show(ui, |ui| {
                 let view = self.main_canvas_view();
-                ui.push_id(("restdesk-remote-canvas", 0u64), |ui| {
+                let instance_id = self.instance_id;
+                ui.push_id(("restdesk-remote-canvas", instance_id, 0u64), |ui| {
                     self.show_remote_canvas_contents(
                         ui,
                         0,
@@ -638,6 +639,15 @@ impl SessionView {
             && img_rect.contains(pointer)
         {
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::None);
+        }
+
+        // 模态对话框打开期间不向远端转发任何键鼠输入，避免在对话框中输入的内容泄漏到远控会话
+        if self.input_blocked {
+            if self.input_owner.is_some() {
+                self.release_all();
+                self.input_owner = None;
+            }
+            return;
         }
 
         // 点击画面后获取键盘焦点（有焦点才转发键盘事件）

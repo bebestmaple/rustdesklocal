@@ -30,8 +30,10 @@ mod lifecycle;
 mod pages_local;
 mod pages_settings;
 mod pages_shortcuts;
+mod tabs;
 mod util;
 
+use tabs::SessionTab;
 use util::error_banner;
 pub use util::{
     firewall_commands, format_ago, parse_rule_text, parse_target, validate_target_not_self,
@@ -148,8 +150,12 @@ pub struct RustDeskLocalApp {
     /// 发现到的设备簿（仅本地模式，与发现服务共享）
     book: Arc<DeviceBook>,
     tab: Tab,
-    /// 当前远程控制会话（主控端）
-    session: Option<SessionView>,
+    /// 已打开的远程会话标签页（参照 RustDesk 多会话标签页）
+    sessions: Vec<SessionTab>,
+    /// 当前选中的远程会话 id；`None` 表示显示主页
+    active_session: Option<u64>,
+    /// 下一个远程会话标签 id
+    next_session_id: u64,
     connect_dialog: Option<ConnectDialog>,
     connecting: Option<PendingConnect>,
     /// 切换控制端反向回连中的后台连接
@@ -333,7 +339,9 @@ impl RustDeskLocalApp {
             discovery: None,
             book: Arc::new(DeviceBook::new()),
             tab: Tab::Local,
-            session: None,
+            sessions: Vec::new(),
+            active_session: None,
+            next_session_id: 1,
             connect_dialog: None,
             connecting: None,
             switch_connecting: None,
@@ -359,8 +367,9 @@ impl RustDeskLocalApp {
 
 impl Drop for RustDeskLocalApp {
     fn drop(&mut self) {
-        // 先断开远程会话，再停止本地被控端与发现服务，释放端口
-        self.session = None;
+        // 先断开全部远程会话，再停止本地被控端与发现服务，释放端口
+        self.sessions.clear();
+        self.active_session = None;
         self.switch_connecting = None;
         self.stop_local_discovery();
         self.stop_local_host();
@@ -384,41 +393,84 @@ impl eframe::App for RustDeskLocalApp {
         self.tick(&ctx);
         // 被控端文字聊天窗口在主界面与远程会话界面均可显示
         self.show_host_chat(&ctx);
+        // 新建连接对话框打开时暂停所有会话（含独立显示器窗口）的键鼠转发
+        let input_blocked = self.connect_dialog.is_some();
+        for tab in &mut self.sessions {
+            tab.view.set_input_blocked(input_blocked);
+        }
 
-        // 处于远程会话中：整屏显示会话视图
-        if self.session.is_some() {
-            let mut individual_windows_changed = false;
-            let error = self.session.as_mut().and_then(|s| s.take_error());
-            if let Some(reason) = error {
-                self.session = None;
-                self.push_toast(format!("远程会话已结束：{reason}"), true);
-            } else if let Some(session) = &mut self.session {
-                let action = session.show(ui);
-                let individual = session.displays_as_individual_windows();
-                if individual != self.cfg.displays_as_individual_windows {
+        // 多会话标签栏：主窗口全屏时隐藏标签栏，退出全屏后恢复
+        let active_id = self.active_session;
+        let active_fullscreen = active_id
+            .and_then(|id| self.sessions.iter().find(|t| t.id == id))
+            .is_some_and(|tab| tab.view.is_main_fullscreen());
+        if !self.sessions.is_empty() && !active_fullscreen {
+            self.show_session_tabs(ui, &ctx);
+        }
+
+        // 有选中会话时显示该会话视图；否则显示主页（本机 / 设备 / 收藏 / 最近 / 设置）
+        let active_index = active_id.and_then(|id| {
+            self.sessions
+                .iter()
+                .position(|t| t.id == id)
+                .map(|index| (id, index))
+        });
+        let mut session_action: Option<(u64, SessionAction, String)> = None;
+        let mut individual_windows_changed = false;
+        if let Some((id, index)) = active_index {
+            let prev_individual = self.cfg.displays_as_individual_windows;
+            let action;
+            let host_name;
+            {
+                let tab = &mut self.sessions[index];
+                action = tab.view.show(ui);
+                host_name = tab.view.host_name().to_string();
+                let individual = tab.view.displays_as_individual_windows();
+                if individual != prev_individual {
                     self.cfg.displays_as_individual_windows = individual;
                     individual_windows_changed = true;
                 }
-                match action {
-                    SessionAction::None => {}
-                    SessionAction::Disconnect => {
-                        self.session = None;
-                        self.push_toast("已断开远程连接", false);
-                    }
-                    SessionAction::SwitchSides => self.request_switch_sides(false),
-                }
             }
-            if individual_windows_changed {
-                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                    log::warn!("保存独立窗口显示设置失败: {e}");
-                }
+            session_action = Some((id, action, host_name));
+        } else {
+            if self.active_session.is_some() {
+                // 活动会话已不存在时回到主页
+                self.active_session = None;
             }
-            self.show_toast(&ctx);
-            return;
+            self.show_sidebar(ui);
+            self.show_page(ui);
         }
 
-        self.show_sidebar(ui);
-        self.show_page(ui);
+        if let Some((id, action, host_name)) = session_action {
+            match action {
+                SessionAction::None => {}
+                SessionAction::Disconnect => {
+                    self.close_session(&ctx, id);
+                    self.push_toast(
+                        if host_name.trim().is_empty() {
+                            "已断开远程连接".to_string()
+                        } else {
+                            format!("已断开与 {host_name} 的连接")
+                        },
+                        false,
+                    );
+                }
+                SessionAction::SwitchSides => self.request_switch_sides_for(&ctx, id, false),
+            }
+        }
+        if individual_windows_changed {
+            if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                log::warn!("保存独立窗口显示设置失败: {e}");
+            }
+        }
+
+        // 非活动会话已打开的独立显示器窗口继续渲染，允许同时查看多个远程显示器
+        for tab in &mut self.sessions {
+            if Some(tab.id) != self.active_session {
+                tab.view.show_detached_windows(&ctx);
+            }
+        }
+
         self.show_connect_dialog(&ctx);
         self.show_toast(&ctx);
         // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件

@@ -78,7 +78,11 @@ impl RustDeskLocalApp {
 
                 // 底部状态区
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let (text, color) = match (self.host_snapshot.running, &self.session) {
+                    let active_view = self
+                        .active_session
+                        .and_then(|id| self.sessions.iter().find(|t| t.id == id))
+                        .map(|t| &t.view);
+                    let (text, color) = match (self.host_snapshot.running, active_view) {
                         (true, Some(s)) => (format!("正在控制 {}", s.host_name()), colors::SUCCESS),
                         (true, None) => ("本机可被控".to_string(), colors::SUCCESS),
                         (false, _) => ("被控端未启动".to_string(), colors::DANGER),

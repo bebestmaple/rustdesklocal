@@ -126,3 +126,46 @@ fn ip规则文本支持多种分隔并拒绝非法项() {
     assert!(parse_rule_text("300.1.1.1").is_err());
     assert!(parse_rule_text("192.168.1.10/33").is_err());
 }
+
+#[test]
+fn 会话标签标题参照rustdesk追加主机名() {
+    use super::tabs::tab_label;
+    assert_eq!(tab_label("123456789", "DESKTOP-A"), "123456789@DESKTOP-A");
+    assert_eq!(tab_label("123456789", ""), "123456789");
+    // 主机名已包含在标签中时不重复追加（忽略大小写，与 RustDesk 一致）
+    assert_eq!(tab_label("desktop-a", "Desktop-A"), "desktop-a");
+    assert_eq!(
+        tab_label("123456789", "  DESKTOP-A  "),
+        "123456789@DESKTOP-A"
+    );
+    assert_eq!(tab_label("", "HOST-ONLY"), "HOST-ONLY");
+    assert_eq!(tab_label("", ""), "远程会话");
+}
+
+#[test]
+fn 会话标签过长时按字符截断() {
+    use super::tabs::truncate_tab_label;
+    assert_eq!(truncate_tab_label("123456@HOST", 28), "123456@HOST");
+    assert_eq!(truncate_tab_label("123456@HOST", 6), "12345…");
+    assert_eq!(truncate_tab_label("远程会话", 3), "远程…");
+    assert_eq!(truncate_tab_label("abc", 0), "…");
+    assert_eq!(truncate_tab_label("abc", 1), "…");
+}
+
+#[test]
+fn 关闭会话标签后活动标签优先右侧其次左侧() {
+    use super::tabs::active_after_close;
+    let ids = [11, 22, 33, 44];
+
+    // 关闭当前标签：优先右侧
+    assert_eq!(active_after_close(&ids, Some(22), 22), Some(33));
+    // 关闭当前最后一个标签：退回左侧
+    assert_eq!(active_after_close(&ids, Some(44), 44), Some(33));
+    // 关闭非当前标签：当前标签保持不变
+    assert_eq!(active_after_close(&ids, Some(33), 11), Some(33));
+    assert_eq!(active_after_close(&ids, Some(11), 44), Some(11));
+    // 关闭唯一标签回到主页
+    assert_eq!(active_after_close(&[7], Some(7), 7), None);
+    // 当前在主页时关闭后台标签仍停留主页
+    assert_eq!(active_after_close(&ids, None, 22), None);
+}

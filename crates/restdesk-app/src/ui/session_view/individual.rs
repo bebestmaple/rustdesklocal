@@ -19,9 +19,14 @@ impl SessionView {
         u64::from(display_index) + 1
     }
 
-    /// 独立显示器窗口对应的 egui 视口 ID。
-    pub(super) fn detached_viewport_id(display_index: u32) -> egui::ViewportId {
-        egui::ViewportId::from_hash_of(("restdesk-local-display", display_index))
+    /// 独立显示器窗口对应的 egui 视口 ID（加入会话实例 id，避免多会话同显示器序号冲突）。
+    fn detached_viewport_id_for(instance_id: u64, display_index: u32) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("restdesk-local-display", instance_id, display_index))
+    }
+
+    /// 当前会话独立显示器窗口对应的 egui 视口 ID。
+    pub(super) fn detached_viewport_id(&self, display_index: u32) -> egui::ViewportId {
+        Self::detached_viewport_id_for(self.instance_id, display_index)
     }
 
     /// 设置是否“在独立窗口中显示每个显示器”（参照 RustDesk）。
@@ -43,7 +48,7 @@ impl SessionView {
         let detached = std::mem::take(&mut self.detached_displays);
         for display_index in detached {
             self.egui_ctx.send_viewport_cmd_to(
-                Self::detached_viewport_id(display_index),
+                self.detached_viewport_id(display_index),
                 egui::ViewportCommand::Close,
             );
             self.detached_fullscreen.remove(&display_index);
@@ -69,7 +74,7 @@ impl SessionView {
         if self.displays_as_individual_windows && index != restdesk_protocol::ALL_DISPLAYS_INDEX {
             if self.detached_displays.contains(&index) {
                 ctx.send_viewport_cmd_to(
-                    Self::detached_viewport_id(index),
+                    self.detached_viewport_id(index),
                     egui::ViewportCommand::Focus,
                 );
             } else {
@@ -142,7 +147,7 @@ impl SessionView {
     }
 
     /// 绘制所有已打开的独立显示器窗口，并处理窗口关闭。
-    pub(super) fn show_detached_windows(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_detached_windows(&mut self, ctx: &egui::Context) {
         if !self.displays_as_individual_windows
             || self.view_camera
             || self.detached_displays.is_empty()
@@ -174,7 +179,7 @@ impl SessionView {
                 .with_title(title)
                 .with_inner_size(size)
                 .with_min_inner_size([320.0, 200.0]);
-            let viewport_id = Self::detached_viewport_id(display_index);
+            let viewport_id = self.detached_viewport_id(display_index);
             let keep = ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 if ui.input(|i| i.viewport().close_requested()) {
                     return false;
@@ -184,7 +189,8 @@ impl SessionView {
                     .frame(Frame::NONE.fill(colors::CANVAS))
                     .show(ui, |ui| {
                         let window_key = Self::detached_window_key(display_index);
-                        ui.push_id(("restdesk-remote-canvas", window_key), |ui| {
+                        let instance_id = self.instance_id;
+                        ui.push_id(("restdesk-remote-canvas", instance_id, window_key), |ui| {
                             self.show_remote_canvas_contents(
                                 ui,
                                 window_key,
@@ -213,7 +219,7 @@ impl SessionView {
             self.detached_fullscreen.remove(&display_index);
             self.held_buttons.remove(&window_key);
             ctx.send_viewport_cmd_to(
-                Self::detached_viewport_id(display_index),
+                self.detached_viewport_id(display_index),
                 egui::ViewportCommand::Close,
             );
         }
@@ -248,9 +254,10 @@ fn cropped_canvas_view(merged: &DisplayInfo, crop: DisplayCrop) -> RemoteCanvasV
 impl Drop for SessionView {
     fn drop(&mut self) {
         // 会话结束（断开、异常关闭或应用退出）时一并关闭所有独立显示器窗口
+        let instance_id = self.instance_id;
         for display_index in self.detached_displays.drain(..) {
             self.egui_ctx.send_viewport_cmd_to(
-                Self::detached_viewport_id(display_index),
+                Self::detached_viewport_id_for(instance_id, display_index),
                 egui::ViewportCommand::Close,
             );
         }

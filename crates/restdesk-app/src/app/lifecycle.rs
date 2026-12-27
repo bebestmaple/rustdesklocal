@@ -160,24 +160,33 @@ impl RustDeskLocalApp {
                 self.start_update_check();
             }
         }
-        if let Some(session) = &mut self.session {
-            session.poll(ctx);
+        // 轮询全部会话标签：后台标签也持续消费画面/事件，只有活动标签参与本机剪贴板同步
+        let active = self.active_session;
+        let mut ended_sessions: Vec<(u64, String)> = Vec::new();
+        let mut switch_back_ids: Vec<u64> = Vec::new();
+        for tab in &mut self.sessions {
+            tab.view.poll(ctx, active == Some(tab.id));
+            if let Some(reason) = tab.view.take_error() {
+                ended_sessions.push((tab.id, reason));
+            }
+            if tab.view.take_switch_back() {
+                switch_back_ids.push(tab.id);
+            }
         }
-        // 切换到新控制端后，对方可发起一次“切回控制端”：收到后自动反向切换
-        if self
-            .session
-            .as_mut()
-            .map(|s| s.take_switch_back())
-            .unwrap_or(false)
-        {
-            self.request_switch_sides(true);
+        for (id, reason) in ended_sessions {
+            self.close_session(ctx, id);
+            self.push_toast(format!("远程会话已结束：{reason}"), true);
+        }
+        // 收到某会话被控端下发的“切回控制端”请求时，仅切换并结束该会话标签
+        for id in switch_back_ids {
+            self.request_switch_sides_for(ctx, id, true);
         }
         self.sync_discovery();
         // 刷新统一状态快照：本地模式直接构建，服务模式经 IPC 拉取；
         // 快照中的聊天记录与受信任设备事件在这里被消费
         self.refresh_host_snapshot(false);
         // 根据当前是否有传入/传出会话同步系统“保持常亮”状态
-        let outgoing = self.session.is_some();
+        let outgoing = !self.sessions.is_empty();
         let incoming = self.host_snapshot.busy;
         let want_awake = (outgoing && self.cfg.keep_awake_outgoing)
             || (incoming && self.cfg.keep_awake_incoming);

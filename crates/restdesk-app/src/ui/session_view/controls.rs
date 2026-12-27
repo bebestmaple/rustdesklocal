@@ -360,7 +360,7 @@ impl SessionView {
             self.detached_fullscreen.remove(&display_index);
         }
         ctx.send_viewport_cmd_to(
-            Self::detached_viewport_id(display_index),
+            self.detached_viewport_id(display_index),
             egui::ViewportCommand::Fullscreen(next),
         );
     }

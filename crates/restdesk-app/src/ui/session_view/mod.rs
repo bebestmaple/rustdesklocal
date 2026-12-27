@@ -683,6 +683,8 @@ pub(super) struct RemoteCursorShape {
 /// 一次远程控制会话的界面状态。
 pub struct SessionView {
     session: ClientSession,
+    /// 会话实例唯一 id，用于隔离多会话下的纹理与独立显示器窗口标识
+    instance_id: u64,
     info: SessionInfo,
     pipeline: FramePipeline,
     texture: Option<TextureHandle>,
@@ -714,6 +716,8 @@ pub struct SessionView {
     remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
     /// 会话内显示远端光标开关（快捷键 toggle_show_remote_cursor 切换）
     show_remote_cursor: bool,
+    /// 本机模态窗口（如新建连接对话框）打开时暂停向远端转发键鼠输入
+    input_blocked: bool,
     /// 远端光标可见时是否仍显示本机系统光标（快捷键 toggle_show_my_cursor 切换）
     show_my_cursor: bool,
     /// 远程会话快捷键配置（连接建立时的本地配置快照）
@@ -844,6 +848,7 @@ impl SessionView {
         recording_dir: PathBuf,
         displays_as_individual_windows: bool,
         shortcuts: ShortcutConfig,
+        instance_id: u64,
     ) -> Self {
         let info = session.info().clone();
         let view_camera = session.is_view_camera();
@@ -882,6 +887,7 @@ impl SessionView {
         let recording_allowed = !file_transfer && session.permissions().recording;
         let mut view = Self {
             session,
+            instance_id,
             info,
             pipeline: FramePipeline::start(ctx.clone()),
             texture: None,
@@ -901,6 +907,7 @@ impl SessionView {
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
             show_remote_cursor: true,
+            input_blocked: false,
             show_my_cursor: false,
             shortcuts,
             fired_shortcut_keys: HashSet::new(),
@@ -1110,8 +1117,36 @@ impl SessionView {
         &self.info.hostname
     }
 
+    /// 主窗口是否处于全屏状态（多会话标签栏在会话全屏时隐藏）。
+    pub fn is_main_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// 本机模态窗口打开/关闭时暂停或恢复远端输入转发。
+    pub fn set_input_blocked(&mut self, blocked: bool) {
+        if blocked && !self.input_blocked {
+            self.release_all();
+            self.input_owner = None;
+        }
+        self.input_blocked = blocked;
+    }
+
+    /// 离开当前活动会话前恢复输入与窗口状态：释放按下的键鼠并退出全屏，
+    /// 避免切换到其它标签后远端卡键或主窗口停留在全屏导致标签栏不可用。
+    pub fn deactivate_ui(&mut self, ctx: &egui::Context) {
+        self.release_all();
+        self.input_owner = None;
+        if self.fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
     /// 后台轮询：消费会话事件、刷新纹理、结算统计、同步剪贴板。
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    ///
+    /// `active` 为真表示当前标签页处于前台：只有活动会话参与本机剪贴板双向同步，
+    /// 避免多个后台会话互相覆盖本机剪贴板。画面解码、录制、文件传输与断线检测对所有标签持续生效。
+    pub fn poll(&mut self, ctx: &egui::Context, active: bool) {
         // 1. 消费会话事件
         loop {
             match self.session.events().try_recv() {
@@ -1216,7 +1251,8 @@ impl SessionView {
                     self.voice_pending = false;
                 }
                 Ok(ClientEvent::Clipboard(text)) => {
-                    if self.clipboard_sync {
+                    // 后台标签不改写本机剪贴板，避免多会话互相覆盖
+                    if active && self.clipboard_sync {
                         let ok = self.local_clipboard.set_text(&text);
                         if ok {
                             self.last_clip_seq = self.local_clipboard.sequence_number();
@@ -1235,7 +1271,7 @@ impl SessionView {
                     svg,
                     excel_xml,
                 }) => {
-                    if self.clipboard_sync {
+                    if active && self.clipboard_sync {
                         let ok = self.local_clipboard.set_rich_ext(
                             html.as_deref(),
                             rtf.as_deref(),
@@ -1270,7 +1306,7 @@ impl SessionView {
                     }
                 }
                 Ok(ClientEvent::ClipboardImage { width, height, png }) => {
-                    if self.clipboard_sync {
+                    if active && self.clipboard_sync {
                         let ok = self.local_clipboard.set_image_png(&png);
                         if ok {
                             self.last_clip_seq = self.local_clipboard.sequence_number();
@@ -1455,7 +1491,7 @@ impl SessionView {
                 Some(tex) => tex.set(decoded.image, TextureOptions::LINEAR),
                 None => {
                     self.texture = Some(ctx.load_texture(
-                        "restdesk-remote-frame",
+                        format!("restdesk-remote-frame-{}", self.instance_id),
                         decoded.image,
                         TextureOptions::LINEAR,
                     ));
@@ -1476,13 +1512,13 @@ impl SessionView {
         if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
             self.last_clip_poll = now;
             let seq = self.local_clipboard.sequence_number();
-            if self.clipboard_sync && !self.view_camera {
+            if active && self.clipboard_sync && !self.view_camera {
                 if seq != self.last_clip_seq {
                     self.last_clip_seq = seq;
                     self.sync_local_clipboard();
                 }
             } else {
-                // 关闭同步期间只跟随序列号，避免重新开启时误发旧内容
+                // 后台或关闭同步期间只跟随序列号，避免切回活动标签时误发旧内容
                 self.last_clip_seq = seq;
             }
         }

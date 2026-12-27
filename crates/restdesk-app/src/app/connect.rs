@@ -17,6 +17,7 @@ impl RustDeskLocalApp {
                     info.device_id
                 );
                 self.switch_connecting = None;
+                let id = self.allocate_session_id();
                 let mut view = SessionView::new(
                     session,
                     ctx,
@@ -25,11 +26,12 @@ impl RustDeskLocalApp {
                     self.cfg.recording_directory(),
                     self.cfg.displays_as_individual_windows,
                     self.cfg.keyboard_shortcuts.clone(),
+                    id,
                 );
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
-                self.session = Some(view);
+                self.add_session_tab(ctx, id, view);
                 self.push_toast("已切换控制端", false);
             }
             Ok(Err(e)) => {
@@ -46,14 +48,19 @@ impl RustDeskLocalApp {
         }
     }
 
-    /// 发起切换控制端：先在本机被控端登记一次性 UUID，再把请求发给当前被控端并结束会话。
+    /// 对指定会话标签发起切换控制端：先在本机被控端登记一次性 UUID，再把请求发给被控端并结束该标签会话。
     ///
     /// `automatic` 为真表示响应对方下发的 SwitchBack（切回控制端），不弹确认框。
-    pub(super) fn request_switch_sides(&mut self, automatic: bool) {
-        let Some(session) = &self.session else {
+    pub(super) fn request_switch_sides_for(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        automatic: bool,
+    ) {
+        let Some(index) = self.sessions.iter().position(|t| t.id == id) else {
             return;
         };
-        let remote_device_id = session.device_id().to_string();
+        let remote_device_id = self.sessions[index].view.device_id().to_string();
         let control_port = self.host_snapshot.control_port;
         if !self.host_snapshot.running || control_port == 0 {
             self.push_toast("本机被控端未运行，无法切换控制端", true);
@@ -64,12 +71,12 @@ impl RustDeskLocalApp {
             self.push_toast(format!("切换控制端失败：{e}"), true);
             return;
         }
-        let Some(session) = &self.session else {
-            return;
-        };
-        match session.send_switch_sides_request(&uuid, control_port) {
+        match self.sessions[index]
+            .view
+            .send_switch_sides_request(&uuid, control_port)
+        {
             Ok(()) => {
-                self.session = None;
+                self.close_session(ctx, id);
                 self.push_toast(
                     if automatic {
                         "已收到切回请求，正在切换控制端…"
@@ -117,6 +124,7 @@ impl RustDeskLocalApp {
                 }
                 self.connecting = None;
                 self.connect_dialog = None;
+                let id = self.allocate_session_id();
                 let mut view = SessionView::new(
                     session,
                     ctx,
@@ -125,11 +133,12 @@ impl RustDeskLocalApp {
                     self.cfg.recording_directory(),
                     self.cfg.displays_as_individual_windows,
                     self.cfg.keyboard_shortcuts.clone(),
+                    id,
                 );
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
-                self.session = Some(view);
+                self.add_session_tab(ctx, id, view);
             }
             Ok(Err(e)) => {
                 log::warn!("连接失败: {e}");

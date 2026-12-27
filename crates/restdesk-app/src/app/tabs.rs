@@ -1,0 +1,258 @@
+//! 多会话标签页：会话标签状态、关闭后的焦点转移与标签栏绘制。
+//!
+//! 参照 RustDesk 的多远程会话标签页交互：标签以设备码为主、主机名以 `@` 追加，
+//! 关闭当前标签后优先切到右侧标签，其次左侧标签；全部关闭后回到主页。
+//! 后台标签继续轮询会话事件，但只有当前活动标签参与本机剪贴板双向同步。
+
+use super::*;
+
+/// 一个已连接的远程会话标签。
+pub(super) struct SessionTab {
+    /// 会话标签唯一 id（同时用于独立显示器窗口标识隔离）
+    pub id: u64,
+    /// 该标签对应的远程会话视图
+    pub view: SessionView,
+}
+
+/// 标签栏交互动作（绘制结束后统一执行，避免与标签状态借用冲突）。
+enum TabBarAction {
+    /// 切换到指定会话；`None` 表示主页
+    Select(Option<u64>),
+    /// 关闭指定会话标签
+    Close(u64),
+    /// 新建远程连接
+    NewConnection,
+}
+
+/// 生成会话标签标题：参照 RustDesk，以对端标识为主，主机名不重复时以 `@hostname` 追加。
+pub(super) fn tab_label(device_id: &str, host_name: &str) -> String {
+    let id = device_id.trim();
+    let host = host_name.trim();
+    if id.is_empty() {
+        return if host.is_empty() {
+            "远程会话".to_string()
+        } else {
+            host.to_string()
+        };
+    }
+    if host.is_empty() || id.to_lowercase().contains(&host.to_lowercase()) {
+        id.to_string()
+    } else {
+        format!("{id}@{host}")
+    }
+}
+
+/// 把标签文字截断到指定字符数以内（超出时以省略号结尾），避免长主机名挤占标签栏。
+pub(super) fn truncate_tab_label(label: &str, max_chars: usize) -> String {
+    let max = max_chars.max(1);
+    if label.chars().count() <= max {
+        return label.to_string();
+    }
+    if max == 1 {
+        return "…".to_string();
+    }
+    let mut text: String = label.chars().take(max - 1).collect();
+    text.push('…');
+    text
+}
+
+/// 关闭某个标签后的活动标签 id。
+///
+/// - 关闭非当前标签：当前标签保持不变；
+/// - 关闭当前标签：优先右侧相邻标签，其次左侧相邻标签，没有剩余标签时回到主页（`None`）。
+pub(super) fn active_after_close(ids: &[u64], active: Option<u64>, closing: u64) -> Option<u64> {
+    let active = active?;
+    if active != closing {
+        return ids.contains(&active).then_some(active);
+    }
+    let index = ids.iter().position(|&id| id == closing)?;
+    if index + 1 < ids.len() {
+        Some(ids[index + 1])
+    } else if index > 0 {
+        Some(ids[index - 1])
+    } else {
+        None
+    }
+}
+
+/// 绘制单个标签块：返回（点击标签文字，点击关闭按钮）。
+fn draw_tab_chip(
+    ui: &mut egui::Ui,
+    text: &str,
+    selected: bool,
+    closable: bool,
+    hover_text: Option<&str>,
+) -> (bool, bool) {
+    let bg = if selected {
+        colors::PRIMARY
+    } else {
+        colors::PANEL
+    };
+    let fg = if selected {
+        Color32::WHITE
+    } else {
+        colors::TEXT
+    };
+    let border = if selected {
+        colors::PRIMARY
+    } else {
+        colors::BORDER
+    };
+    let mut clicked = false;
+    let mut closed = false;
+    Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(9, 4))
+        .stroke(Stroke::new(1.0, border))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let mut label = ui
+                    .add(egui::Button::new(RichText::new(text).color(fg).size(13.5)).frame(false));
+                if let Some(hover) = hover_text {
+                    label = label.on_hover_text(hover);
+                }
+                if label.clicked() {
+                    clicked = true;
+                }
+                if closable {
+                    let close = ui.add(
+                        egui::Button::new(RichText::new("×").color(fg).size(14.0)).frame(false),
+                    );
+                    if close.clicked() {
+                        closed = true;
+                    }
+                }
+            });
+        });
+    (clicked, closed)
+}
+
+impl RustDeskLocalApp {
+    /// 分配一个递增且唯一的会话标签 id。
+    pub(super) fn allocate_session_id(&mut self) -> u64 {
+        let id = self.next_session_id.max(1);
+        self.next_session_id = id.saturating_add(1).max(1);
+        id
+    }
+
+    /// 添加一个已连接的远程会话标签并切换到它。
+    pub(super) fn add_session_tab(&mut self, ctx: &egui::Context, id: u64, view: SessionView) {
+        self.deactivate_active_session(ctx);
+        self.sessions.push(SessionTab { id, view });
+        self.active_session = Some(id);
+        ctx.request_repaint();
+    }
+
+    /// 释放当前活动会话的键盘/鼠标抓取与全屏状态，避免切走后远端卡键或主窗口停留在全屏。
+    fn deactivate_active_session(&mut self, ctx: &egui::Context) {
+        let Some(active) = self.active_session else {
+            return;
+        };
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == active) {
+            tab.view.deactivate_ui(ctx);
+        }
+    }
+
+    /// 切换当前标签（`None` 表示主页）；目标不存在时保持原状态。
+    pub(super) fn activate_session(&mut self, ctx: &egui::Context, id: Option<u64>) {
+        if self.active_session == id {
+            return;
+        }
+        if let Some(target) = id
+            && !self.sessions.iter().any(|t| t.id == target)
+        {
+            return;
+        }
+        self.deactivate_active_session(ctx);
+        self.active_session = id;
+        ctx.request_repaint();
+    }
+
+    /// 关闭并销毁指定会话标签，必要时把活动标签转移到相邻标签或主页。
+    pub(super) fn close_session(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(index) = self.sessions.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let ids: Vec<u64> = self.sessions.iter().map(|t| t.id).collect();
+        let was_active = self.active_session == Some(id);
+        let next_active = active_after_close(&ids, self.active_session, id);
+        let mut tab = self.sessions.remove(index);
+        // 释放该会话按下的键鼠并关闭主窗口全屏状态，再销毁会话与独立显示器窗口
+        tab.view.deactivate_ui(ctx);
+        if was_active {
+            self.active_session = next_active;
+        }
+        ctx.request_repaint();
+    }
+
+    /// 绘制顶部会话标签栏（主页 + 各远程会话标签 + 新建连接按钮）。
+    pub(super) fn show_session_tabs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut action: Option<TabBarAction> = None;
+        let active = self.active_session;
+        egui::Panel::top("restdesk-session-tabs")
+            .frame(
+                Frame::NONE
+                    .fill(colors::BG)
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .stroke(Stroke::new(1.0, colors::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if draw_tab_chip(ui, "主页", active.is_none(), false, None).0 {
+                        action = Some(TabBarAction::Select(None));
+                    }
+                    for tab in &self.sessions {
+                        let full_label = tab_label(tab.view.device_id(), tab.view.host_name());
+                        let text = truncate_tab_label(&full_label, 28);
+                        let selected = active == Some(tab.id);
+                        let (selected_click, closed) =
+                            draw_tab_chip(ui, &text, selected, true, Some(&full_label));
+                        if selected_click {
+                            action = Some(TabBarAction::Select(Some(tab.id)));
+                        }
+                        if closed {
+                            action = Some(TabBarAction::Close(tab.id));
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("+").size(17.0).color(colors::TEXT))
+                                .frame(false),
+                        )
+                        .on_hover_text("新建连接")
+                        .clicked()
+                    {
+                        action = Some(TabBarAction::NewConnection);
+                    }
+                });
+            });
+
+        match action {
+            Some(TabBarAction::Select(id)) => self.activate_session(ctx, id),
+            Some(TabBarAction::Close(id)) => {
+                let name = self
+                    .sessions
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.view.host_name().to_string())
+                    .unwrap_or_default();
+                self.close_session(ctx, id);
+                self.push_toast(
+                    if name.trim().is_empty() {
+                        "已断开远程连接".to_string()
+                    } else {
+                        format!("已断开与 {name} 的连接")
+                    },
+                    false,
+                );
+            }
+            Some(TabBarAction::NewConnection) => {
+                self.open_connect_dialog("手动输入".to_string(), String::new());
+            }
+            None => {}
+        }
+    }
+}
