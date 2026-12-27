@@ -75,6 +75,19 @@ const DOWNLOAD_CHUNK: usize = 128 * 1024;
 const MAX_REMOTE_FILES: usize = 2000;
 /// 保留的远端剪贴板文件批次数。
 const MAX_REMOTE_BATCHES: usize = 8;
+/// 独立文件传输会话的占位采集源：不访问桌面也不分配屏幕资源，仅满足会话结构初始化。
+struct FileTransferStubScreen;
+
+impl ScreenSource for FileTransferStubScreen {
+    fn dimensions(&self) -> (u32, u32) {
+        (1, 1)
+    }
+
+    fn capture(&mut self, _out: &mut ScreenFrame) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("文件传输会话不采集屏幕"))
+    }
+}
+
 /// 视频 QoS 的观看者编号（本服务单会话单观看者）。
 const QOS_VIEWER_ID: i32 = 1;
 /// 视频 QoS 的显示源名称。
@@ -382,8 +395,31 @@ pub fn handle_connection(
         session_guard.client().set_from_switch(true);
     }
     let view_camera = req.conn_type == ConnType::ViewCamera;
+    let file_transfer = req.conn_type == ConnType::FileTransfer;
     let client_info = session_guard.client();
     let permissions_handle = client_info.permissions_handle();
+    if file_transfer {
+        // 参照 RustDesk File Transfer 独立连接：仅需文件传输权限，其余交互权限固定关闭
+        let current_permissions = client_info.permissions();
+        if !current_permissions.file_transfer {
+            log::info!("被控端未允许文件传输，拒绝 {peer}");
+            reject(&mut conn, AuthFail::FileTransferNotAllowed);
+            return;
+        }
+        client_info.mark_file_transfer();
+        let restricted = Permissions {
+            keyboard_mouse: false,
+            clipboard: false,
+            file_transfer: true,
+            privacy_mode: false,
+            audio: false,
+            recording: false,
+            camera: false,
+        };
+        *permissions_handle
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = restricted;
+    }
     if view_camera {
         // 参照 RustDesk View Camera：仅需摄像头查看权限，其余交互权限固定关闭
         let current_permissions = client_info.permissions();
@@ -422,7 +458,20 @@ pub fn handle_connection(
     let mut displays;
     let cur_display_raw: DisplayInfo;
     let screen: Box<dyn ScreenSource>;
-    if view_camera {
+    if file_transfer {
+        // 独立文件传输不枚举显示器、不创建采集源
+        displays = Vec::new();
+        cur_display_raw = DisplayInfo {
+            index: 0,
+            name: "文件传输".to_string(),
+            width: 1,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+        };
+        screen = Box::new(FileTransferStubScreen);
+    } else if view_camera {
         displays = backend.list_cameras();
         if displays.is_empty() {
             log::info!("被控端没有可用摄像头，拒绝 {peer}");
@@ -593,7 +642,13 @@ pub fn handle_connection(
     log::info!(
         "主控端 {}（{peer}）认证通过，{} {sw}x{sh}（{} 个），加密={}，权限={:?}，开始会话",
         client_info.name,
-        if view_camera { "摄像头" } else { "屏幕" },
+        if view_camera {
+            "摄像头"
+        } else if file_transfer {
+            "文件传输"
+        } else {
+            "屏幕"
+        },
         displays.len(),
         if encrypted { "开启" } else { "关闭" },
         client_info.permissions()
@@ -639,26 +694,27 @@ pub fn handle_connection(
     // ---- 7. 启动推流线程、剪贴板线程与隐私屏监视线程 ----
     // 被控端自动录制传入会话（对应 RustDesk 的 allow-auto-record-incoming）：
     // 由被控端本机设置决定，不依赖主控端录制权限，录像写入被控端录像目录。
-    let incoming_recorder: Option<Arc<RecorderSwitch>> = if state.auto_record_incoming() {
-        let switch = Arc::new(RecorderSwitch::new());
-        let dir = state.recording_dir();
-        match switch.start(
-            dir.clone(),
-            state.device_id.clone(),
-            RecordingDirection::Incoming,
-        ) {
-            Ok(()) => {
-                log::info!("自动录制传入会话到 {}", dir.display());
-                Some(switch)
+    let incoming_recorder: Option<Arc<RecorderSwitch>> =
+        if !file_transfer && state.auto_record_incoming() {
+            let switch = Arc::new(RecorderSwitch::new());
+            let dir = state.recording_dir();
+            match switch.start(
+                dir.clone(),
+                state.device_id.clone(),
+                RecordingDirection::Incoming,
+            ) {
+                Ok(()) => {
+                    log::info!("自动录制传入会话到 {}", dir.display());
+                    Some(switch)
+                }
+                Err(e) => {
+                    log::warn!("启动传入会话录制失败（{}）: {e}", dir.display());
+                    None
+                }
             }
-            Err(e) => {
-                log::warn!("启动传入会话录制失败（{}）: {e}", dir.display());
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let privacy: Arc<Mutex<Box<dyn PrivacyShield>>> =
         Arc::new(Mutex::new(backend.create_privacy()));
     let screen_slot = Arc::new(Mutex::new(ScreenSlot {
@@ -667,7 +723,9 @@ pub fn handle_connection(
         display_index,
         magnifier: false,
     }));
-    let producer = {
+    let producer: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
         let writer = Arc::clone(&writer);
         let ctl = Arc::clone(&ctl);
         let stop = Arc::clone(&stop);
@@ -695,8 +753,12 @@ pub fn handle_connection(
                     view_camera,
                 );
             })
+            .map_err(|e| log::warn!("启动被控端推流线程失败: {e}"))
+            .ok()
     };
-    let clip_thread = {
+    let clip_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
         let clipboard = Arc::clone(&clipboard);
@@ -722,11 +784,13 @@ pub fn handle_connection(
                     &stop,
                 );
             })
+            .map_err(|e| log::warn!("启动被控端剪贴板线程失败: {e}"))
+            .ok()
     };
 
     // 主控端下发的音频开关（默认开启，与 RustDesk 一致）
     let controller_audio_on = Arc::new(AtomicBool::new(true));
-    let audio_thread = if backend.supports_audio() {
+    let audio_thread = if !file_transfer && backend.supports_audio() {
         let backend = Arc::clone(&backend);
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
@@ -763,7 +827,9 @@ pub fn handle_connection(
         cur_display.width,
         cur_display.height,
     );
-    let privacy_monitor = {
+    let privacy_monitor: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
         let privacy = Arc::clone(&privacy);
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
@@ -773,12 +839,18 @@ pub fn handle_connection(
             .spawn(move || {
                 privacy_monitor_loop(&privacy, &writer, &stop, &client_info);
             })
+            .map_err(|e| log::warn!("启动被控端隐私屏监视线程失败: {e}"))
+            .ok()
     };
     let mut file_rx = FileReceiver::new(state.receive_dir().to_path_buf());
     // 本机 -> 主控端的文字聊天发送线程（参照 RustDesk 会话内文字聊天）
     let (host_chat_tx, host_chat_rx) = mpsc::channel::<String>();
-    state.set_chat_sender(Some(host_chat_tx));
-    let chat_thread = {
+    if !file_transfer {
+        state.set_chat_sender(Some(host_chat_tx));
+    }
+    let chat_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
         let state = Arc::clone(&state);
@@ -807,12 +879,18 @@ pub fn handle_connection(
                     }
                 }
             })
+            .map_err(|e| log::warn!("启动被控端聊天线程失败: {e}"))
+            .ok()
     };
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     // 本机 -> 新控制端的切回控制端请求（仅通过切换回连建立的会话允许发送）
     let (switch_back_tx, switch_back_rx) = mpsc::channel::<()>();
-    state.set_switch_back_sender(Some(switch_back_tx));
-    let switch_back_thread = {
+    if !file_transfer {
+        state.set_switch_back_sender(Some(switch_back_tx));
+    }
+    let switch_back_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
         thread::Builder::new()
@@ -835,10 +913,14 @@ pub fn handle_connection(
                     }
                 }
             })
+            .map_err(|e| log::warn!("启动被控端切回线程失败: {e}"))
+            .ok()
     };
     let mut current_display = cur_display.clone();
     // 语音通话应答线程：轮询本机界面的接听/拒绝决定并回发 VoiceCallResponse
-    let voice_thread = {
+    let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
         let state = Arc::clone(&state);
@@ -873,6 +955,8 @@ pub fn handle_connection(
                     thread::sleep(Duration::from_millis(30));
                 }
             })
+            .map_err(|e| log::warn!("启动被控端语音通话线程失败: {e}"))
+            .ok()
     };
     // 语音通话期间播放主控端发来的麦克风音频（收到 AudioFormat 时惰性创建）
     let mut voice_player: Option<AudioPlayer> = None;
@@ -886,6 +970,22 @@ pub fn handle_connection(
     loop {
         match conn.read_frame() {
             Ok((kind, payload)) => match kind {
+                // 参照 RustDesk：File Transfer 独立会话只允许文件传输相关帧，忽略输入/剪贴板/语音/隐私屏等
+                _ if file_transfer
+                    && !matches!(
+                        kind,
+                        FrameKind::Ping
+                            | FrameKind::Bye
+                            | FrameKind::DirRequest
+                            | FrameKind::FileOffer
+                            | FrameKind::FileChunk
+                            | FrameKind::FileDone
+                            | FrameKind::FileCancel
+                            | FrameKind::FilePull
+                    ) =>
+                {
+                    log::debug!("文件传输会话忽略非文件传输消息: {kind:?}");
+                }
                 // 参照 RustDesk：View Camera 会话只允许摄像头查看相关消息，忽略输入/文件/剪贴板等
                 _ if view_camera
                     && !matches!(
@@ -1649,7 +1749,7 @@ pub fn handle_connection(
     }
     writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     conn.shutdown();
-    if let Ok(h) = producer {
+    if let Some(h) = producer {
         let _ = h.join();
     }
     // 推流线程已退出，收尾传入会话录制（写出索引并关闭文件）
@@ -1665,19 +1765,19 @@ pub fn handle_connection(
             Err(e) => log::warn!("传入会话录制收尾失败: {e}"),
         }
     }
-    if let Ok(h) = clip_thread {
+    if let Some(h) = clip_thread {
         let _ = h.join();
     }
-    if let Ok(h) = privacy_monitor {
+    if let Some(h) = privacy_monitor {
         let _ = h.join();
     }
-    if let Ok(h) = chat_thread {
+    if let Some(h) = chat_thread {
         let _ = h.join();
     }
-    if let Ok(h) = switch_back_thread {
+    if let Some(h) = switch_back_thread {
         let _ = h.join();
     }
-    if let Ok(h) = voice_thread {
+    if let Some(h) = voice_thread {
         let _ = h.join();
     }
     state.stop_voice_call();

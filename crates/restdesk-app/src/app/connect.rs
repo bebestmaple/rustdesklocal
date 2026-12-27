@@ -183,6 +183,7 @@ impl RustDeskLocalApp {
         let client_name = format!("{} (RustDeskLocal)", self.hostname);
         let encryption = dialog.encryption;
         let view_camera = dialog.view_camera;
+        let file_transfer = dialog.file_transfer;
         let client_device_id = self.cfg.device_id.clone();
         let now = Self::now_secs();
         let trust_tokens = self
@@ -206,6 +207,8 @@ impl RustDeskLocalApp {
                 opts.remember_device = remember_device;
                 opts.conn_type = if view_camera {
                     restdesk_protocol::ConnType::ViewCamera
+                } else if file_transfer {
+                    restdesk_protocol::ConnType::FileTransfer
                 } else {
                     restdesk_protocol::ConnType::Desktop
                 };
@@ -239,6 +242,7 @@ impl RustDeskLocalApp {
             remember_device: true,
             encryption: self.cfg.encryption_mode,
             view_camera: false,
+            file_transfer: false,
             error: None,
             busy: false,
         });
@@ -304,11 +308,24 @@ impl RustDeskLocalApp {
                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));
 
             ui.add_space(6.0);
-            ui.add_enabled(
-                !dialog.busy,
-                egui::Checkbox::new(&mut dialog.view_camera, "查看摄像头"),
-            )
-            .on_hover_text("连接后仅查看被控端摄像头画面，不进入桌面控制");
+            ui.horizontal(|ui| {
+                let cam = ui
+                    .add_enabled(
+                        !dialog.busy,
+                        egui::Checkbox::new(&mut dialog.view_camera, "查看摄像头"),
+                    )
+                    .on_hover_text("连接后仅查看被控端摄像头画面，不进入桌面控制");
+                if cam.changed() && dialog.view_camera {
+                    dialog.file_transfer = false;
+                }
+                let ft = ui.add_enabled(
+                    !dialog.busy,
+                    egui::Checkbox::new(&mut dialog.file_transfer, "传输文件"),
+                );
+                if ft.changed() && dialog.file_transfer {
+                    dialog.view_camera = false;
+                }
+            });
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {

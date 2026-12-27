@@ -729,6 +729,11 @@ impl ClientSession {
         self.info.conn_type == ConnType::ViewCamera
     }
 
+    /// 本次会话是否为独立文件传输会话（参照 RustDesk File Transfer 连接）。
+    pub fn is_file_transfer(&self) -> bool {
+        self.info.conn_type == ConnType::FileTransfer
+    }
+
     /// 本次认证新授予的受信任设备令牌（如通过 2FA 并记住设备）。
     pub fn trust_grant(&self) -> Option<&TrustGrant> {
         self.trust_grant.as_ref()
@@ -764,6 +769,9 @@ impl ClientSession {
         if self.is_view_camera() {
             return Err("查看摄像头会话不支持远程输入".to_string());
         }
+        if self.is_file_transfer() {
+            return Err("文件传输会话不支持远程输入".to_string());
+        }
         let payload = encode_json(event).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Input, &payload).map_err(|e| e.to_string())
     }
@@ -772,6 +780,9 @@ impl ClientSession {
     pub fn send_clipboard(&self, text: &str) -> Result<(), String> {
         if self.is_view_camera() {
             return Err("查看摄像头会话不支持剪贴板同步".to_string());
+        }
+        if self.is_file_transfer() {
+            return Err("文件传输会话不支持剪贴板同步".to_string());
         }
         let msg = ClipboardMsg {
             text: text.to_string(),
@@ -789,6 +800,9 @@ impl ClientSession {
         svg: Option<&str>,
         excel_xml: Option<&str>,
     ) -> Result<(), String> {
+        if self.is_file_transfer() {
+            return Err("文件传输会话不支持剪贴板同步".to_string());
+        }
         let msg = ClipboardRichMsg {
             html: html.map(str::to_string),
             rtf: rtf.map(str::to_string),
@@ -805,6 +819,9 @@ impl ClientSession {
 
     /// 发送剪贴板图片（PNG）到被控端。
     pub fn send_clipboard_image(&self, width: u32, height: u32, png: &[u8]) -> Result<(), String> {
+        if self.is_file_transfer() {
+            return Err("文件传输会话不支持剪贴板同步".to_string());
+        }
         if png.is_empty() {
             return Err("图片数据为空".to_string());
         }

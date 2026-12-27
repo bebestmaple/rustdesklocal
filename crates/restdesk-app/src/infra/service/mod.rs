@@ -155,6 +155,7 @@ fn active_client_view(client: ActiveClient) -> ActiveClientView {
         permissions: client.permissions(),
         from_switch: client.is_from_switch(),
         view_camera: client.is_view_camera(),
+        file_transfer: client.is_file_transfer(),
     }
 }
 

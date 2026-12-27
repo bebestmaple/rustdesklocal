@@ -454,6 +454,8 @@ pub struct ActiveClient {
     permissions: Arc<RwLock<Permissions>>,
     /// 是否为查看摄像头会话（参照 RustDesk View Camera，仅允许摄像头相关权限）
     view_camera: Arc<AtomicBool>,
+    /// 是否为独立文件传输会话（参照 RustDesk File Transfer，仅允许文件传输相关权限）
+    file_transfer: Arc<AtomicBool>,
 }
 
 impl ActiveClient {
@@ -471,6 +473,7 @@ impl ActiveClient {
             from_switch: Arc::new(AtomicBool::new(false)),
             permissions: Arc::new(RwLock::new(permissions)),
             view_camera: Arc::new(AtomicBool::new(false)),
+            file_transfer: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -494,10 +497,24 @@ impl ActiveClient {
         self.view_camera.store(true, Ordering::Relaxed);
     }
 
+    /// 是否为独立文件传输会话。
+    pub fn is_file_transfer(&self) -> bool {
+        self.file_transfer.load(Ordering::Relaxed)
+    }
+
+    /// 标记本会话为独立文件传输会话（仅允许调整文件传输权限）。
+    pub fn mark_file_transfer(&self) {
+        self.file_transfer.store(true, Ordering::Relaxed);
+    }
+
     /// 修改某一项会话权限。
     pub fn set_permission(&self, kind: PermissionKind, enabled: bool) {
         // 摄像头会话只允许主控端查看摄像头与录制，其他权限固定关闭，避免本机误开
         if self.is_view_camera() && kind != PermissionKind::Recording {
+            return;
+        }
+        // 文件传输会话不采集屏幕也不接收输入，仅允许本机实时收回/恢复文件传输权限
+        if self.is_file_transfer() && kind != PermissionKind::FileTransfer {
             return;
         }
         let mut p = self.permissions.write().unwrap_or_else(|e| e.into_inner());

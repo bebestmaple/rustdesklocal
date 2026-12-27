@@ -2744,3 +2744,165 @@ fn 查看摄像头在未授权或无摄像头时返回明确原因() {
     assert_eq!(backend.screen_created_count(), 0);
     host.stop();
 }
+
+/// 构造独立文件传输连接参数。
+fn file_transfer_options(
+    addr: std::net::SocketAddr,
+    password: &str,
+    client_name: &str,
+) -> ConnectOptions {
+    let mut opts = ConnectOptions::new(addr, password, client_name);
+    opts.conn_type = ConnType::FileTransfer;
+    opts
+}
+
+#[test]
+fn 文件传输连接仅开放文件权限且不采集屏幕并可上传下载() {
+    let backend = TestBackend::new(64, 48);
+    let recv = TempDir::new("ft-recv");
+    let (mut host, state, addr) = start_test_host_with_options(
+        &backend,
+        "880023",
+        "880023",
+        "文件传输被控端",
+        recv.path().to_path_buf(),
+    );
+    let mut session =
+        ClientSession::connect(file_transfer_options(addr, "880023", "文件传输主控端"))
+            .expect("文件传输连接应成功");
+    assert!(session.is_file_transfer());
+    assert_eq!(session.info().conn_type, ConnType::FileTransfer);
+    assert!(
+        session.info().displays.is_empty(),
+        "文件传输会话不枚举显示器"
+    );
+    let perms = session.permissions();
+    assert!(perms.file_transfer);
+    assert!(!perms.keyboard_mouse, "文件传输会话不应开放键鼠控制");
+    assert!(!perms.clipboard, "文件传输会话不应开放剪贴板同步");
+    assert!(!perms.privacy_mode, "文件传输会话不应开放隐私屏");
+    assert!(!perms.audio, "文件传输会话不应开放远程音频");
+    assert!(!perms.recording, "文件传输会话不应开放会话录制");
+    assert!(!perms.camera, "文件传输会话不应开放查看摄像头");
+    assert!(
+        state
+            .active()
+            .is_some_and(|active| active.is_file_transfer()),
+        "被控端应标记为独立文件传输会话"
+    );
+    assert_eq!(
+        backend.screen_created_count(),
+        0,
+        "文件传输会话不应创建屏幕采集源"
+    );
+    assert_eq!(backend.camera_created_count(), 0);
+
+    // 文件传输会话不推流
+    assert!(
+        wait_for(&session, Duration::from_millis(250), |ev| matches!(
+            ev,
+            ClientEvent::Frame(_)
+        ))
+        .is_none(),
+        "文件传输会话不应收到视频帧"
+    );
+
+    // 主控端侧拒绝输入与剪贴板，被控端也不注入键鼠
+    let input_err = session
+        .send_input(&InputEvent::MouseMove { x: 10, y: 10 })
+        .unwrap_err();
+    assert!(input_err.contains("文件传输"), "错误信息: {input_err}");
+    let clip_err = session.send_clipboard("hidden").unwrap_err();
+    assert!(clip_err.contains("文件传输"), "错误信息: {clip_err}");
+    sleep(Duration::from_millis(120));
+    assert!(
+        backend.input_events().is_empty(),
+        "文件传输会话不应注入键鼠事件"
+    );
+
+    // 目录浏览、上传与按路径下载均可正常工作
+    let base = recv.path().to_string_lossy().to_string();
+    let resp = session.list_remote_dir(&base).expect("列目录应成功");
+    assert_eq!(resp.path, base);
+    let dest = recv.path().join("上传目录");
+    std::fs::create_dir(&dest).unwrap();
+    let local = TempDir::new("ft-src");
+    let src = local.path().join("资料.txt");
+    std::fs::write(&src, b"file transfer session").unwrap();
+    session
+        .send_files_to(&[src], &dest.to_string_lossy(), false)
+        .expect("提交上传应成功");
+    let expected = dest.join("资料.txt");
+    assert!(
+        wait_until(Duration::from_secs(5), || expected.is_file()),
+        "文件应上传到指定目录"
+    );
+    assert_eq!(std::fs::read(&expected).unwrap(), b"file transfer session");
+
+    let save = TempDir::new("ft-dl");
+    let id = session
+        .pull_remote_file(
+            0,
+            0,
+            Some(expected.to_string_lossy().to_string()),
+            save.path(),
+            false,
+        )
+        .unwrap();
+    let u = match wait_for(
+        &session,
+        Duration::from_secs(10),
+        |ev| matches!(ev, ClientEvent::FileTransfer(u) if u.id == id && u.finished),
+    ) {
+        Some(ClientEvent::FileTransfer(u)) => u,
+        other => panic!("应收到下载完成事件: {other:?}"),
+    };
+    assert!(u.ok, "{u:?}");
+    let local_path = u.local_path.clone().expect("下载成功应带本地路径");
+    assert_eq!(
+        std::fs::read(&local_path).unwrap(),
+        b"file transfer session"
+    );
+
+    // 被控端可实时收回文件传输权限，但不能借此开启其它会话权限
+    assert!(state.set_active_permission(PermissionKind::FileTransfer, false));
+    assert!(session.list_remote_dir(&base).is_err());
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, true));
+    let active = state.active().expect("应有活跃文件传输会话");
+    assert!(!active.permissions().file_transfer);
+    assert!(
+        !active.permissions().keyboard_mouse,
+        "文件传输会话不应被开启键鼠权限"
+    );
+    assert!(state.set_active_permission(PermissionKind::FileTransfer, true));
+    assert!(session.list_remote_dir(&base).is_ok());
+
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 文件传输连接在未授权时返回明确原因() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880024");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::FileTransfer, false);
+    state.set_default_permissions(perms);
+    let err = match ClientSession::connect(file_transfer_options(addr, "880024", "无权限主控端"))
+    {
+        Ok(mut s) => {
+            s.close();
+            panic!("未授权文件传输时本应连接失败");
+        }
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        ConnectError::Auth(AuthFail::FileTransferNotAllowed)
+    ));
+    assert!(wait_until(Duration::from_secs(3), || !state.is_busy()));
+    assert_eq!(backend.screen_created_count(), 0);
+    assert_eq!(backend.camera_created_count(), 0);
+    host.stop();
+}

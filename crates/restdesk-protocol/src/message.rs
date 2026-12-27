@@ -84,7 +84,7 @@ impl VerificationMethod {
     }
 }
 
-/// 连接类型（参照 RustDesk 的 `ConnType`，用于区分远程桌面与查看摄像头会话）。
+/// 连接类型（参照 RustDesk 的 `ConnType`，用于区分远程桌面、查看摄像头与独立文件传输会话）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnType {
@@ -93,6 +93,8 @@ pub enum ConnType {
     Desktop,
     /// 查看被控端摄像头画面（参照 RustDesk 的 View Camera）
     ViewCamera,
+    /// 仅传输文件（参照 RustDesk 的 File Transfer 独立连接，不采集屏幕也不接受键鼠输入）
+    FileTransfer,
 }
 
 /// 单次连接授予被控端能力的细项权限（参照 RustDesk 的 `enable-*` 权限开关）。
@@ -327,6 +329,8 @@ pub enum AuthFail {
     CameraNotAllowed,
     /// 被控端没有可用摄像头
     CameraUnavailable,
+    /// 被控端未授予文件传输权限
+    FileTransferNotAllowed,
 }
 
 impl AuthFail {
@@ -348,6 +352,7 @@ impl AuthFail {
             Self::SwitchRejected => "切换控制端授权无效、已使用或已过期",
             Self::CameraNotAllowed => "被控端未允许查看摄像头",
             Self::CameraUnavailable => "被控端没有可用的摄像头",
+            Self::FileTransferNotAllowed => "被控端未允许文件传输",
         }
     }
 }
@@ -1588,10 +1593,21 @@ mod tests {
         // 查看摄像头连接类型可往返
         let cam = AuthRequest {
             conn_type: ConnType::ViewCamera,
-            ..req
+            ..req.clone()
         };
         let cam_back: AuthRequest = decode_json(&encode_json(&cam).unwrap()).unwrap();
         assert_eq!(cam_back.conn_type, ConnType::ViewCamera);
+        // 独立文件传输连接类型可往返，且与摄像头/桌面类型互不混淆
+        let ft = AuthRequest {
+            conn_type: ConnType::FileTransfer,
+            ..req
+        };
+        let ft_back: AuthRequest = decode_json(&encode_json(&ft).unwrap()).unwrap();
+        assert_eq!(ft_back.conn_type, ConnType::FileTransfer);
+        assert_eq!(
+            AuthFail::FileTransferNotAllowed.zh_message(),
+            "被控端未允许文件传输"
+        );
     }
 
     #[test]

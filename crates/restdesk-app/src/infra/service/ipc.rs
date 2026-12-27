@@ -206,6 +206,9 @@ pub struct ActiveClientView {
     /// 是否为查看摄像头会话（参照 RustDesk View Camera）
     #[serde(default)]
     pub view_camera: bool,
+    /// 是否为独立文件传输会话（参照 RustDesk File Transfer）
+    #[serde(default)]
+    pub file_transfer: bool,
 }
 
 /// 被控端收到切换控制端请求后，待桌面端取出并发起反向连接的任务。

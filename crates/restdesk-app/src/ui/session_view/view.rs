@@ -6,6 +6,9 @@ impl SessionView {
         if self.view_camera {
             return self.show_view_camera(ui);
         }
+        if self.file_transfer {
+            return self.show_file_transfer(ui);
+        }
         let mut action = SessionAction::None;
 
         // 支持把文件或目录直接拖进窗口发送到被控端
@@ -452,82 +455,7 @@ impl SessionView {
                     });
                 }
 
-                // 文件传输进度/结果列表（没有传输时隐藏）
-                if !self.transfers.is_empty() {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(2.0);
-                    let mut cancel_id: Option<u32> = None;
-                    for row in &self.transfers {
-                        let u = &row.update;
-                        let arrow = match u.direction {
-                            TransferDirection::Upload => "↑",
-                            TransferDirection::Download => "↓",
-                        };
-                        ui.horizontal(|ui| {
-                            if u.finished {
-                                if u.ok {
-                                    let dest = match u.direction {
-                                        TransferDirection::Upload => {
-                                            u.remote_path.clone().unwrap_or_default()
-                                        }
-                                        TransferDirection::Download => u
-                                            .local_path
-                                            .as_deref()
-                                            .map(|p| p.display().to_string())
-                                            .unwrap_or_default(),
-                                    };
-                                    let verb = match u.direction {
-                                        TransferDirection::Upload => "已发送到",
-                                        TransferDirection::Download => "已保存到",
-                                    };
-                                    ui.label(
-                                        RichText::new(format!("√ {} {} {dest}", u.name, verb))
-                                            .color(colors::SUCCESS)
-                                            .small(),
-                                    );
-                                } else {
-                                    let err =
-                                        u.error.clone().unwrap_or_else(|| "未知错误".to_string());
-                                    ui.label(
-                                        RichText::new(format!("× {} 传输失败：{err}", u.name))
-                                            .color(colors::DANGER)
-                                            .small(),
-                                    );
-                                }
-                            } else {
-                                let frac = if u.total == 0 {
-                                    1.0
-                                } else {
-                                    (u.transferred as f32 / u.total as f32).clamp(0.0, 1.0)
-                                };
-                                ui.label(RichText::new(format!("{arrow} {}", u.name)).small());
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .desired_width(160.0)
-                                        .show_percentage(),
-                                );
-                                ui.label(
-                                    theme::muted(format!(
-                                        "{}/{}",
-                                        theme::format_bytes(u.transferred),
-                                        theme::format_bytes(u.total)
-                                    ))
-                                    .small(),
-                                );
-                                if ui.small_button("取消").clicked() {
-                                    cancel_id = Some(u.id);
-                                }
-                            }
-                        });
-                    }
-                    if let Some(id) = cancel_id {
-                        match self.session.cancel_transfer(id) {
-                            Ok(()) => self.set_notice(format!("已请求取消传输 #{id}")),
-                            Err(e) => self.set_notice(format!("取消传输失败：{e}")),
-                        }
-                    }
-                }
+                self.show_transfer_rows(ui);
             });
 
         // 应用工具条中暂存的操作

@@ -33,6 +33,7 @@ mod controls;
 mod file_manager;
 mod file_manager_ui;
 mod file_transfer;
+mod file_transfer_ui;
 mod individual;
 mod view;
 
@@ -800,6 +801,8 @@ pub struct SessionView {
     recording_allowed: bool,
     /// 是否为查看摄像头会话（参照 RustDesk View Camera）
     view_camera: bool,
+    /// 是否为独立文件传输会话（参照 RustDesk File Transfer）
+    file_transfer: bool,
     /// 本会话录像保存目录（来自设置页 `video-save-directory` 配置，空值回退默认目录）
     recording_dir: PathBuf,
 }
@@ -816,10 +819,11 @@ impl SessionView {
     ) -> Self {
         let info = session.info().clone();
         let view_camera = session.is_view_camera();
+        let file_transfer = session.is_file_transfer();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
         let mut displays = info.displays.clone();
-        if displays.is_empty() {
+        if displays.is_empty() && !file_transfer {
             displays.push(DisplayInfo {
                 index: info.display_index,
                 name: if view_camera {
@@ -834,18 +838,21 @@ impl SessionView {
                 primary: true,
             });
         }
-        // 下拉框末尾追加“全部显示器”合并视图（摄像头会话不提供合并视图）
-        if !view_camera && let Some(merged) = merged_display_info(&displays) {
+        // 下拉框末尾追加“全部显示器”合并视图（摄像头与文件传输会话不提供合并视图）
+        if !view_camera
+            && !file_transfer
+            && let Some(merged) = merged_display_info(&displays)
+        {
             displays.push(merged);
         }
         let fps = info.fps.clamp(1, 60);
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
-        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头会话不启用
-        let audio_allowed = !view_camera && session.permissions().audio;
+        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头与文件传输会话不启用
+        let audio_allowed = !view_camera && !file_transfer && session.permissions().audio;
         let audio_enabled = audio_allowed;
-        let recording_allowed = session.permissions().recording;
-        Self {
+        let recording_allowed = !file_transfer && session.permissions().recording;
+        let mut view = Self {
             session,
             info,
             pipeline: FramePipeline::start(ctx.clone()),
@@ -853,7 +860,7 @@ impl SessionView {
             texture_size: (0, 0),
             error: None,
             stats: SessionStats::new(Instant::now()),
-            clipboard_sync: !view_camera,
+            clipboard_sync: !view_camera && !file_transfer,
             local_clipboard,
             last_clip_seq,
             last_synced_clip: None,
@@ -916,8 +923,13 @@ impl SessionView {
             recording: false,
             recording_allowed,
             view_camera,
+            file_transfer,
             recording_dir,
+        };
+        if file_transfer {
+            view.open_file_manager();
         }
+        view
     }
 
     /// 在工具条上显示一条短暂提示（4 秒后自动消失）。

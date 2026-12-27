@@ -384,6 +384,8 @@ impl RustDeskLocalApp {
                                         "{}：{}",
                                         if client.view_camera {
                                             "正在查看摄像头"
+                                        } else if client.file_transfer {
+                                            "正在传输文件"
                                         } else {
                                             "正在被控"
                                         },
@@ -397,13 +399,32 @@ impl RustDeskLocalApp {
                                     "已持续：{} 秒",
                                     client.elapsed_secs
                                 )));
-                                ui.label(theme::muted(format!(
-                                    "已推送：{} 帧 · {} · {:.1} fps",
-                                    client.frames,
-                                    theme::format_bytes(client.bytes),
-                                    client.fps
-                                )));
-                                if client.view_camera {
+                                if !client.file_transfer {
+                                    ui.label(theme::muted(format!(
+                                        "已推送：{} 帧 · {} · {:.1} fps",
+                                        client.frames,
+                                        theme::format_bytes(client.bytes),
+                                        client.fps
+                                    )));
+                                }
+                                if client.file_transfer {
+                                    ui.label(theme::muted(format!(
+                                        "传输加密：{}",
+                                        if client.encrypted { "加密" } else { "明文" }
+                                    )));
+                                    let mut file_transfer = client.permissions.file_transfer;
+                                    if ui.checkbox(&mut file_transfer, "文件传输").changed() {
+                                        if let Err(e) = self.host_set_active_permission(
+                                            PermissionKind::FileTransfer,
+                                            file_transfer,
+                                        ) {
+                                            self.push_toast(
+                                                format!("切换会话权限失败：{e}"),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                } else if client.view_camera {
                                     ui.label(theme::muted(format!(
                                         "传输加密：{}",
                                         if client.encrypted { "加密" } else { "明文" }
@@ -450,10 +471,10 @@ impl RustDeskLocalApp {
                                         perms.set(kind, enabled);
                                     }
                                 }
-                                if !client.view_camera && ui.button("打开文字聊天").clicked() {
+                                if !client.view_camera && !client.file_transfer && ui.button("打开文字聊天").clicked() {
                                     self.host_chat_open = true;
                                 }
-                                if !client.view_camera && client.from_switch {
+                                if !client.view_camera && !client.file_transfer && client.from_switch {
                                     ui.add_space(4.0);
                                     let btn = egui::Button::new(
                                         RichText::new("切回控制端").color(Color32::WHITE),
