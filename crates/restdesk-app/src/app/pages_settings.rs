@@ -137,6 +137,40 @@ impl RustDeskLocalApp {
                 });
             });
 
+            // ---- 键盘快捷键（参照 RustDesk：启用/透传在主设置页，绑定列表在独立页） ----
+            ui.add_space(14.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("键盘快捷键").strong().size(15.0));
+                ui.add_space(6.0);
+                let mut enabled = self.cfg.keyboard_shortcuts.enabled;
+                if ui
+                    .checkbox(&mut enabled, "启用远程会话键盘快捷键")
+                    .changed()
+                {
+                    self.cfg.keyboard_shortcuts.set_enabled(enabled);
+                    self.persist_shortcuts();
+                }
+                if self.cfg.keyboard_shortcuts.enabled {
+                    let mut pass_through = self.cfg.keyboard_shortcuts.pass_through;
+                    ui.horizontal(|ui| {
+                        let changed = ui.checkbox(&mut pass_through, "透传给被控端").changed();
+                        theme::help_icon(
+                            ui,
+                            "开启后所有按键直接发送到被控端，暂停全部快捷键；适用于绑定组合键与被控端操作冲突时。",
+                        );
+                        if changed {
+                            self.cfg.keyboard_shortcuts.set_pass_through(pass_through);
+                            self.persist_shortcuts();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if ui.button("配置快捷键…").clicked() {
+                        self.shortcuts_page = true;
+                    }
+                }
+            });
+
             // ---- 录制（参照 RustDesk 的自动录制传入/传出会话） ----
             ui.add_space(14.0);
             theme::card().show(ui, |ui| {

@@ -14,6 +14,7 @@ mod config;
 mod infra;
 mod selftest;
 mod session;
+mod shortcuts;
 mod ui;
 
 use std::path::{Path, PathBuf};

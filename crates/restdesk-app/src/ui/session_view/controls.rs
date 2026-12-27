@@ -245,6 +245,93 @@ impl SessionView {
         }
     }
 
+    /// 应用指定画质预设并通知被控端。
+    pub(super) fn set_quality_preset(&mut self, index: usize) {
+        let Some(&(_, f, q, s)) = QUALITY_PRESETS.get(index) else {
+            return;
+        };
+        self.fps = f;
+        self.quality = q;
+        self.scale = s;
+        self.preset = index;
+        self.apply_quality();
+    }
+
+    /// 切换只读模式：释放远端可能残留的按键状态，并同步锁定选项（与 RustDesk 一致，
+    /// 只读模式下不向被控端发送“会话结束后锁定”）。
+    pub(super) fn set_read_only(&mut self, read_only: bool) {
+        if self.read_only == read_only {
+            return;
+        }
+        self.read_only = read_only;
+        if !read_only {
+            // 与 RustDesk 一致：退出只读模式时同时关闭“显示本机光标”
+            self.show_my_cursor = false;
+        }
+        self.release_all();
+        self.last_mouse.clear();
+        self.sync_lock_after_session_end();
+        self.set_notice(if read_only {
+            "已进入只读模式：仅观看，不发送键鼠输入"
+        } else {
+            "已退出只读模式：可正常控制被控端"
+        });
+    }
+
+    /// 切换“显示本机光标”（参照 RustDesk：开启后进入只读模式）。
+    pub(super) fn set_show_my_cursor(&mut self, enabled: bool) {
+        if self.show_my_cursor == enabled {
+            return;
+        }
+        self.show_my_cursor = enabled;
+        if enabled && !self.read_only {
+            self.set_read_only(true);
+        }
+        self.set_notice(if enabled {
+            "已显示本机光标"
+        } else {
+            "已隐藏本机光标"
+        });
+    }
+
+    /// 设置“会话结束后锁定远端”并同步给被控端。
+    pub(super) fn set_lock_after_session_end(&mut self, enabled: bool) {
+        self.lock_after_session_end = enabled;
+        self.sync_lock_after_session_end();
+        self.set_notice(if enabled {
+            "已开启：会话结束后锁定被控端"
+        } else {
+            "已关闭会话结束后锁定"
+        });
+    }
+
+    /// 快捷键切换“会话结束后锁定”（只读模式下不可开启）。
+    pub(super) fn toggle_lock_after_session_end(&mut self) {
+        if self.read_only {
+            return;
+        }
+        self.set_lock_after_session_end(!self.lock_after_session_end);
+    }
+
+    /// 切换键盘输入模式时释放远端按键状态，避免残留卡键。
+    pub(super) fn apply_keyboard_mode(&mut self, mode: KeyboardMode) {
+        if self.keyboard_mode == mode {
+            return;
+        }
+        self.keyboard_mode = mode;
+        self.release_all();
+        self.last_mouse.clear();
+    }
+
+    /// 切换文字聊天窗口（参照 RustDesk toggle_chat）。
+    pub(super) fn toggle_chat(&mut self) {
+        if self.chat_open {
+            self.chat_open = false;
+        } else {
+            self.open_chat();
+        }
+    }
+
     /// 发送隐私屏开关请求（同时携带是否锁定被控端本机键鼠）。
     pub(super) fn request_privacy(&mut self, enabled: bool, lock_input: bool) {
         self.privacy_requested = enabled;
@@ -280,6 +367,15 @@ impl SessionView {
 
     /// 把当前修饰键状态同步给远端（只在状态变化时发送，包含 Win 键粘滞状态）。
     pub(super) fn sync_modifiers(&mut self, ctx: &egui::Context) {
+        // 快捷键触发时已主动释放远端按键与修饰键；修饰键全部松开前不再重新同步，
+        // 避免组合键的 Ctrl/Alt/Shift 残留在被控端（与 RustDesk 释放流程一致）。
+        if self.suppress_shortcut_modifiers {
+            let m = ctx.input(|i| i.modifiers);
+            if m.ctrl || m.alt || m.shift {
+                return;
+            }
+            self.suppress_shortcut_modifiers = false;
+        }
         let m = ctx.input(|i| i.modifiers);
         let cur = ModState {
             ctrl: m.ctrl,
@@ -298,6 +394,7 @@ impl SessionView {
     /// 独立显示器窗口共享同一远端会话，任一窗口失焦时统一释放全部窗口的按下状态，
     /// 鼠标释放坐标使用各自窗口最后记录的远端坐标。
     pub(super) fn release_all(&mut self) {
+        self.suppress_shortcut_modifiers = false;
         let any_mouse = self.held_buttons.values().any(|set| !set.is_empty());
         if self.pressed_keys.is_empty() && !any_mouse && self.modifiers == ModState::default() {
             return;

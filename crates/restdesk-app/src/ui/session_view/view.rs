@@ -17,6 +17,9 @@ impl SessionView {
         img_rect: Rect,
         view: &super::RemoteCanvasView,
     ) -> bool {
+        if !self.show_remote_cursor {
+            return false;
+        }
         let Some((x, y, visible)) = self.remote_cursor else {
             return false;
         };
@@ -79,7 +82,6 @@ impl SessionView {
         }
 
         // 工具条内的操作先暂存，绘制结束后统一执行，避免同时可变借用多个字段
-        let mut quality_changed = false;
         let mut display_changed: Option<u32> = None;
         let mut individual_changed: Option<bool> = None;
         let mut privacy_change: Option<(bool, bool)> = None;
@@ -161,21 +163,22 @@ impl SessionView {
 
                     // 画质预设下拉框
                     let mut preset = self.preset;
+                    let mut preset_changed = None;
                     egui::ComboBox::from_id_salt("restdesk-quality-preset")
                         .selected_text(QUALITY_PRESETS[preset.min(QUALITY_PRESETS.len() - 1)].0)
                         .width(130.0)
                         .show_ui(ui, |ui| {
                             for (i, &(name, _, _, _)) in QUALITY_PRESETS.iter().enumerate() {
                                 if ui.selectable_value(&mut preset, i, name).clicked() {
-                                    let (_, f, q, s) = QUALITY_PRESETS[i];
-                                    self.fps = f;
-                                    self.quality = q;
-                                    self.scale = s;
-                                    quality_changed = true;
+                                    preset_changed = Some(i);
                                 }
                             }
                         });
-                    self.preset = preset;
+                    if let Some(i) = preset_changed {
+                        self.set_quality_preset(i);
+                    } else {
+                        self.preset = preset;
+                    }
                     if ui
                         .selectable_label(self.quality_panel, "画质微调")
                         .clicked()
@@ -291,6 +294,11 @@ impl SessionView {
                     }
                     ui.separator();
                     ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
+                    ui.checkbox(&mut self.show_remote_cursor, "显示远端光标");
+                    let mut show_my_cursor = self.show_my_cursor;
+                    if ui.checkbox(&mut show_my_cursor, "显示本机光标").changed() {
+                        self.set_show_my_cursor(show_my_cursor);
+                    }
                     let audio_resp = ui
                         .add_enabled_ui(self.audio_allowed, |ui| {
                             ui.selectable_label(self.audio_enabled, "声音")
@@ -320,28 +328,20 @@ impl SessionView {
                     if voice_resp.clicked() {
                         toggle_voice_call = true;
                     }
-                    let mut mode_changed = false;
+                    let mut kb_mode = self.keyboard_mode;
                     egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
-                        .selected_text(self.keyboard_mode.zh_name())
+                        .selected_text(kb_mode.zh_name())
                         .width(96.0)
                         .show_ui(ui, |ui| {
                             for mode in KeyboardMode::ALL {
-                                if ui
-                                    .selectable_value(&mut self.keyboard_mode, mode, mode.zh_name())
-                                    .changed()
-                                {
-                                    mode_changed = true;
-                                }
+                                ui.selectable_value(&mut kb_mode, mode, mode.zh_name());
                             }
                         });
                     theme::help_icon(
                         ui,
                         "键盘模式：1:1 传输按被控端布局映射物理键位；翻译模式直接发送本机生成的 Unicode 字符；传统模式发送虚拟键码。",
                     );
-                    if mode_changed {
-                        self.release_all();
-                        self.last_mouse.clear();
-                    }
+                    self.apply_keyboard_mode(kb_mode);
                     if ui
                         .selectable_label(self.meta_sticky, "Win 键")
                         .on_hover_text(
@@ -352,34 +352,22 @@ impl SessionView {
                         toggle_sticky_meta = true;
                     }
                     ui.separator();
+                    let mut lock_after = self.lock_after_session_end;
                     let lock_resp = ui
                         .add_enabled(
                             !self.read_only,
-                            egui::Checkbox::new(&mut self.lock_after_session_end, "会话结束后锁定"),
+                            egui::Checkbox::new(&mut lock_after, "会话结束后锁定"),
                         )
                         .on_hover_text("会话断开后自动锁定被控端");
                     if lock_resp.changed() {
-                        self.sync_lock_after_session_end();
-                        self.set_notice(if self.lock_after_session_end {
-                            "已开启：会话结束后锁定被控端"
-                        } else {
-                            "已关闭会话结束后锁定"
-                        });
+                        self.set_lock_after_session_end(lock_after);
                     }
+                    let mut read_only = self.read_only;
                     let ro = ui
-                        .checkbox(&mut self.read_only, "只读")
+                        .checkbox(&mut read_only, "只读")
                         .on_hover_text("仅观看，不发送键鼠与文本输入");
                     if ro.changed() {
-                        // 切换模式时释放远端可能残留的按键状态，避免卡键
-                        self.release_all();
-                        self.last_mouse.clear();
-                        // 只读模式下不向被控端发送锁定选项（与 RustDesk 一致）
-                        self.sync_lock_after_session_end();
-                        if self.read_only {
-                            self.set_notice("已进入只读模式：仅观看，不发送键鼠输入");
-                        } else {
-                            self.set_notice("已退出只读模式：可正常控制被控端");
-                        }
+                        self.set_read_only(read_only);
                     }
                     let chat_label = if self.chat_unread > 0 {
                         format!("聊天 ({})", self.chat_unread)
@@ -442,7 +430,7 @@ impl SessionView {
                         ui.label(theme::muted("缩放"));
                         ui.add(egui::Slider::new(&mut self.scale, 25..=100).suffix("%"));
                         if ui.add(theme::primary_button("应用画质")).clicked() {
-                            quality_changed = true;
+                            self.apply_quality();
                         }
                     });
                 }
@@ -522,9 +510,6 @@ impl SessionView {
         }
         if let Some(index) = display_changed {
             self.select_display(ui.ctx(), index);
-        }
-        if quality_changed {
-            self.apply_quality();
         }
         if let Some((batch, index)) = pull_one {
             self.pull_remote_clipboard_one(batch, index);
@@ -648,6 +633,7 @@ impl SessionView {
         // 落在当前视图范围内时绘制，并在画面上隐藏本地系统光标
         let drew_remote_cursor = self.paint_remote_cursor(&painter, img_rect, &view);
         if drew_remote_cursor
+            && !self.show_my_cursor
             && let Some(pointer) = response.hover_pos()
             && img_rect.contains(pointer)
         {
@@ -705,6 +691,8 @@ impl SessionView {
             && !mods.ctrl
             && !mods.alt
             && !self.meta_sticky;
+        // 本帧按键被快捷键吞掉时，不把同一按键产生的 Unicode 文本发给远端
+        let mut shortcut_consumed_text = false;
         for event in events {
             match event {
                 egui::Event::PointerButton {
@@ -790,6 +778,7 @@ impl SessionView {
                     if has_focus
                         && self.keyboard_mode == KeyboardMode::Translate
                         && !text.is_empty()
+                        && !shortcut_consumed_text
                         && !mods.ctrl
                         && !mods.alt
                         && !self.meta_sticky
@@ -799,10 +788,19 @@ impl SessionView {
                 }
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
                     repeat,
-                    ..
+                    modifiers: key_modifiers,
                 } => {
+                    // 已触发的快捷键：吞掉自动重复与抬起，避免远端收到半截组合键
+                    if !pressed {
+                        if self.fired_shortcut_keys.remove(&key) {
+                            continue;
+                        }
+                    } else if self.fired_shortcut_keys.contains(&key) {
+                        continue;
+                    }
                     // F11 由主控端本地处理（切换所属窗口全屏），不转发到远端
                     if key == egui::Key::F11 && pressed && !repeat {
                         toggle_fullscreen_here(self, ui.ctx());
@@ -813,10 +811,31 @@ impl SessionView {
                         toggle_fullscreen_here(self, ui.ctx());
                         continue;
                     }
+                    // 远程会话键盘快捷键：命中后本机执行动作并吞掉该按键（即使画面未聚焦，
+                    // 只要会话窗口处于活动状态也响应，与 RustDesk 会话级快捷键一致）
+                    if pressed && !repeat {
+                        let key_name = crate::shortcuts::key_name_for_event(key, physical_key);
+                        let event_mods = crate::shortcuts::mods_from_egui(&key_modifiers);
+                        let matched = key_name.and_then(|name| {
+                            self.shortcuts
+                                .match_event(name, &event_mods)
+                                .map(ShortcutAction::from_id)
+                        });
+                        if let Some(action) = matched {
+                            self.fire_shortcut(key, action, ui.ctx(), detached_display);
+                            shortcut_consumed_text = true;
+                            continue;
+                        }
+                    }
                     if !has_focus || repeat {
                         continue;
                     }
                     if pressed {
+                        // 若快捷键触发后仍按住组合键继续按其它键，先恢复远端修饰键状态
+                        if self.suppress_shortcut_modifiers {
+                            self.suppress_shortcut_modifiers = false;
+                            self.sync_modifiers(ui.ctx());
+                        }
                         // 文本直传开启且未按 Ctrl/Alt 时，可打印字符交给 Event::Text，避免重复输入
                         if text_passthrough && is_text_input_key(key) {
                             continue;

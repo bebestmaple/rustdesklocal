@@ -66,6 +66,12 @@ impl RustDeskLocalApp {
                             self.audio_input_devices =
                                 restdesk_platform::list_audio_input_devices();
                         }
+                        // 切换导航或再次点击“设置”时回到设置主页并关闭快捷键弹窗
+                        if tab != self.tab || tab == Tab::Settings {
+                            self.shortcuts_page = false;
+                            self.shortcut_dialog = None;
+                            self.shortcut_reset_confirm = false;
+                        }
                         self.tab = tab;
                     }
                 }
@@ -102,7 +108,13 @@ impl RustDeskLocalApp {
                 Tab::Devices => self.ui_devices(ui),
                 Tab::Favorites => self.ui_favorites(ui),
                 Tab::Recent => self.ui_recent(ui),
-                Tab::Settings => self.ui_settings(ui),
+                Tab::Settings => {
+                    if self.shortcuts_page {
+                        self.ui_shortcuts(ui);
+                    } else {
+                        self.ui_settings(ui);
+                    }
+                }
             });
     }
 

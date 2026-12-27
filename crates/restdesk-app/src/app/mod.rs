@@ -29,6 +29,7 @@ mod host_link;
 mod lifecycle;
 mod pages_local;
 mod pages_settings;
+mod pages_shortcuts;
 mod util;
 
 use util::error_banner;
@@ -235,6 +236,12 @@ pub struct RustDeskLocalApp {
     host_chat_input: String,
     /// 被控端聊天记录
     host_chat_log: Vec<ChatEntryView>,
+    /// 设置页是否正在显示“键盘快捷键”子页
+    shortcuts_page: bool,
+    /// 快捷键录制对话框状态
+    shortcut_dialog: Option<pages_shortcuts::ShortcutDialogState>,
+    /// 恢复默认快捷键确认框
+    shortcut_reset_confirm: bool,
 }
 
 impl RustDeskLocalApp {
@@ -302,6 +309,9 @@ impl RustDeskLocalApp {
             host_chat_open: false,
             host_chat_input: String::new(),
             host_chat_log: Vec::new(),
+            shortcuts_page: false,
+            shortcut_dialog: None,
+            shortcut_reset_confirm: false,
             cfg,
             cfg_path,
             cfg_scope,

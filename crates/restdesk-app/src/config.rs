@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::infra::secret::{
     SecretScope, is_protected, protect_secret, secret_key_path, unprotect_secret,
 };
+use crate::shortcuts::{ShortcutConfig, deserialize_shortcut_config};
 
 /// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +141,9 @@ pub struct AppConfig {
     pub favorites: Vec<String>,
     /// 最近连接记录（最近在前）
     pub recent: Vec<RecentEntry>,
+    /// 远程会话键盘快捷键配置；字段损坏时仅回退默认值，不影响其他配置
+    #[serde(deserialize_with = "deserialize_shortcut_config")]
+    pub keyboard_shortcuts: ShortcutConfig,
 }
 
 impl Default for AppConfig {
@@ -183,6 +187,7 @@ impl Default for AppConfig {
             start_minimized: false,
             favorites: Vec::new(),
             recent: Vec::new(),
+            keyboard_shortcuts: ShortcutConfig::default(),
         }
     }
 }

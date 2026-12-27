@@ -26,6 +26,7 @@ use crate::infra::keymap_egui::{map_key, map_pointer_button};
 use crate::infra::logger;
 use crate::session::manager::{self, FramePipeline};
 use crate::session::port_forward::PortForwardBinding;
+use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::ui::theme::{self, colors};
 
 mod clipboard;
@@ -35,6 +36,7 @@ mod file_manager_ui;
 mod file_transfer;
 mod file_transfer_ui;
 mod individual;
+mod shortcuts;
 mod view;
 
 /// 会话界面的操作结果（返回给主应用处理）。
@@ -710,6 +712,16 @@ pub struct SessionView {
     remote_cursor_shape_id: Option<u64>,
     /// 已缓存的光标形状纹理（按内容 id 去重）
     remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
+    /// 会话内显示远端光标开关（快捷键 toggle_show_remote_cursor 切换）
+    show_remote_cursor: bool,
+    /// 远端光标可见时是否仍显示本机系统光标（快捷键 toggle_show_my_cursor 切换）
+    show_my_cursor: bool,
+    /// 远程会话快捷键配置（连接建立时的本地配置快照）
+    shortcuts: ShortcutConfig,
+    /// 已触发的快捷键物理键：吞掉自动重复与抬起，避免转发到远端
+    fired_shortcut_keys: HashSet<egui::Key>,
+    /// 快捷键触发后已释放远端修饰键，在修饰键全部松开前不再同步
+    suppress_shortcut_modifiers: bool,
     /// 每个会话窗口在远端处于按下状态的鼠标按键（按窗口隔离，避免多窗口互相干扰）
     held_buttons: HashMap<u64, HashSet<MouseButton>>,
     /// 当前在远端处于按下状态的键盘按键（保证按下与抬起成对发送）
@@ -831,6 +843,7 @@ impl SessionView {
         privacy_lock_input: bool,
         recording_dir: PathBuf,
         displays_as_individual_windows: bool,
+        shortcuts: ShortcutConfig,
     ) -> Self {
         let info = session.info().clone();
         let view_camera = session.is_view_camera();
@@ -887,6 +900,11 @@ impl SessionView {
             remote_cursor: None,
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
+            show_remote_cursor: true,
+            show_my_cursor: false,
+            shortcuts,
+            fired_shortcut_keys: HashSet::new(),
+            suppress_shortcut_modifiers: false,
             held_buttons: HashMap::new(),
             pressed_keys: HashMap::new(),
             modifiers: ModState::default(),

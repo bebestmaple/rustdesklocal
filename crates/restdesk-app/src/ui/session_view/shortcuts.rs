@@ -1,0 +1,153 @@
+//! 远程会话内快捷键动作执行与显示器循环切换（纯索引逻辑便于单测）。
+
+use super::*;
+
+impl SessionView {
+    /// 触发快捷键：吞掉该物理键直到抬起，释放远端已按下的键与修饰键，再执行本机动作。
+    pub(super) fn fire_shortcut(
+        &mut self,
+        key: egui::Key,
+        action: Option<ShortcutAction>,
+        ctx: &egui::Context,
+        detached_display: Option<u32>,
+    ) {
+        self.fired_shortcut_keys.insert(key);
+        self.release_all();
+        self.suppress_shortcut_modifiers = true;
+        self.apply_shortcut_action(action, ctx, detached_display);
+    }
+
+    /// 执行一个已匹配的快捷键动作；未知动作 id（来自其他版本的配置）仅吞掉组合键。
+    pub(super) fn apply_shortcut_action(
+        &mut self,
+        action: Option<ShortcutAction>,
+        ctx: &egui::Context,
+        detached_display: Option<u32>,
+    ) {
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            ShortcutAction::SendCtrlAltDel => {
+                self.send_system_action(SystemActionKind::CtrlAltDel);
+            }
+            ShortcutAction::RestartRemote => {
+                self.system_action_confirm = Some(SystemActionKind::Restart);
+            }
+            ShortcutAction::InsertLock => {
+                self.send_system_action(SystemActionKind::Lock);
+            }
+            ShortcutAction::SwitchSides => {
+                self.switch_confirm = true;
+            }
+            ShortcutAction::ToggleRecording => self.toggle_recording(),
+            ShortcutAction::Screenshot => self.save_screenshot(),
+            ShortcutAction::SwitchDisplayNext => self.cycle_display(ctx, true),
+            ShortcutAction::SwitchDisplayPrev => self.cycle_display(ctx, false),
+            ShortcutAction::SwitchDisplayAll => {
+                if self
+                    .displays
+                    .iter()
+                    .any(|d| d.index == restdesk_protocol::ALL_DISPLAYS_INDEX)
+                {
+                    self.select_display(ctx, restdesk_protocol::ALL_DISPLAYS_INDEX);
+                }
+            }
+            ShortcutAction::ToggleShowRemoteCursor => {
+                self.show_remote_cursor = !self.show_remote_cursor;
+                self.set_notice(if self.show_remote_cursor {
+                    "已显示远端光标"
+                } else {
+                    "已隐藏远端光标"
+                });
+            }
+            ShortcutAction::ToggleShowMyCursor => {
+                self.set_show_my_cursor(!self.show_my_cursor);
+            }
+            ShortcutAction::ToggleMute => self.toggle_audio(),
+            ShortcutAction::ToggleLockAfterSessionEnd => {
+                self.toggle_lock_after_session_end();
+            }
+            ShortcutAction::ImageQualityBest => self.set_quality_preset(2),
+            ShortcutAction::ImageQualityBalanced => self.set_quality_preset(1),
+            ShortcutAction::ImageQualityLow => self.set_quality_preset(0),
+            ShortcutAction::KeyboardModeMap => {
+                self.apply_keyboard_mode(KeyboardMode::Map);
+            }
+            ShortcutAction::KeyboardModeTranslate => {
+                self.apply_keyboard_mode(KeyboardMode::Translate);
+            }
+            ShortcutAction::KeyboardModeLegacy => {
+                self.apply_keyboard_mode(KeyboardMode::Legacy);
+            }
+            ShortcutAction::ToggleViewOnly => {
+                self.set_read_only(!self.read_only);
+            }
+            ShortcutAction::ToggleChat => self.toggle_chat(),
+            ShortcutAction::ToggleVoiceCall => self.toggle_voice_call(),
+            ShortcutAction::ToggleFullscreen => {
+                if let Some(display_index) = detached_display {
+                    self.toggle_detached_fullscreen(ctx, display_index);
+                } else {
+                    self.toggle_fullscreen(ctx);
+                }
+            }
+        }
+    }
+
+    /// 在真实显示器之间循环切换（“全部显示器”不算单独一项）。
+    fn cycle_display(&mut self, ctx: &egui::Context, forward: bool) {
+        let indices: Vec<u32> = self
+            .displays
+            .iter()
+            .filter(|d| d.index != restdesk_protocol::ALL_DISPLAYS_INDEX)
+            .map(|d| d.index)
+            .collect();
+        let current = if self.current_display == restdesk_protocol::ALL_DISPLAYS_INDEX {
+            self.main_display
+        } else {
+            self.current_display
+        };
+        if let Some(next) = next_display_index(&indices, current, forward) {
+            self.select_display(ctx, next);
+        }
+    }
+}
+
+/// 计算循环切换后的显示器序号；仅一个显示器时返回自身，空列表返回 `None`。
+pub(super) fn next_display_index(indices: &[u32], current: u32, forward: bool) -> Option<u32> {
+    if indices.is_empty() {
+        return None;
+    }
+    let len = indices.len();
+    let pos = indices.iter().position(|&d| d == current);
+    let next = match (pos, forward) {
+        (Some(p), true) => (p + 1) % len,
+        (Some(p), false) => (p + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    };
+    Some(indices[next])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 显示器切换按列表循环且跳过全部显示器项() {
+        let indices = [0, 1, 2];
+        assert_eq!(next_display_index(&indices, 0, true), Some(1));
+        assert_eq!(next_display_index(&indices, 1, true), Some(2));
+        assert_eq!(next_display_index(&indices, 2, true), Some(0));
+        assert_eq!(next_display_index(&indices, 0, false), Some(2));
+        assert_eq!(next_display_index(&indices, 2, false), Some(1));
+        // 当前不在真实显示器列表中（例如合并视图）时退到首尾
+        assert_eq!(next_display_index(&indices, 99, true), Some(0));
+        assert_eq!(next_display_index(&indices, 99, false), Some(2));
+        // 单显示器保持自身，空列表不动作
+        assert_eq!(next_display_index(&[3], 3, true), Some(3));
+        assert_eq!(next_display_index(&[3], 3, false), Some(3));
+        assert_eq!(next_display_index(&[], 0, true), None);
+    }
+}
