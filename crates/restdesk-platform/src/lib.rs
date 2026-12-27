@@ -22,6 +22,7 @@ pub mod keymap;
 pub mod privacy;
 pub mod screen;
 pub mod system;
+pub mod virtual_display;
 
 #[cfg(windows)]
 mod windows;
