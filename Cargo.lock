@@ -2620,6 +2620,7 @@ dependencies = [
  "cpal",
  "image",
  "log",
+ "opus-pure",
  "restdesk-protocol",
  "windows",
  "windows-sys 0.60.2",

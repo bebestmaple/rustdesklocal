@@ -109,6 +109,11 @@ pub trait HostBackend: Send + Sync {
         self.create_audio_capture()
     }
 
+    /// 为语音通话创建默认输入设备（麦克风）采集器；默认回退系统能力，测试后端可注入替身。
+    fn create_voice_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        restdesk_platform::create_default_audio_input_capture()
+    }
+
     /// 为一次会话创建“全部显示器”合并采集源（按虚拟桌面坐标拼接）。
     fn create_all_screens(&self) -> Result<CompositeScreenSource, PlatformError> {
         self.create_all_screens_with_options(ScreenCaptureOptions::default())
@@ -519,6 +524,22 @@ struct PendingApproval {
     decision: Arc<(Mutex<Option<bool>>, Condvar)>,
 }
 
+/// 被控端收到的待处理语音通话请求（供本机界面轮询展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingVoiceCall {
+    /// 主控端请求时间戳（毫秒）
+    pub req_timestamp: i64,
+    /// 收到请求的时间
+    pub requested_at: Instant,
+}
+
+#[derive(Default)]
+struct VoiceCallRuntime {
+    pending: Option<PendingVoiceCall>,
+    decision: Option<bool>,
+    active: bool,
+}
+
 /// 一次审批等待句柄：等待被控端操作者点击接受/拒绝或超时。
 pub struct ApprovalWait {
     state: Arc<HostState>,
@@ -588,6 +609,8 @@ pub struct HostState {
     active: Mutex<Option<ActiveClient>>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_approval_token: AtomicU64,
+    /// 语音通话状态：待接听请求、本机应答与是否已接通（参照 RustDesk Voice Call）
+    voice_call: Mutex<VoiceCallRuntime>,
     auth_guard: AuthGuard,
     listening: AtomicBool,
     sessions_total: AtomicU64,
@@ -648,6 +671,7 @@ impl HostState {
             active: Mutex::new(None),
             pending_approval: Mutex::new(None),
             next_approval_token: AtomicU64::new(1),
+            voice_call: Mutex::new(VoiceCallRuntime::default()),
             auth_guard: AuthGuard::new(),
             listening: AtomicBool::new(false),
             sessions_total: AtomicU64::new(0),
@@ -1095,6 +1119,60 @@ impl HostState {
         if pending.as_ref().is_some_and(|p| p.info.token == token) {
             *pending = None;
         }
+    }
+
+    /// 收到主控端语音通话请求：登记待本机接听/拒绝。
+    pub fn begin_voice_call(&self, req_timestamp: i64) {
+        let mut voice = self.voice_call.lock().unwrap_or_else(|e| e.into_inner());
+        voice.pending = Some(PendingVoiceCall {
+            req_timestamp,
+            requested_at: Instant::now(),
+        });
+        voice.decision = None;
+        voice.active = false;
+    }
+
+    /// 当前待本机处理的语音通话请求（界面轮询展示）。
+    pub fn pending_voice_call(&self) -> Option<PendingVoiceCall> {
+        self.voice_call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+    }
+
+    /// 本机操作者点击接听/拒绝当前语音通话请求。
+    pub fn respond_voice_call(&self, accept: bool) -> bool {
+        let mut voice = self.voice_call.lock().unwrap_or_else(|e| e.into_inner());
+        if voice.pending.is_none() || voice.decision.is_some() {
+            return false;
+        }
+        voice.decision = Some(accept);
+        true
+    }
+
+    /// 取出并应用本机对语音通话请求的应答：接受后进入通话激活状态。
+    pub fn take_voice_call_decision(&self) -> Option<(i64, bool)> {
+        let mut voice = self.voice_call.lock().unwrap_or_else(|e| e.into_inner());
+        let decision = voice.decision.take()?;
+        let req_timestamp = voice.pending.take().map(|p| p.req_timestamp).unwrap_or(0);
+        voice.active = decision;
+        Some((req_timestamp, decision))
+    }
+
+    /// 语音通话当前是否已接通（被控端音频源切换到默认输入设备并播放主控端音频）。
+    pub fn is_voice_call_active(&self) -> bool {
+        self.voice_call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+    }
+
+    /// 停止语音通话并清空待处理请求/应答（主控端挂断或会话结束）。
+    pub fn stop_voice_call(&self) {
+        let mut voice = self.voice_call.lock().unwrap_or_else(|e| e.into_inner());
+        voice.pending = None;
+        voice.decision = None;
+        voice.active = false;
     }
 
     /// 是否已暂停接受远程控制。
@@ -1737,6 +1815,45 @@ mod tests {
         let wait4 = state.begin_approval("Dave".into(), addr).unwrap();
         drop(wait4);
         assert!(state.pending_approval().is_none());
+    }
+
+    #[test]
+    fn 语音通话请求待接听应答与挂断状态切换() {
+        use std::sync::Arc;
+        let state = Arc::new(HostState::new(
+            "123456789",
+            "PC",
+            21118,
+            "123456",
+            15,
+            70,
+            PathBuf::from("."),
+        ));
+        assert!(state.pending_voice_call().is_none());
+        assert!(!state.is_voice_call_active());
+
+        state.begin_voice_call(1001);
+        let pending = state.pending_voice_call().expect("应有待接听请求");
+        assert_eq!(pending.req_timestamp, 1001);
+        // 重复应答应被忽略
+        assert!(state.respond_voice_call(false));
+        assert!(!state.respond_voice_call(true));
+        assert_eq!(state.take_voice_call_decision(), Some((1001, false)));
+        assert!(state.pending_voice_call().is_none());
+        assert!(!state.is_voice_call_active());
+
+        // 接受后进入通话中
+        state.begin_voice_call(1002);
+        assert!(state.respond_voice_call(true));
+        assert_eq!(state.take_voice_call_decision(), Some((1002, true)));
+        assert!(state.is_voice_call_active());
+
+        // 挂断后清空待接听与激活状态
+        state.begin_voice_call(1003);
+        state.stop_voice_call();
+        assert!(state.pending_voice_call().is_none());
+        assert!(!state.is_voice_call_active());
+        assert_eq!(state.take_voice_call_decision(), None);
     }
 
     #[test]

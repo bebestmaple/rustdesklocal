@@ -93,6 +93,8 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             | Ok(ClientEvent::SystemAction { .. })
             | Ok(ClientEvent::AudioFormat { .. })
             | Ok(ClientEvent::AudioFrame(_))
+            | Ok(ClientEvent::VoiceCallResponse { .. })
+            | Ok(ClientEvent::VoiceCallEnded)
             | Ok(ClientEvent::SwitchBack)
             | Ok(ClientEvent::FileTransfer(_)) => {}
             Ok(ClientEvent::Disconnected(reason)) => {

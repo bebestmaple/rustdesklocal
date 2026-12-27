@@ -22,7 +22,7 @@ use crate::config::AppConfig;
 use self::ipc::{ActiveClientView, PendingSwitchView};
 
 pub use client::ServiceHostClient;
-pub use ipc::{ApprovalView, ChatEntryView, DeviceView, HostSnapshot};
+pub use ipc::{ApprovalView, ChatEntryView, DeviceView, HostSnapshot, VoiceCallView};
 pub use win::ServiceState;
 
 /// Windows 服务名（SCM 内部名称）。
@@ -127,6 +127,11 @@ pub fn fill_snapshot_from_service(snap: &mut HostSnapshot, svc: &HostService, se
         addr: req.addr.to_string(),
         waited_secs: req.requested_at.elapsed().as_secs(),
     });
+    snap.pending_voice_call = st.pending_voice_call().map(|req| VoiceCallView {
+        req_timestamp: req.req_timestamp,
+        waited_secs: req.requested_at.elapsed().as_secs(),
+    });
+    snap.voice_call_active = st.is_voice_call_active();
     snap.pending_switch = st.take_switch_outbound().map(|req| PendingSwitchView {
         uuid: req.uuid,
         target_addr: req.target_addr.to_string(),

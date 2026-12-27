@@ -1200,6 +1200,31 @@ pub struct SessionOptionMsg {
     pub lock_after_session_end: Option<bool>,
 }
 
+/// 客户端 <-> 服务端：语音通话请求/关闭（参照 RustDesk `VoiceCallRequest`）。
+///
+/// `is_connect=true` 发起语音通话，`is_connect=false` 关闭当前语音通话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceCallRequestMsg {
+    /// 是否发起语音通话
+    pub is_connect: bool,
+    /// 请求时间戳（毫秒）
+    #[serde(default)]
+    pub req_timestamp: i64,
+}
+
+/// 服务端 <-> 客户端：语音通话应答（参照 RustDesk `VoiceCallResponse`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceCallResponseMsg {
+    /// 是否接受本次语音通话
+    pub accepted: bool,
+    /// 对应请求的时间戳（毫秒）
+    #[serde(default)]
+    pub req_timestamp: i64,
+    /// 应答时间戳（毫秒）
+    #[serde(default)]
+    pub ack_timestamp: i64,
+}
+
 /// 单个文件块的最大数据长度（256 KiB），用于拒绝异常大的块。
 pub const MAX_FILE_CHUNK_DATA: usize = 256 * 1024;
 
@@ -2276,6 +2301,34 @@ mod tests {
         // 旧端或只带部分字段时，未携带的选项解析为 None（保持原值）。
         let legacy: SessionOptionMsg = decode_json(b"{}").unwrap();
         assert_eq!(legacy.lock_after_session_end, None);
+    }
+
+    #[test]
+    fn 语音通话请求与应答报文编解码() {
+        let req = VoiceCallRequestMsg {
+            is_connect: true,
+            req_timestamp: 1_700_000_000_000,
+        };
+        let back: VoiceCallRequestMsg = decode_json(&encode_json(&req).unwrap()).unwrap();
+        assert_eq!(back, req);
+        let close = VoiceCallRequestMsg {
+            is_connect: false,
+            req_timestamp: 0,
+        };
+        assert_eq!(
+            decode_json::<VoiceCallRequestMsg>(&encode_json(&close).unwrap()).unwrap(),
+            close
+        );
+        let resp = VoiceCallResponseMsg {
+            accepted: true,
+            req_timestamp: req.req_timestamp,
+            ack_timestamp: req.req_timestamp + 25,
+        };
+        let back: VoiceCallResponseMsg = decode_json(&encode_json(&resp).unwrap()).unwrap();
+        assert_eq!(back, resp);
+        // 缺省时间戳字段的旧/精简报文可兼容解析
+        let legacy: VoiceCallRequestMsg = decode_json(br#"{"is_connect":true}"#).unwrap();
+        assert_eq!(legacy.req_timestamp, 0);
     }
 
     #[test]

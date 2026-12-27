@@ -12,151 +12,33 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use opus_pure::{Application, OpusEncoder};
-use restdesk_platform::audio::{
-    AudioCapture, AudioFormatInfo, LinearResampler, is_supported_audio_channels, rechannel,
-    select_opus_sample_rate,
-};
+use restdesk_platform::audio::AudioCapture;
+use restdesk_platform::audio_codec::AudioEncoder;
+#[cfg(test)]
+use restdesk_platform::audio_codec::MAX_AUDIO_ZERO_COUNT;
 use restdesk_protocol::FrameKind;
+#[cfg(test)]
+use restdesk_protocol::message::MAX_AUDIO_FRAME_DATA;
 use restdesk_protocol::message::{
-    AudioControlMsg, AudioFormatMsg, MAX_AUDIO_FRAME_DATA, PermissionKind, Permissions,
-    decode_json, encode_json,
+    AudioControlMsg, PermissionKind, Permissions, decode_json, encode_json,
 };
 use restdesk_transport::Conn;
 
 use crate::service::{HostBackend, HostState};
 use crate::session::permission_enabled;
 
-/// 与 RustDesk 一致的静音门限：连续约 8 秒全零音频后暂停编码，检测到非零音频立即恢复。
-const MAX_AUDIO_ZERO_COUNT: u32 = 800;
 /// 采集连续失败后的重试间隔。
 const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// 音频采集阻塞等待单块数据的超时时间（用于尽快响应停止/关闭信号）。
 const CAPTURE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
-
-/// 把设备原生 PCM 整理为 10ms Opus 帧并编码。
-pub struct AudioEncoder {
-    encoder: OpusEncoder,
-    input_channels: u16,
-    #[allow(dead_code)]
-    input_rate: u32,
-    output_channels: u16,
-    output_rate: u32,
-    packet_frames: usize,
-    packet_samples: usize,
-    resampler: Option<LinearResampler>,
-    pending: Vec<f32>,
-    zero_count: u32,
-}
-
-impl AudioEncoder {
-    /// 根据采集设备的原生格式创建编码器。
-    ///
-    /// 采样率按 RustDesk 规则映射到 Opus 支持的档位；声道数超过 2 时下混为立体声。
-    pub fn new(input: AudioFormatInfo) -> Result<Self, String> {
-        if input.sample_rate == 0 || input.channels == 0 {
-            return Err("音频采集设备返回了无效格式".to_string());
-        }
-        let output_rate = select_opus_sample_rate(input.sample_rate);
-        let output_channels = if input.channels > 1 { 2 } else { 1 };
-        if !is_supported_audio_channels(output_channels) {
-            return Err(format!("不支持的音频编码声道数: {output_channels}"));
-        }
-        if output_rate < 100 {
-            return Err(format!("不支持的音频编码采样率: {output_rate}"));
-        }
-        let encoder = OpusEncoder::new(
-            output_rate as i32,
-            output_channels as usize,
-            Application::RestrictedLowDelay,
-        )
-        .map_err(|e| format!("创建 Opus 编码器失败: {e}"))?;
-        let packet_frames = output_rate as usize / 100;
-        let packet_samples = packet_frames * output_channels as usize;
-        let resampler = if input.sample_rate != output_rate {
-            Some(LinearResampler::new(
-                input.sample_rate,
-                output_rate,
-                output_channels,
-            ))
-        } else {
-            None
-        };
-        Ok(Self {
-            encoder,
-            input_channels: input.channels,
-            input_rate: input.sample_rate,
-            output_channels,
-            output_rate,
-            packet_frames,
-            packet_samples,
-            resampler,
-            pending: Vec::new(),
-            zero_count: 0,
-        })
-    }
-
-    /// 下发给主控端的音频格式。
-    pub fn format(&self) -> AudioFormatMsg {
-        AudioFormatMsg {
-            sample_rate: self.output_rate,
-            channels: self.output_channels,
-        }
-    }
-
-    /// 静音门限判定（与 RustDesk `AudioEncoder::should_encode` 一致）。
-    fn should_encode(&mut self, frame: &[f32]) -> bool {
-        if frame.iter().any(|&x| x != 0.0) {
-            self.zero_count = 0;
-        } else if self.zero_count > MAX_AUDIO_ZERO_COUNT {
-            if self.zero_count == MAX_AUDIO_ZERO_COUNT + 1 {
-                log::debug!("音频连续静音达到门限，暂停编码");
-                self.zero_count += 1;
-            }
-            return false;
-        } else {
-            self.zero_count += 1;
-        }
-        true
-    }
-
-    /// 输入一块原生 PCM，返回可发送的 Opus 数据包（可能为空）。
-    pub fn push_pcm(&mut self, pcm: &[f32]) -> Vec<Vec<u8>> {
-        if pcm.is_empty() {
-            return Vec::new();
-        }
-        let converted = rechannel(pcm, self.input_channels, self.output_channels);
-        let resampled = if let Some(rs) = self.resampler.as_mut() {
-            rs.process(&converted)
-        } else {
-            converted
-        };
-        self.pending.extend_from_slice(&resampled);
-        let mut packets = Vec::new();
-        while self.pending.len() >= self.packet_samples {
-            let frame: Vec<f32> = self.pending.drain(..self.packet_samples).collect();
-            if !self.should_encode(&frame) {
-                continue;
-            }
-            let mut out = vec![0u8; MAX_AUDIO_FRAME_DATA];
-            match self.encoder.encode(&frame, self.packet_frames, &mut out) {
-                Ok(n) if n > 0 => {
-                    out.truncate(n.min(MAX_AUDIO_FRAME_DATA));
-                    packets.push(out);
-                }
-                Ok(_) => {}
-                Err(e) => log::warn!("Opus 编码音频帧失败: {e}"),
-            }
-        }
-        packets
-    }
-}
 
 /// 正在采集的音频会话状态（采集器 + 编码器 + 当前输入设备名称）。
 struct ActiveAudio {
     capture: Box<dyn AudioCapture>,
     encoder: AudioEncoder,
     input: String,
+    /// 是否处于语音通话模式（采集默认输入设备/麦克风，不受主控端远程声音开关控制）
+    voice: bool,
 }
 
 /// 被控端音频线程入口。
@@ -179,21 +61,30 @@ pub fn audio_loop(
     let mut last_failure_log: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        let voice = state.is_voice_call_active();
         let input = state.audio_input();
-        if active.as_ref().is_some_and(|audio| audio.input != input) {
-            log::info!(
-                "音频输入设备已切换为{}，重新创建采集",
-                if input.is_empty() {
-                    "系统声音".to_string()
-                } else {
-                    format!("「{input}」")
-                }
-            );
+        let switched = active
+            .as_ref()
+            .is_some_and(|audio| audio.voice != voice || (!voice && audio.input != input));
+        if switched {
+            if voice {
+                log::info!("语音通话已接通，音频源切换为默认输入设备（麦克风）");
+            } else {
+                log::info!(
+                    "音频输入设备已切换为{}，重新创建采集",
+                    if input.is_empty() {
+                        "系统声音".to_string()
+                    } else {
+                        format!("「{input}」")
+                    }
+                );
+            }
             active.take();
             next_retry = Instant::now();
         }
-        let want = permission_enabled(&permissions, PermissionKind::Audio)
-            && controller_audio_on.load(Ordering::Relaxed);
+        let want = voice
+            || (permission_enabled(&permissions, PermissionKind::Audio)
+                && controller_audio_on.load(Ordering::Relaxed));
 
         if !want {
             if active.take().is_some() {
@@ -208,7 +99,12 @@ pub fn audio_loop(
                 sleep_interruptible(Duration::from_millis(100), &stop);
                 continue;
             }
-            match backend.create_audio_capture_for(&input) {
+            let created = if voice {
+                backend.create_voice_audio_capture()
+            } else {
+                backend.create_audio_capture_for(&input)
+            };
+            match created {
                 Ok(capture) => {
                     let input_format = capture.format();
                     match AudioEncoder::new(input_format) {
@@ -224,7 +120,9 @@ pub fn audio_loop(
                             }
                             log::info!(
                                 "远程音频已启动：{}（采集 {} Hz / {} 声道 -> Opus {} Hz / {} 声道）",
-                                if input.is_empty() {
+                                if voice {
+                                    "语音通话麦克风".to_string()
+                                } else if input.is_empty() {
                                     "系统声音".to_string()
                                 } else {
                                     format!("输入设备「{input}」")
@@ -238,6 +136,7 @@ pub fn audio_loop(
                                 capture,
                                 encoder,
                                 input: input.clone(),
+                                voice,
                             });
                         }
                         Err(e) => {
@@ -327,6 +226,7 @@ fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use restdesk_platform::audio::AudioFormatInfo;
 
     #[test]
     fn 编码器选择_opus_档位与声道() {

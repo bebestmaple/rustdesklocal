@@ -2005,6 +2005,81 @@ fn 远程音频采集发送与开关和权限控制() {
 }
 
 #[test]
+fn 语音通话请求可拒绝或接听并在挂断后恢复() {
+    let backend = TestBackend::new(64, 48).with_audio();
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    // 排空初始远程声音事件
+    sleep(Duration::from_millis(200));
+    while session.events().try_recv().is_ok() {}
+
+    // 发起语音通话 -> 被控端出现待接听请求；拒绝后返回 accepted=false
+    session.start_voice_call().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || state
+            .pending_voice_call()
+            .is_some()),
+        "被控端应收到待接听的语音通话请求"
+    );
+    assert!(state.respond_voice_call(false));
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::VoiceCallResponse {
+                    accepted: false,
+                    ..
+                }
+            )
+        })
+        .is_some()
+    );
+    assert!(!state.is_voice_call_active());
+    assert!(!session.is_voice_call_active());
+
+    // 再次发起 -> 接听：被控端音频源切换为默认输入设备并回发应答
+    session.start_voice_call().unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.pending_voice_call().is_some()
+    }));
+    assert!(state.respond_voice_call(true));
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(ev, ClientEvent::VoiceCallResponse { accepted: true, .. })
+        })
+        .is_some()
+    );
+    assert!(state.is_voice_call_active());
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            backend.audio_inputs().iter().any(|name| name == "<voice>")
+        }),
+        "接听后应使用默认输入设备采集: {:?}",
+        backend.audio_inputs()
+    );
+    assert!(
+        wait_for(&session, Duration::from_secs(4), |ev| {
+            matches!(ev, ClientEvent::AudioFrame(data) if !data.is_empty())
+        })
+        .is_some(),
+        "语音通话中应收到被控端麦克风音频帧"
+    );
+
+    // 挂断：停止麦克风并清除被控端通话状态
+    session.stop_voice_call().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || !state.is_voice_call_active()),
+        "挂断后被控端应退出语音通话状态"
+    );
+    assert!(!session.is_voice_call_active());
+
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+#[test]
 fn 被控端未授予音频权限时不发送音频() {
     let backend = TestBackend::new(64, 48).with_audio();
     let (mut host, state, addr) = start_test_host(&backend, "880012");

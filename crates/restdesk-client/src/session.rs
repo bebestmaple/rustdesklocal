@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use restdesk_platform::audio_codec::VoiceCaptureHandle;
 use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
@@ -30,8 +31,9 @@ use restdesk_protocol::message::{
     OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
     SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
-    decode_file_chunk, decode_image_payload, decode_json, decode_video_payload, encode_file_chunk,
-    encode_image_payload, encode_json, is_valid_switch_uuid,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
+    decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
+    is_valid_switch_uuid,
 };
 use restdesk_transport::Conn;
 
@@ -392,12 +394,71 @@ pub enum ClientEvent {
     AudioFormat { sample_rate: u32, channels: u16 },
     /// 一帧 Opus 编码的远程音频（10ms）
     AudioFrame(Vec<u8>),
+    /// 被控端对语音通话请求的应答
+    VoiceCallResponse { accepted: bool, req_timestamp: i64 },
+    /// 语音通话已结束（对端挂断或连接断开）
+    VoiceCallEnded,
     /// 文件传输进度/结果
     FileTransfer(FileTransferUpdate),
     /// 收到新控制端下发的切回控制端请求（仅切换回连建立的会话可收到一次）
     SwitchBack,
     /// 连接已断开（含原因）
     Disconnected(String),
+}
+
+/// 主控端语音通话状态与本地麦克风采集线程（参照 RustDesk Voice Call）。
+struct VoiceCallState {
+    capture: Mutex<Option<VoiceCaptureHandle>>,
+    /// 已发起请求并等待/处于通话中
+    requested: AtomicBool,
+    /// 远端已接听，本机麦克风正在发送
+    active: AtomicBool,
+}
+
+impl VoiceCallState {
+    fn new() -> Self {
+        Self {
+            capture: Mutex::new(None),
+            requested: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    /// 记录本机已发起语音通话请求（等待被控端应答）。
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+    }
+
+    /// 被控端接受后启动默认输入设备采集并发送 AudioFormat / AudioFrame。
+    fn accept(&self, writer: &Arc<Mutex<Conn>>) {
+        if !self.requested.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut slot = lock_mutex(&self.capture);
+        if slot.is_none() {
+            let writer = Arc::clone(writer);
+            let handle = VoiceCaptureHandle::start(
+                restdesk_platform::create_default_audio_input_capture,
+                move |kind, bytes| write_locked(&writer, kind, &bytes).is_ok(),
+            );
+            *slot = Some(handle);
+        }
+        self.active.store(true, Ordering::SeqCst);
+        log::info!("语音通话已接通，开始采集本机麦克风");
+    }
+
+    /// 结束语音通话并释放本机麦克风。
+    fn hangup(&self) {
+        self.requested.store(false, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+        if let Some(mut handle) = lock_mutex(&self.capture).take() {
+            handle.stop();
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
 }
 
 /// 一次已认证的主控端会话。
@@ -434,6 +495,8 @@ pub struct ClientSession {
     switch_back_allowed: Arc<AtomicBool>,
     /// 主控端本地会话录制开关（读线程投递远端视频帧，界面控制启停）
     recorder: RecorderSwitch,
+    /// 语音通话状态（麦克风采集与接听/挂断）
+    voice: Arc<VoiceCallState>,
 }
 
 impl ClientSession {
@@ -577,6 +640,8 @@ impl ClientSession {
         let thread_switch_back = Arc::clone(&switch_back_allowed);
         let recorder = RecorderSwitch::new();
         let thread_recorder = recorder.clone();
+        let voice = Arc::new(VoiceCallState::new());
+        let thread_voice = Arc::clone(&voice);
         let initial_display = info.display_index;
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
@@ -593,6 +658,7 @@ impl ClientSession {
                     thread_pf_streams,
                     thread_switch_back,
                     thread_recorder,
+                    thread_voice,
                     initial_display,
                 );
             })?;
@@ -618,6 +684,7 @@ impl ClientSession {
             switch_back_allowed,
             next_pf_id: Arc::new(AtomicU32::new(1)),
             recorder,
+            voice,
         })
     }
 
@@ -924,6 +991,35 @@ impl ClientSession {
             .map_err(|e| format!("发送音频开关失败：{e}"))
     }
 
+    /// 发起语音通话（参照 RustDesk Voice Call）：发送请求，被控端接听后自动采集本机麦克风。
+    pub fn start_voice_call(&self) -> Result<(), String> {
+        let msg = VoiceCallRequestMsg {
+            is_connect: true,
+            req_timestamp: now_ms() as i64,
+        };
+        let payload = encode_json(&msg).map_err(|e| format!("编码语音通话请求失败：{e}"))?;
+        self.voice.request();
+        write_locked(&self.writer, FrameKind::VoiceCallRequest, &payload)
+            .map_err(|e| format!("发送语音通话请求失败：{e}"))
+    }
+
+    /// 挂断语音通话：停止本机麦克风并通知被控端关闭。
+    pub fn stop_voice_call(&self) -> Result<(), String> {
+        self.voice.hangup();
+        let msg = VoiceCallRequestMsg {
+            is_connect: false,
+            req_timestamp: now_ms() as i64,
+        };
+        let payload = encode_json(&msg).map_err(|e| format!("编码挂断请求失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::VoiceCallRequest, &payload)
+            .map_err(|e| format!("发送挂断请求失败：{e}"))
+    }
+
+    /// 语音通话当前是否已接通（本机麦克风正在发送）。
+    pub fn is_voice_call_active(&self) -> bool {
+        self.voice.is_active()
+    }
+
     /// 通知被控端在会话结束时是否锁定桌面（参照 RustDesk 的 `lock-after-session-end`）。
     pub fn send_lock_after_session_end(&self, enabled: bool) -> Result<(), String> {
         let payload = encode_json(&SessionOptionMsg {
@@ -1057,6 +1153,7 @@ impl ClientSession {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
+        self.voice.hangup();
         // 清空等待表：正在等待被控端回复的上传/下载线程会立即收到“通道关闭”并退出
         lock_waiters(&self.file_waiters).clear();
         lock_dir_waiters(&self.dir_waiters).clear();
@@ -1718,6 +1815,7 @@ fn reader_loop(
     pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
     switch_back_allowed: Arc<AtomicBool>,
     recorder: RecorderSwitch,
+    voice: Arc<VoiceCallState>,
     mut current_display: u32,
 ) {
     let mut last_data = Instant::now();
@@ -1806,6 +1904,31 @@ fn reader_loop(
                         } else if tx.send(ClientEvent::AudioFrame(payload)).is_err() {
                             // 接收端已丢弃，无人消费事件，主动退出
                             break;
+                        }
+                    }
+                    FrameKind::VoiceCallResponse => {
+                        if let Ok(msg) = decode_json::<VoiceCallResponseMsg>(&payload) {
+                            if msg.accepted {
+                                voice.accept(&writer);
+                            } else {
+                                voice.hangup();
+                            }
+                            let _ = tx.send(ClientEvent::VoiceCallResponse {
+                                accepted: msg.accepted,
+                                req_timestamp: msg.req_timestamp,
+                            });
+                        }
+                    }
+                    FrameKind::VoiceCallRequest => {
+                        if let Ok(msg) = decode_json::<VoiceCallRequestMsg>(&payload) {
+                            if !msg.is_connect {
+                                let was_active = voice.is_active();
+                                voice.hangup();
+                                if was_active {
+                                    log::info!("被控端已挂断语音通话");
+                                }
+                                let _ = tx.send(ClientEvent::VoiceCallEnded);
+                            }
                         }
                     }
                     FrameKind::Clipboard => {
@@ -2030,6 +2153,7 @@ fn reader_loop(
             }
         }
     }
+    voice.hangup();
     log::debug!("主控端读线程已退出");
 }
 

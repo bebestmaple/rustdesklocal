@@ -23,21 +23,21 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
-    ClipboardAccess, PrivacyOptions, PrivacyShield, ScreenFrame, ScreenSource,
+    AudioPlayer, ClipboardAccess, PrivacyOptions, PrivacyShield, ScreenFrame, ScreenSource,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ALL_DISPLAYS_INDEX, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge, ChatMsg,
-    ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg, DownloadStart, FileAccept,
-    FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
+    ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge,
+    ChatMsg, ClipboardMsg, ClipboardRichMsg, DirRequest, DisplayInfo, DisplayMsg, DownloadStart,
+    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
     MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, decode_file_chunk, decode_image_payload, decode_json,
-    decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
-    encode_port_forward_data, encode_video_payload,
+    SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk,
+    decode_image_payload, decode_json, decode_port_forward_data, encode_file_chunk,
+    encode_image_payload, encode_json, encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -745,6 +745,45 @@ pub fn handle_connection(
             })
     };
     let mut current_display = cur_display.clone();
+    // 语音通话应答线程：轮询本机界面的接听/拒绝决定并回发 VoiceCallResponse
+    let voice_thread = {
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
+        thread::Builder::new()
+            .name("restdesk-host-voice".to_string())
+            .spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Some((req_timestamp, accepted)) = state.take_voice_call_decision() {
+                        let resp = VoiceCallResponseMsg {
+                            accepted,
+                            req_timestamp,
+                            ack_timestamp: now_ms() as i64,
+                        };
+                        let Ok(bytes) = encode_json(&resp) else {
+                            continue;
+                        };
+                        if let Err(e) = write_locked(&writer, FrameKind::VoiceCallResponse, &bytes)
+                        {
+                            log::debug!("发送语音通话应答失败（连接已断开）: {e}");
+                            break;
+                        }
+                        if accepted {
+                            log::info!("已接受主控端语音通话请求（请求时间戳 {req_timestamp}）");
+                        } else {
+                            state.stop_voice_call();
+                            log::info!("已拒绝主控端语音通话请求（请求时间戳 {req_timestamp}）");
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+            })
+    };
+    // 语音通话期间播放主控端发来的麦克风音频（收到 AudioFormat 时惰性创建）
+    let mut voice_player: Option<AudioPlayer> = None;
     let mut current_index = display_index;
     let mut bye_reason = String::new();
     // 当前会话中已建立的端口转发目标连接（编号 -> 写端）
@@ -1321,6 +1360,48 @@ pub fn handle_connection(
                 FrameKind::AudioControl => {
                     let _ = apply_audio_control(&payload, &controller_audio_on);
                 }
+                FrameKind::VoiceCallRequest => match decode_json::<VoiceCallRequestMsg>(&payload) {
+                    Ok(req) => {
+                        if req.is_connect {
+                            if !state.is_voice_call_active() {
+                                state.begin_voice_call(req.req_timestamp);
+                                log::info!(
+                                    "收到主控端 {} 的语音通话请求，等待本机接听/拒绝",
+                                    client_info.name
+                                );
+                            }
+                        } else {
+                            if state.is_voice_call_active() || state.pending_voice_call().is_some()
+                            {
+                                state.stop_voice_call();
+                                if let Some(player) = voice_player.as_ref() {
+                                    player.clear();
+                                }
+                                log::info!("主控端已挂断语音通话");
+                            }
+                        }
+                    }
+                    Err(e) => log::debug!("解析语音通话请求失败: {e}"),
+                },
+                FrameKind::VoiceCallResponse => {
+                    // 被控端未主动发起语音通话，收到应答仅做忽略
+                    log::debug!("忽略未预期的语音通话应答");
+                }
+                FrameKind::AudioFormat => {
+                    if state.is_voice_call_active() {
+                        if let Ok(msg) = decode_json::<AudioFormatMsg>(&payload) {
+                            let player = voice_player.get_or_insert_with(AudioPlayer::new);
+                            player.set_format(msg.sample_rate, msg.channels);
+                        }
+                    }
+                }
+                FrameKind::AudioFrame => {
+                    if state.is_voice_call_active() {
+                        if let Some(player) = voice_player.as_ref() {
+                            player.push_frame(payload.clone());
+                        }
+                    }
+                }
                 FrameKind::SwitchSides => match decode_json::<SwitchSidesMsg>(&payload) {
                     Ok(msg) if msg.is_valid() => {
                         if controller_device_id.is_empty() {
@@ -1400,6 +1481,13 @@ pub fn handle_connection(
     if let Ok(h) = switch_back_thread {
         let _ = h.join();
     }
+    if let Ok(h) = voice_thread {
+        let _ = h.join();
+    }
+    state.stop_voice_call();
+    state.set_chat_sender(None);
+    state.set_switch_back_sender(None);
+    drop(voice_player);
     if let Some(h) = audio_thread {
         let _ = h.join();
     }

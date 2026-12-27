@@ -174,6 +174,68 @@ impl RustDeskLocalApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
 
+            // ---- 主控端语音通话请求与通话状态 ----
+            if self.host_snapshot.voice_call_active {
+                Frame::NONE
+                    .fill(Color32::from_rgb(18, 52, 39))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("语音通话进行中")
+                                .strong()
+                                .color(Color32::from_rgb(167, 243, 208)),
+                        );
+                    });
+                ui.add_space(10.0);
+            }
+            let pending_voice = self.host_snapshot.pending_voice_call.clone();
+            if let Some(req) = pending_voice {
+                Frame::NONE
+                    .fill(Color32::from_rgb(66, 45, 12))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("主控端请求语音通话")
+                                .strong()
+                                .color(Color32::from_rgb(253, 230, 138)),
+                        );
+                        ui.label(
+                            theme::muted(format!("已等待 {} 秒", req.waited_secs)).small(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let mut decided: Option<bool> = None;
+                            if ui.add(theme::primary_button("接听")).clicked() {
+                                decided = Some(true);
+                            }
+                            if ui.button("拒绝").clicked() {
+                                decided = Some(false);
+                            }
+                            if let Some(accept) = decided {
+                                let ok = self.host_respond_voice_call(accept).unwrap_or(false);
+                                if ok {
+                                    self.push_toast(
+                                        if accept {
+                                            "已接听语音通话"
+                                        } else {
+                                            "已拒绝语音通话"
+                                        },
+                                        false,
+                                    );
+                                } else {
+                                    self.push_toast("该语音通话请求已失效", true);
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+
             // ---- 设备码 / 访问密码 / 被控开关 ----
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());

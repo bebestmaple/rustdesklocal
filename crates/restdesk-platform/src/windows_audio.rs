@@ -194,6 +194,18 @@ pub fn create_system_audio_capture() -> Result<Box<dyn AudioCapture>, PlatformEr
     create_capture_from_supported(device, supported, "系统音频环回采集")
 }
 
+/// 创建默认音频输入设备（麦克风）的采集器，供语音通话使用。
+pub fn create_default_audio_input_capture() -> Result<Box<dyn AudioCapture>, PlatformError> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| PlatformError::Api("未检测到可用的音频输入设备".to_string()))?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| api_err("获取默认音频输入设备格式失败", e))?;
+    create_capture_from_supported(device, supported, "默认音频输入采集")
+}
+
 /// 参照 RustDesk 的 `audio-input` 选项创建音频采集器。
 ///
 /// 空名称采集默认输出设备的系统声音环回；非空名称按设备名匹配输入设备

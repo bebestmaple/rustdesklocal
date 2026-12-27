@@ -374,6 +374,18 @@ pub fn create_system_audio_capture() -> Result<Box<dyn AudioCapture>, PlatformEr
     create_audio_capture_for("")
 }
 
+/// 创建默认音频输入设备（麦克风）的采集器，供语音通话使用。
+pub fn create_default_audio_input_capture() -> Result<Box<dyn AudioCapture>, PlatformError> {
+    #[cfg(windows)]
+    {
+        crate::windows_audio::create_default_audio_input_capture()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(PlatformError::Unsupported("音频输入采集"))
+    }
+}
+
 /// 列出可用音频输入设备名称（如麦克风）；Windows 使用 CPAL 枚举，其它平台返回空列表。
 ///
 /// 参照 RustDesk 的音频输入设备设置：界面在列表前追加「系统声音」选项，

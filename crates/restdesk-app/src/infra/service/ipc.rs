@@ -138,6 +138,8 @@ pub enum HostCommand {
     SetPaused { paused: bool },
     /// 响应连接审批请求
     RespondApproval { token: u64, accept: bool },
+    /// 接听/拒绝主控端发起的语音通话请求
+    RespondVoiceCall { accept: bool },
     /// 实时切换当前会话权限
     SetActivePermission { kind: PermissionIpc, enabled: bool },
     /// 向当前会话发送文字聊天
@@ -220,6 +222,13 @@ pub struct ApprovalView {
     pub waited_secs: u64,
 }
 
+/// 待本机确认的语音通话请求快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceCallView {
+    pub req_timestamp: i64,
+    pub waited_secs: u64,
+}
+
 /// 会话聊天记录条目快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatEntryView {
@@ -266,6 +275,12 @@ pub struct HostSnapshot {
     pub sessions_total: u64,
     pub active: Option<ActiveClientView>,
     pub pending_approval: Option<ApprovalView>,
+    /// 待本机接听/拒绝的主控端语音通话请求
+    #[serde(default)]
+    pub pending_voice_call: Option<VoiceCallView>,
+    /// 当前会话是否处于语音通话中
+    #[serde(default)]
+    pub voice_call_active: bool,
     pub receive_dir: String,
     pub last_received_file: Option<String>,
     pub chat_entries: Vec<ChatEntryView>,
@@ -297,6 +312,8 @@ impl Default for HostSnapshot {
             sessions_total: 0,
             active: None,
             pending_approval: None,
+            pending_voice_call: None,
+            voice_call_active: false,
             receive_dir: String::new(),
             last_received_file: None,
             chat_entries: Vec::new(),

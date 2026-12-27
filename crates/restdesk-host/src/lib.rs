@@ -22,7 +22,7 @@ pub use file_rx::FileReceiver;
 pub use restdesk_protocol::filename::{sanitize_file_name, sanitize_relative_path, unique_path};
 pub use service::{
     AUTH_LOCK_DURATION, ActiveClient, AuthGuard, ChatLogEntry, HostBackend, HostConfig,
-    HostService, HostState, MAX_AUTH_FAILURES, SystemBackend, random_password,
+    HostService, HostState, MAX_AUTH_FAILURES, PendingVoiceCall, SystemBackend, random_password,
 };
 pub use session::content_hash;
 pub use switch::{SWITCH_UUID_TTL, SwitchOutboundRequest};

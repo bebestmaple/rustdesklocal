@@ -469,6 +469,12 @@ impl WorkerRuntime {
                 },
                 None => HostReply::Bool { value: false },
             },
+            HostCommand::RespondVoiceCall { accept } => match &self.host {
+                Some(h) => HostReply::Bool {
+                    value: h.state().respond_voice_call(accept),
+                },
+                None => HostReply::Bool { value: false },
+            },
             HostCommand::SetActivePermission { kind, enabled } => match &self.host {
                 Some(h) => HostReply::Bool {
                     value: h

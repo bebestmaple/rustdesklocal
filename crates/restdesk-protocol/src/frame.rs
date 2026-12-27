@@ -106,6 +106,10 @@ pub enum FrameKind {
     TestDelay = 38,
     /// 客户端 -> 服务端：会话选项更新（可随会话中途切换）
     SessionOption = 39,
+    /// 双向：语音通话请求/关闭（参照 RustDesk VoiceCallRequest）
+    VoiceCallRequest = 40,
+    /// 双向：语音通话应答（参照 RustDesk VoiceCallResponse）
+    VoiceCallResponse = 41,
 }
 
 impl FrameKind {
@@ -151,6 +155,8 @@ impl FrameKind {
             37 => Some(Self::SwitchBack),
             38 => Some(Self::TestDelay),
             39 => Some(Self::SessionOption),
+            40 => Some(Self::VoiceCallRequest),
+            41 => Some(Self::VoiceCallResponse),
             _ => None,
         }
     }
@@ -338,11 +344,13 @@ mod tests {
             FrameKind::SwitchBack,
             FrameKind::TestDelay,
             FrameKind::SessionOption,
+            FrameKind::VoiceCallRequest,
+            FrameKind::VoiceCallResponse,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(40), None);
+        assert_eq!(FrameKind::from_u8(42), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

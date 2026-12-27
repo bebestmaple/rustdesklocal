@@ -63,6 +63,15 @@ impl ServiceHostClient {
         }
     }
 
+    /// 接听/拒绝主控端语音通话请求，返回请求是否仍有效。
+    pub fn respond_voice_call(&self, accept: bool) -> Result<bool, String> {
+        match self.request(HostCommand::RespondVoiceCall { accept })? {
+            HostReply::Bool { value } => Ok(value),
+            HostReply::Error { message } => Err(message),
+            _ => Err("被控端返回了意外回复".to_string()),
+        }
+    }
+
     /// 实时切换当前会话的某项权限，返回当前是否有活动会话。
     pub fn set_active_permission(
         &self,

@@ -34,6 +34,7 @@ impl SessionView {
         let mut open_file_manager = false;
         let mut system_action: Option<SystemActionKind> = None;
         let mut toggle_audio = false;
+        let mut toggle_voice_call = false;
         let mut toggle_recording = false;
 
         // ---------- 顶部工具条 ----------
@@ -232,6 +233,22 @@ impl SessionView {
                     };
                     if audio_resp.clicked() {
                         toggle_audio = true;
+                    }
+                    let voice_label = if self.voice_calling {
+                        RichText::new("● 通话中").color(colors::SUCCESS)
+                    } else if self.voice_pending {
+                        RichText::new("等待接听…").color(colors::WARN)
+                    } else {
+                        RichText::new("语音通话")
+                    };
+                    let voice_resp = ui.add_enabled(self.audio_allowed, egui::Button::new(voice_label));
+                    let voice_resp = if self.audio_allowed {
+                        voice_resp
+                    } else {
+                        voice_resp.on_disabled_hover_text("被控端未授予远程音频权限")
+                    };
+                    if voice_resp.clicked() {
+                        toggle_voice_call = true;
                     }
                     let mut mode_changed = false;
                     egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
@@ -519,6 +536,9 @@ impl SessionView {
         }
         if toggle_audio {
             self.toggle_audio();
+        }
+        if toggle_voice_call {
+            self.toggle_voice_call();
         }
         if toggle_recording {
             self.toggle_recording();

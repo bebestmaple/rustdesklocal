@@ -674,6 +674,10 @@ pub struct SessionView {
     audio_enabled: bool,
     /// 被控端是否授予远程音频权限
     audio_allowed: bool,
+    /// 是否已建立语音通话（参照 RustDesk Voice Call）
+    voice_calling: bool,
+    /// 是否正在等待被控端接听语音通话
+    voice_pending: bool,
     /// 是否正在录制本会话
     recording: bool,
     /// 被控端是否授予会话录制权限
@@ -777,6 +781,8 @@ impl SessionView {
             audio: AudioPlayer::new(),
             audio_enabled,
             audio_allowed,
+            voice_calling: false,
+            voice_pending: false,
             recording: false,
             recording_allowed,
             recording_dir,
@@ -819,6 +825,31 @@ impl SessionView {
                 }
             }
             Err(e) => self.set_notice(format!("切换声音失败：{e}")),
+        }
+    }
+
+    /// 切换语音通话：未通话时发送请求，通话中/等待接听时挂断。
+    pub(super) fn toggle_voice_call(&mut self) {
+        if !self.audio_allowed {
+            return;
+        }
+        if self.voice_calling || self.voice_pending {
+            match self.session.stop_voice_call() {
+                Ok(()) => {
+                    self.voice_calling = false;
+                    self.voice_pending = false;
+                    self.set_notice("已挂断语音通话");
+                }
+                Err(e) => self.set_notice(format!("挂断语音通话失败：{e}")),
+            }
+        } else {
+            match self.session.start_voice_call() {
+                Ok(()) => {
+                    self.voice_pending = true;
+                    self.set_notice("正在请求语音通话…");
+                }
+                Err(e) => self.set_notice(format!("发起语音通话失败：{e}")),
+            }
         }
     }
 
@@ -950,6 +981,25 @@ impl SessionView {
                     if self.audio_enabled && self.audio_allowed {
                         self.audio.push_frame(packet);
                     }
+                }
+                Ok(ClientEvent::VoiceCallResponse {
+                    accepted,
+                    req_timestamp: _,
+                }) => {
+                    self.voice_pending = false;
+                    self.voice_calling = accepted;
+                    if accepted {
+                        self.set_notice("语音通话已接通");
+                    } else {
+                        self.set_notice("对方拒绝了语音通话");
+                    }
+                }
+                Ok(ClientEvent::VoiceCallEnded) => {
+                    if self.voice_calling || self.voice_pending {
+                        self.set_notice("语音通话已结束");
+                    }
+                    self.voice_calling = false;
+                    self.voice_pending = false;
                 }
                 Ok(ClientEvent::Clipboard(text)) => {
                     if self.clipboard_sync {
@@ -1152,6 +1202,8 @@ impl SessionView {
                 Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
                 Ok(ClientEvent::Disconnected(reason)) => {
                     self.audio.stop();
+                    self.voice_calling = false;
+                    self.voice_pending = false;
                     if self.error.is_none() {
                         self.error = Some(reason);
                     }
@@ -1160,6 +1212,8 @@ impl SessionView {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.audio.stop();
+                    self.voice_calling = false;
+                    self.voice_pending = false;
                     if self.error.is_none() && !self.session.is_connected() {
                         self.error = Some("连接已断开".to_string());
                     }

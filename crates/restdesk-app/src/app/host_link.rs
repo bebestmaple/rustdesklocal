@@ -33,6 +33,8 @@ impl RustDeskLocalApp {
                     s.error = Some(format!("后台服务未就绪：{e}"));
                     s.active = None;
                     s.pending_approval = None;
+                    s.pending_voice_call = None;
+                    s.voice_call_active = false;
                     s.chat_entries.clear();
                     s.pending_trusted_clients.clear();
                     s.pending_switch = None;
@@ -360,6 +362,19 @@ impl RustDeskLocalApp {
             c.respond_approval(token, accept)
         } else if let Some(h) = &self.host {
             Ok(h.state().respond_approval(token, accept))
+        } else {
+            Ok(false)
+        };
+        self.refresh_host_snapshot(true);
+        res
+    }
+
+    /// 接听/拒绝主控端语音通话请求。
+    pub(super) fn host_respond_voice_call(&mut self, accept: bool) -> Result<bool, String> {
+        let res = if let Some(c) = &self.service_client {
+            c.respond_voice_call(accept)
+        } else if let Some(h) = &self.host {
+            Ok(h.state().respond_voice_call(accept))
         } else {
             Ok(false)
         };

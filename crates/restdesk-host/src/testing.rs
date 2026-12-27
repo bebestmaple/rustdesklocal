@@ -370,6 +370,14 @@ impl HostBackend for TestBackend {
             .push(input.to_string());
         self.create_audio_capture()
     }
+
+    fn create_voice_audio_capture(&self) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        self.audio_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push("<voice>".to_string());
+        self.create_audio_capture()
+    }
 }
 
 #[cfg(test)]

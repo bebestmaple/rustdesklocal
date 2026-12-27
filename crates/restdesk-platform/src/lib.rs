@@ -13,6 +13,7 @@
 //! 以便代码在其它系统上也能编译、测试核心逻辑。
 
 pub mod audio;
+pub mod audio_codec;
 pub mod clipboard;
 pub mod input;
 pub mod keymap;
@@ -31,9 +32,12 @@ use std::fmt;
 
 pub use audio::{
     AudioCapture, AudioFormatInfo, AudioSink, LinearResampler, MemoryAudioSink,
-    SyntheticAudioCapture, create_audio_capture_for, create_default_audio_sink,
-    create_system_audio_capture, is_supported_audio_channels, list_audio_input_devices, rechannel,
-    select_opus_sample_rate,
+    SyntheticAudioCapture, create_audio_capture_for, create_default_audio_input_capture,
+    create_default_audio_sink, create_system_audio_capture, is_supported_audio_channels,
+    list_audio_input_devices, rechannel, select_opus_sample_rate,
+};
+pub use audio_codec::{
+    AudioEncoder, AudioPlayback, AudioPlayer, MAX_AUDIO_ZERO_COUNT, VoiceCaptureHandle,
 };
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
