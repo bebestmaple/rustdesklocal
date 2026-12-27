@@ -883,6 +883,7 @@ impl SessionView {
         // 修饰键同步；焦点不在画面时释放全部按键，避免远端“卡键”
         if has_focus {
             self.sync_modifiers(ui.ctx());
+            self.poll_extra_keys(true);
         } else if self.input_owner == Some(window_key) || self.input_owner.is_none() {
             self.release_all();
             if self.input_owner == Some(window_key) {

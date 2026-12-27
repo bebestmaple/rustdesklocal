@@ -33,13 +33,13 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge,
     ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
-    DirRequest, DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone,
-    FileOffer, FilePullRequest, FileResult, InputEvent, MAX_PORT_FORWARD_CHUNK, PermissionKind,
-    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen, PortForwardResult,
-    PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, decode_file_chunk, decode_image_payload, decode_json,
-    decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
+    DirRequest, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel,
+    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_PORT_FORWARD_CHUNK,
+    PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen,
+    PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
+    decode_json, decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
     encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
@@ -606,6 +606,8 @@ pub fn handle_connection(
         displays: displays.clone(),
         conn_type: req.conn_type,
     };
+    // 会话期间显示器/摄像头列表可被热插拔线程更新，读循环与热插拔线程共享
+    let displays = Arc::new(Mutex::new(displays));
 
     // 在回复认证成功之前获取剪贴板基准，避免主控端收到成功响应后立即复制的内容被误当成“旧内容”而漏同步
     let clipboard: Arc<Mutex<Box<dyn ClipboardAccess>>> =
@@ -661,7 +663,7 @@ pub fn handle_connection(
         } else {
             "屏幕"
         },
-        displays.len(),
+        lock_mutex(&displays).len(),
         if encrypted { "开启" } else { "关闭" },
         client_info.permissions()
     );
@@ -950,6 +952,22 @@ pub fn handle_connection(
             .ok()
     };
     let mut current_display = cur_display.clone();
+    // 显示器/摄像头热插拔监视线程：列表变化时更新共享列表并推送 DisplayList
+    let display_list_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+        None
+    } else {
+        let backend = Arc::clone(&backend);
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        let displays = Arc::clone(&displays);
+        thread::Builder::new()
+            .name("restdesk-host-displaylist".to_string())
+            .spawn(move || {
+                display_list_loop(&backend, &writer, &stop, &displays, view_camera);
+            })
+            .map_err(|e| log::warn!("启动被控端显示器热插拔监视线程失败: {e}"))
+            .ok()
+    };
     // 语音通话应答线程：轮询本机界面的接听/拒绝决定并回发 VoiceCallResponse
     let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer {
         None
@@ -1374,13 +1392,16 @@ pub fn handle_connection(
                 FrameKind::Display => {
                     if view_camera {
                         if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
+                            // 先取出列表副本，避免 if let 临时锁守卫在分支内再次加锁导致自锁
+                            let camera_target = lock_mutex(&displays)
+                                .iter()
+                                .find(|d| d.index == req.index)
+                                .cloned();
                             let reply_info = if req.index == current_index
                                 || req.index == ALL_DISPLAYS_INDEX
                             {
                                 DisplayMsg::from_info(&current_display)
-                            } else if let Some(info) =
-                                displays.iter().find(|d| d.index == req.index).cloned()
-                            {
+                            } else if let Some(info) = camera_target {
                                 match backend.create_camera(info.index) {
                                     Ok(new_screen) => {
                                         let (w, h) = new_screen.dimensions();
@@ -1402,8 +1423,9 @@ pub fn handle_connection(
                                                 height: h,
                                                 ..info
                                             };
-                                            if let Some(item) =
-                                                displays.iter_mut().find(|d| d.index == info.index)
+                                            if let Some(item) = lock_mutex(&displays)
+                                                .iter_mut()
+                                                .find(|d| d.index == info.index)
                                             {
                                                 *item = info.clone();
                                             }
@@ -1440,7 +1462,8 @@ pub fn handle_connection(
                     }
                     if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
                         // 全部显示器合并视图：按虚拟桌面坐标拼接各显示器采集源
-                        if req.index == ALL_DISPLAYS_INDEX && current_index != ALL_DISPLAYS_INDEX {
+                        // 相同索引也需在显示器几何变化（热插拔/分辨率调整）后重建
+                        if req.index == ALL_DISPLAYS_INDEX {
                             let magnifier = lock_privacy(&privacy).uses_magnifier_capture();
                             let options = state
                                 .screen_capture_options()
@@ -1485,9 +1508,20 @@ pub fn handle_connection(
                             }
                             continue;
                         }
-                        let target = displays.iter().find(|d| d.index == req.index).cloned();
+                        let target = lock_mutex(&displays)
+                            .iter()
+                            .find(|d| d.index == req.index)
+                            .cloned();
                         let reply_info = match target {
-                            Some(info) if info.index != current_index => {
+                            // 同一索引但几何/名称发生变化时也重建采集源
+                            Some(info)
+                                if info.index != current_index
+                                    || info.width != current_display.width
+                                    || info.height != current_display.height
+                                    || info.origin_x != current_display.origin_x
+                                    || info.origin_y != current_display.origin_y
+                                    || info.name != current_display.name =>
+                            {
                                 let magnifier = lock_privacy(&privacy).uses_magnifier_capture();
                                 let options = state
                                     .screen_capture_options()
@@ -1513,6 +1547,12 @@ pub fn handle_connection(
                                                 height: h,
                                                 ..info
                                             };
+                                            if let Some(item) = lock_mutex(&displays)
+                                                .iter_mut()
+                                                .find(|d| d.index == info.index)
+                                            {
+                                                *item = info.clone();
+                                            }
                                             input_sink.set_viewport(
                                                 info.origin_x,
                                                 info.origin_y,
@@ -1849,6 +1889,9 @@ pub fn handle_connection(
         let _ = h.join();
     }
     if let Some(h) = cursor_thread {
+        let _ = h.join();
+    }
+    if let Some(h) = display_list_thread {
         let _ = h.join();
     }
     state.stop_voice_call();
@@ -2465,6 +2508,73 @@ fn reconcile_privacy_capture(
 ///
 /// 位置与形状分别对应 RustDesk 的 `CursorPosition` 与 `CursorData`，
 /// 形状按内容 id 去重，避免每帧重复传输位图。
+/// 显示器/摄像头热插拔轮询间隔。
+const DISPLAY_LIST_POLL: Duration = Duration::from_millis(1000);
+
+/// 按会话类型统一排序显示器/摄像头列表，保证比较与下发给主控端的顺序稳定。
+fn normalize_display_list(mut list: Vec<DisplayInfo>, view_camera: bool) -> Vec<DisplayInfo> {
+    if view_camera {
+        list.sort_by_key(|d| d.index);
+    } else {
+        list.sort_by_key(|d| (d.origin_x, d.origin_y, d.index));
+    }
+    list
+}
+
+/// 热插拔监视线程：周期性枚举显示器/摄像头，列表变化时更新共享列表并推送 `DisplayList`。
+///
+/// 后端返回空列表（例如回退为单显示器模式）时忽略变化，避免误清空已有列表。
+fn display_list_loop(
+    backend: &Arc<dyn HostBackend>,
+    writer: &Mutex<Conn>,
+    stop: &AtomicBool,
+    displays: &Mutex<Vec<DisplayInfo>>,
+    view_camera: bool,
+) {
+    let mut last = normalize_display_list(lock_mutex(displays).clone(), view_camera);
+    while !stop.load(Ordering::Relaxed) {
+        // 分片休眠以便会话结束时快速退出
+        let mut slept = Duration::ZERO;
+        while slept < DISPLAY_LIST_POLL && !stop.load(Ordering::Relaxed) {
+            let step = Duration::from_millis(100);
+            thread::sleep(step);
+            slept += step;
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let current = normalize_display_list(
+            if view_camera {
+                backend.list_cameras()
+            } else {
+                backend.list_displays()
+            },
+            view_camera,
+        );
+        if current.is_empty() || current == last {
+            continue;
+        }
+        *lock_mutex(displays) = current.clone();
+        let msg = DisplayListMsg {
+            displays: current.clone(),
+        };
+        match encode_json(&msg) {
+            Ok(bytes) => {
+                if let Err(e) = write_locked(writer, FrameKind::DisplayList, &bytes) {
+                    log::debug!("发送显示器列表失败（连接已断开）: {e}");
+                    break;
+                }
+                log::info!(
+                    "显示器/摄像头列表已变化，推送新列表（{} 个）",
+                    current.len()
+                );
+                last = current;
+            }
+            Err(e) => log::warn!("编码显示器列表失败: {e}"),
+        }
+    }
+}
+
 fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &AtomicBool) {
     let mut last_pos: Option<(i32, i32, bool)> = None;
     let mut last_shape_id: Option<u64> = None;

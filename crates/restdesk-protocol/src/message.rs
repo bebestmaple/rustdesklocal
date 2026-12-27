@@ -557,6 +557,15 @@ impl DisplayMsg {
     }
 }
 
+/// 被控端 -> 主控端：显示器/摄像头列表变化推送（热插拔后自动刷新）。
+///
+/// 仅包含当前可用显示器/摄像头，不包含“全部显示器”合并项；主控端自行计算合并项。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisplayListMsg {
+    #[serde(default)]
+    pub displays: Vec<DisplayInfo>,
+}
+
 /// 剪贴板图片负载头长度：`width(4,BE) + height(4,BE)`。
 pub const IMAGE_PAYLOAD_HEADER_LEN: usize = 8;
 
@@ -752,6 +761,9 @@ pub enum InputEvent {
         shift: bool,
         alt: bool,
         meta: bool,
+        /// Alt 是否为右侧 AltGr 键（参照 RustDesk RAlt，用于输入法/符号键）
+        #[serde(default)]
+        alt_right: bool,
     },
     /// 主控端本机光标位置（参照 RustDesk show_my_cursor / 白板叠加层）：
     /// 仅在被控端画面上叠加主控端指针，不注入本机输入；只读模式下也可发送。
@@ -1881,6 +1893,7 @@ mod tests {
                 shift: true,
                 alt: false,
                 meta: true,
+                alt_right: false,
             },
             InputEvent::PeerCursor {
                 x: 123,
@@ -2129,6 +2142,13 @@ mod tests {
         assert_eq!(req.width, 0);
         let back: DisplayMsg = decode_json(&encode_json(&req).unwrap()).unwrap();
         assert_eq!(back, req);
+        let list = DisplayListMsg {
+            displays: vec![info.clone()],
+        };
+        let back: DisplayListMsg = decode_json(&encode_json(&list).unwrap()).unwrap();
+        assert_eq!(back, list);
+        let empty: DisplayListMsg = decode_json(b"{}").unwrap();
+        assert!(empty.displays.is_empty());
 
         let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
         let payload = encode_image_payload(1920, 1080, &png);

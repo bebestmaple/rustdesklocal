@@ -1394,6 +1394,7 @@ fn unicode文本与修饰键事件原样送达被控端() {
             shift: false,
             alt: false,
             meta: true,
+            alt_right: false,
         })
         .unwrap();
     assert!(wait_until(Duration::from_secs(3), || backend
@@ -1414,6 +1415,7 @@ fn unicode文本与修饰键事件原样送达被控端() {
             shift: false,
             alt: false,
             meta: true,
+            alt_right: false,
         }
     );
     session.close();
@@ -1695,6 +1697,71 @@ fn 可切换到全部显示器合并视图并更新输入视口() {
     );
     assert!(back.is_some(), "应能切回主显示器");
     assert_eq!(backend.input().viewport(), Some((0, 0, 64, 48)));
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 显示器热插拔推送列表并在当前显示器移除后自动回退主显示器() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 模拟热插入第三块显示器，被控端应在下次轮询时推送新的显示器列表
+    {
+        let handle = backend.displays_handle();
+        let mut list = handle.lock().unwrap();
+        list.push(restdesk_protocol::DisplayInfo {
+            index: 2,
+            name: "热插拔显示器".into(),
+            width: 96,
+            height: 72,
+            origin_x: 192,
+            origin_y: 0,
+            primary: false,
+        });
+    }
+    let list_event = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |e| matches!(e, ClientEvent::DisplayList(list) if list.iter().any(|d| d.index == 2)),
+    );
+    let Some(ClientEvent::DisplayList(list)) = list_event else {
+        panic!("应收到热插拔后的显示器列表");
+    };
+    assert_eq!(list.len(), 3, "列表应包含原有两块与新增显示器");
+
+    // 模拟拔掉当前正在观看的主显示器（0 号），副显示器成为主显示器
+    {
+        let handle = backend.displays_handle();
+        let mut list = handle.lock().unwrap();
+        list.retain(|d| d.index != 0);
+        for d in list.iter_mut() {
+            if d.index == 1 {
+                d.primary = true;
+            }
+        }
+    }
+    let list_event = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |e| matches!(e, ClientEvent::DisplayList(list) if !list.iter().any(|d| d.index == 0)),
+    );
+    assert!(list_event.is_some(), "应收到移除主显示器后的列表");
+    // 主控端自动请求回退显示器，被控端重建采集源并返回新显示器信息
+    let switched = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |e| matches!(e, ClientEvent::Display(d) if d.index == 1),
+    );
+    let Some(ClientEvent::Display(info)) = switched else {
+        panic!("当前显示器被移除后应自动切换到新的主显示器");
+    };
+    assert_eq!((info.width, info.height), (128, 96));
+    assert!(wait_until(Duration::from_secs(2), || {
+        backend.input().viewport() == Some((64, 0, 128, 96))
+    }));
     session.close();
     host.stop();
 }

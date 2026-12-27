@@ -48,8 +48,32 @@ const VK_OEM_4: u16 = 0xDB; // [{
 const VK_OEM_5: u16 = 0xDC; // \|
 const VK_OEM_6: u16 = 0xDD; // ]}
 const VK_OEM_7: u16 = 0xDE; // '"
+const VK_OEM_8: u16 = 0xDF;
+const VK_OEM_AX: u16 = 0xE1;
+const VK_OEM_102: u16 = 0xE2;
+const VK_ABNT_C1: u16 = 0xC1;
+const VK_ABNT_C2: u16 = 0xC2;
 const VK_F1: u16 = 0x70;
 const VK_F12: u16 = 0x7B;
+// 浏览器/多媒体/启动键（WinUser.h）
+const VK_BROWSER_BACK: u16 = 0xA6;
+const VK_BROWSER_FORWARD: u16 = 0xA7;
+const VK_BROWSER_REFRESH: u16 = 0xA8;
+const VK_BROWSER_STOP: u16 = 0xA9;
+const VK_BROWSER_SEARCH: u16 = 0xAA;
+const VK_BROWSER_FAVORITES: u16 = 0xAB;
+const VK_BROWSER_HOME: u16 = 0xAC;
+const VK_VOLUME_MUTE: u16 = 0xAD;
+const VK_VOLUME_DOWN: u16 = 0xAE;
+const VK_VOLUME_UP: u16 = 0xAF;
+const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+const VK_MEDIA_STOP: u16 = 0xB2;
+const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+const VK_LAUNCH_MAIL: u16 = 0xB4;
+const VK_LAUNCH_MEDIA_SELECT: u16 = 0xB5;
+const VK_LAUNCH_APP1: u16 = 0xB6;
+const VK_LAUNCH_APP2: u16 = 0xB7;
 
 /// 将平台无关键码映射为 Windows 虚拟键码。
 ///
@@ -151,6 +175,31 @@ pub fn vk_for(code: KeyCode) -> VirtualKey {
         Pause => VK_PAUSE,
         NumLock => VK_NUMLOCK,
         ContextMenu => VK_APPS,
+
+        IntlBackslash => VK_OEM_102,
+        OemAx => VK_OEM_AX,
+        Oem8 => VK_OEM_8,
+        AbntC1 => VK_ABNT_C1,
+        AbntC2 => VK_ABNT_C2,
+
+        VolumeMute => VK_VOLUME_MUTE,
+        VolumeDown => VK_VOLUME_DOWN,
+        VolumeUp => VK_VOLUME_UP,
+        MediaNextTrack => VK_MEDIA_NEXT_TRACK,
+        MediaPrevTrack => VK_MEDIA_PREV_TRACK,
+        MediaStop => VK_MEDIA_STOP,
+        MediaPlayPause => VK_MEDIA_PLAY_PAUSE,
+        LaunchMail => VK_LAUNCH_MAIL,
+        LaunchMediaSelect => VK_LAUNCH_MEDIA_SELECT,
+        LaunchApp1 => VK_LAUNCH_APP1,
+        LaunchApp2 => VK_LAUNCH_APP2,
+        BrowserBack => VK_BROWSER_BACK,
+        BrowserForward => VK_BROWSER_FORWARD,
+        BrowserRefresh => VK_BROWSER_REFRESH,
+        BrowserStop => VK_BROWSER_STOP,
+        BrowserSearch => VK_BROWSER_SEARCH,
+        BrowserFavorites => VK_BROWSER_FAVORITES,
+        BrowserHome => VK_BROWSER_HOME,
     }
 }
 
@@ -178,6 +227,24 @@ pub fn is_extended_key(code: KeyCode) -> bool {
             | NumLock
             | PrintScreen
             | ContextMenu
+            | VolumeMute
+            | VolumeDown
+            | VolumeUp
+            | MediaNextTrack
+            | MediaPrevTrack
+            | MediaStop
+            | MediaPlayPause
+            | LaunchMail
+            | LaunchMediaSelect
+            | LaunchApp1
+            | LaunchApp2
+            | BrowserBack
+            | BrowserForward
+            | BrowserRefresh
+            | BrowserStop
+            | BrowserSearch
+            | BrowserFavorites
+            | BrowserHome
     )
 }
 
@@ -228,7 +295,9 @@ mod tests {
         assert!(!extended.contains(&KeyCode::ControlLeft));
         assert!(!extended.contains(&KeyCode::Enter));
         assert!(!extended.contains(&KeyCode::F1));
-        assert_eq!(extended.len(), 17);
+        assert!(extended.contains(&KeyCode::MediaPlayPause));
+        assert!(extended.contains(&KeyCode::BrowserBack));
+        assert_eq!(extended.len(), 35);
     }
 
     #[test]

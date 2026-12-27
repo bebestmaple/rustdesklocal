@@ -394,6 +394,7 @@ impl SessionView {
             shift: m.shift,
             alt: m.alt,
             meta: self.meta_sticky,
+            alt_right: m.alt && right_alt_down(),
         };
         if cur != self.modifiers {
             self.send(cur.to_event());
@@ -408,12 +409,28 @@ impl SessionView {
     pub(super) fn release_all(&mut self) {
         self.suppress_shortcut_modifiers = false;
         let any_mouse = self.held_buttons.values().any(|set| !set.is_empty());
-        if self.pressed_keys.is_empty() && !any_mouse && self.modifiers == ModState::default() {
+        if self.pressed_keys.is_empty()
+            && self.pressed_extra_keys.is_empty()
+            && !any_mouse
+            && self.modifiers == ModState::default()
+        {
             return;
         }
         let keys: Vec<KeyCode> = self.pressed_keys.drain().map(|(_, code)| code).collect();
         for code in keys {
             // 释放按键时沿用当前键盘模式（避免切换模式后远端卡键，切换时也会先释放）
+            self.send_raw(InputEvent::Key {
+                code,
+                pressed: false,
+                mode: self.keyboard_mode,
+            });
+        }
+        let extra: Vec<KeyCode> = self
+            .pressed_extra_keys
+            .drain()
+            .map(|(_, code)| code)
+            .collect();
+        for code in extra {
             self.send_raw(InputEvent::Key {
                 code,
                 pressed: false,
@@ -437,5 +454,86 @@ impl SessionView {
             }
         }
         self.last_mouse.clear();
+    }
+}
+
+/// 查询本机当前是否按着右侧 Alt（AltGr）；非 Windows 平台恒为 false。
+fn right_alt_down() -> bool {
+    #[cfg(windows)]
+    {
+        const VK_RMENU: i32 = 0xA5;
+        // SAFETY: GetAsyncKeyState 为纯查询函数，参数为合法虚拟键码。
+        let state =
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_RMENU) };
+        (state as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+impl SessionView {
+    /// 轮询本机 Windows 额外扩展键（多媒体/浏览器/额外 OEM 键），
+    /// 因 egui 不暴露这些键的按下事件，仿照 RustDesk 转发到被控端。
+    pub(super) fn poll_extra_keys(&mut self, has_focus: bool) {
+        #[cfg(windows)]
+        {
+            if !has_focus {
+                return;
+            }
+            // (Windows 虚拟键码, 协议键码)
+            const EXTRA_KEYS: &[(i32, KeyCode)] = &[
+                (0xE1, KeyCode::OemAx),
+                (0xDF, KeyCode::Oem8),
+                (0xC1, KeyCode::AbntC1),
+                (0xC2, KeyCode::AbntC2),
+                (0xAD, KeyCode::VolumeMute),
+                (0xAE, KeyCode::VolumeDown),
+                (0xAF, KeyCode::VolumeUp),
+                (0xB0, KeyCode::MediaNextTrack),
+                (0xB1, KeyCode::MediaPrevTrack),
+                (0xB2, KeyCode::MediaStop),
+                (0xB3, KeyCode::MediaPlayPause),
+                (0xB4, KeyCode::LaunchMail),
+                (0xB5, KeyCode::LaunchMediaSelect),
+                (0xB6, KeyCode::LaunchApp1),
+                (0xB7, KeyCode::LaunchApp2),
+                (0xA6, KeyCode::BrowserBack),
+                (0xA7, KeyCode::BrowserForward),
+                (0xA8, KeyCode::BrowserRefresh),
+                (0xA9, KeyCode::BrowserStop),
+                (0xAA, KeyCode::BrowserSearch),
+                (0xAB, KeyCode::BrowserFavorites),
+                (0xAC, KeyCode::BrowserHome),
+            ];
+            let mut toggles: Vec<(u32, KeyCode, bool)> = Vec::new();
+            for &(vk, code) in EXTRA_KEYS {
+                // SAFETY: GetAsyncKeyState 为纯查询函数，参数为合法虚拟键码。
+                let state = unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk)
+                };
+                let down = (state as u16 & 0x8000) != 0;
+                let was_down = self.pressed_extra_keys.contains_key(&(vk as u32));
+                if down && !was_down {
+                    self.pressed_extra_keys.insert(vk as u32, code);
+                    toggles.push((vk as u32, code, true));
+                } else if !down && was_down {
+                    self.pressed_extra_keys.remove(&(vk as u32));
+                    toggles.push((vk as u32, code, false));
+                }
+            }
+            for (_, code, pressed) in toggles {
+                self.send(InputEvent::Key {
+                    code,
+                    pressed,
+                    mode: self.keyboard_mode,
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = has_focus;
+        }
     }
 }

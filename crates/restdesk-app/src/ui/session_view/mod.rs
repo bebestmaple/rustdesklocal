@@ -226,6 +226,8 @@ pub struct ModState {
     pub shift: bool,
     pub alt: bool,
     pub meta: bool,
+    /// 当前 Alt 是否来自右侧 AltGr 键
+    pub alt_right: bool,
 }
 
 impl ModState {
@@ -236,6 +238,7 @@ impl ModState {
             shift: self.shift,
             alt: self.alt,
             meta: self.meta,
+            alt_right: self.alt_right,
         }
     }
 }
@@ -730,6 +733,8 @@ pub struct SessionView {
     held_buttons: HashMap<u64, HashSet<MouseButton>>,
     /// 当前在远端处于按下状态的键盘按键（保证按下与抬起成对发送）
     pressed_keys: HashMap<egui::Key, KeyCode>,
+    /// 本机 Windows 扩展键（多媒体/浏览器/额外 OEM）的按下状态，用于边沿检测
+    pressed_extra_keys: HashMap<u32, KeyCode>,
     /// 最近一次同步给远端的修饰键状态
     modifiers: ModState,
     /// Win 键粘滞开关（开启后在修饰键事件里始终带 meta=true）
@@ -918,6 +923,7 @@ impl SessionView {
             suppress_shortcut_modifiers: false,
             held_buttons: HashMap::new(),
             pressed_keys: HashMap::new(),
+            pressed_extra_keys: HashMap::new(),
             modifiers: ModState::default(),
             meta_sticky: false,
             keyboard_mode,
@@ -1402,6 +1408,49 @@ impl SessionView {
                             "显示器"
                         }
                     ));
+                }
+                Ok(ClientEvent::DisplayList(list)) => {
+                    if !list.is_empty() {
+                        // 热插拔后重建下拉框列表与“全部显示器”合并项
+                        let mut next = list;
+                        if !self.view_camera
+                            && !self.file_transfer
+                            && let Some(merged) = merged_display_info(&next)
+                        {
+                            next.push(merged);
+                        }
+                        self.displays = next;
+                        // 当前显示器已被移除时先切到主显示器/首项，等待新采集源首帧
+                        if self.current_display != restdesk_protocol::ALL_DISPLAYS_INDEX
+                            && !self
+                                .displays
+                                .iter()
+                                .any(|d| d.index == self.current_display)
+                            && let Some(fallback) = self
+                                .displays
+                                .iter()
+                                .find(|d| d.primary)
+                                .or_else(|| self.displays.first())
+                                .map(|d| d.index)
+                        {
+                            self.current_display = fallback;
+                            self.texture = None;
+                            self.texture_size = (0, 0);
+                            self.last_mouse.clear();
+                        }
+                        self.set_notice(format!(
+                            "{}列表已更新（{} 个）",
+                            if self.view_camera {
+                                "摄像头"
+                            } else {
+                                "显示器"
+                            },
+                            self.displays
+                                .iter()
+                                .filter(|d| d.index != restdesk_protocol::ALL_DISPLAYS_INDEX)
+                                .count()
+                        ));
+                    }
                 }
                 Ok(ClientEvent::FileTransfer(update)) => {
                     if update.finished {

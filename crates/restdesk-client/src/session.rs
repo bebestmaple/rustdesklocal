@@ -25,14 +25,15 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 
 use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
-    ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
-    DirOp, DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel,
-    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA,
-    MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose,
-    PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
-    SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
-    TrustGrant, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
+    AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType,
+    CursorDataMsg, CursorPositionMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg,
+    DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
+    FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, OwnedVideoFrame,
+    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg,
+    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
     decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
     is_valid_switch_uuid,
 };
@@ -390,6 +391,8 @@ pub enum ClientEvent {
     },
     /// 被控端已切换当前显示器
     Display(DisplayInfo),
+    /// 被控端显示器/摄像头列表因热插拔或几何变化而更新
+    DisplayList(Vec<DisplayInfo>),
     /// 收到被控端发送的聊天消息（参照 RustDesk 文字聊天）
     Chat(String),
     /// 远端鼠标光标位置与可见性（虚拟桌面绝对坐标，参照 RustDesk CursorPosition）
@@ -1969,6 +1972,8 @@ fn reader_loop(
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
     let mut clipboard_chunks = ClipboardChunkReassembler::new();
+    // 当前正在观看的显示器信息，用于判断热插拔后是否需要重建采集源
+    let mut current_info: Option<DisplayInfo> = None;
     while !stop.load(Ordering::Relaxed) {
         match conn.read_frame() {
             Ok((kind, payload)) => {
@@ -2194,7 +2199,53 @@ fn reader_loop(
                             let info = msg.to_info();
                             if info.width > 0 && info.height > 0 {
                                 current_display = info.index;
+                                current_info = Some(info.clone());
                                 let _ = tx.send(ClientEvent::Display(info));
+                            }
+                        }
+                    }
+                    FrameKind::DisplayList => {
+                        if let Ok(msg) = decode_json::<DisplayListMsg>(&payload) {
+                            if !msg.displays.is_empty() {
+                                let list = msg.displays;
+                                let _ = tx.send(ClientEvent::DisplayList(list.clone()));
+                                let mut request_index: Option<u32> = None;
+                                if current_display == ALL_DISPLAYS_INDEX {
+                                    // 合并视图受任意显示器几何变化影响，需要重建
+                                    if current_info.is_some() {
+                                        request_index = Some(ALL_DISPLAYS_INDEX);
+                                    }
+                                } else if let Some(info) =
+                                    list.iter().find(|d| d.index == current_display)
+                                {
+                                    // 当前显示器仍存在：几何/名称变化时刷新采集源
+                                    let changed = current_info.as_ref().is_none_or(|old| {
+                                        old.width != info.width
+                                            || old.height != info.height
+                                            || old.origin_x != info.origin_x
+                                            || old.origin_y != info.origin_y
+                                            || old.name != info.name
+                                    });
+                                    if changed {
+                                        request_index = Some(info.index);
+                                    }
+                                } else {
+                                    // 当前显示器已移除：回退到主显示器或列表首项
+                                    let fallback = list
+                                        .iter()
+                                        .find(|d| d.primary)
+                                        .or_else(|| list.first())
+                                        .map(|d| d.index);
+                                    if let Some(idx) = fallback {
+                                        current_display = idx;
+                                        request_index = Some(idx);
+                                    }
+                                }
+                                if let Some(idx) = request_index {
+                                    if let Ok(bytes) = encode_json(&DisplayMsg::request(idx)) {
+                                        let _ = write_locked(&writer, FrameKind::Display, &bytes);
+                                    }
+                                }
                             }
                         }
                     }

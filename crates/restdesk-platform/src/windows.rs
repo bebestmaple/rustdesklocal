@@ -575,6 +575,7 @@ pub struct WindowsInputSink {
     ctrl: bool,
     shift: bool,
     alt: bool,
+    alt_right: bool,
     meta: bool,
 }
 
@@ -600,6 +601,7 @@ impl WindowsInputSink {
             ctrl: false,
             shift: false,
             alt: false,
+            alt_right: false,
             meta: false,
         }
     }
@@ -788,7 +790,7 @@ impl WindowsInputSink {
     }
 
     /// 同步修饰键状态：只对发生变化的修饰键发送按下/抬起。
-    fn sync_modifiers(&mut self, ctrl: bool, shift: bool, alt: bool, meta: bool) {
+    fn sync_modifiers(&mut self, ctrl: bool, shift: bool, alt: bool, alt_right: bool, meta: bool) {
         if ctrl != self.ctrl {
             Self::key(KeyCode::ControlLeft, ctrl);
             self.ctrl = ctrl;
@@ -797,9 +799,27 @@ impl WindowsInputSink {
             Self::key(KeyCode::ShiftLeft, shift);
             self.shift = shift;
         }
+        let alt_key = if alt_right {
+            KeyCode::AltRight
+        } else {
+            KeyCode::AltLeft
+        };
         if alt != self.alt {
-            Self::key(KeyCode::AltLeft, alt);
+            Self::key(alt_key, alt);
             self.alt = alt;
+            self.alt_right = alt && alt_right;
+        } else if alt && alt_right != self.alt_right {
+            // 左右 Alt 切换（例如按下/松开 AltGr）时先释放旧键再按新键
+            Self::key(
+                if self.alt_right {
+                    KeyCode::AltRight
+                } else {
+                    KeyCode::AltLeft
+                },
+                false,
+            );
+            Self::key(alt_key, true);
+            self.alt_right = alt_right;
         }
         if meta != self.meta {
             Self::key(KeyCode::MetaLeft, meta);
@@ -854,8 +874,9 @@ impl InputSink for WindowsInputSink {
                 shift,
                 alt,
                 meta,
+                alt_right,
             } => {
-                self.sync_modifiers(*ctrl, *shift, *alt, *meta);
+                self.sync_modifiers(*ctrl, *shift, *alt, *alt_right, *meta);
             }
             // 主控端本机光标仅用于被控端画面叠加显示，不注入本机键鼠
             InputEvent::PeerCursor { .. } => {}

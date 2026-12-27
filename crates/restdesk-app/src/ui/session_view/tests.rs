@@ -67,6 +67,7 @@ fn 修饰键事件包含四个修饰键状态() {
         shift: true,
         alt: false,
         meta: true,
+        alt_right: false,
     };
     assert_eq!(
         s.to_event(),
@@ -74,7 +75,8 @@ fn 修饰键事件包含四个修饰键状态() {
             ctrl: true,
             shift: true,
             alt: false,
-            meta: true
+            meta: true,
+            alt_right: false
         }
     );
     assert_eq!(
@@ -83,7 +85,26 @@ fn 修饰键事件包含四个修饰键状态() {
             ctrl: false,
             shift: false,
             alt: false,
-            meta: false
+            meta: false,
+            alt_right: false
+        }
+    );
+    // AltGr：Ctrl + 右 Alt 同步为 AltRight
+    let altgr = ModState {
+        ctrl: true,
+        shift: false,
+        alt: true,
+        meta: false,
+        alt_right: true,
+    };
+    assert_eq!(
+        altgr.to_event(),
+        InputEvent::Modifiers {
+            ctrl: true,
+            shift: false,
+            alt: true,
+            meta: false,
+            alt_right: true
         }
     );
 }

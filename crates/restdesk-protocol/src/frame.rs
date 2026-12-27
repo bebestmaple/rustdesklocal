@@ -116,6 +116,8 @@ pub enum FrameKind {
     CursorData = 43,
     /// 双向：大剪贴板文本/富文本分块（二进制：id+seq+total+kind+数据块）
     ClipboardChunk = 44,
+    /// 服务端 -> 客户端：显示器/摄像头列表变化推送（热插拔自动刷新）
+    DisplayList = 45,
 }
 
 impl FrameKind {
@@ -166,6 +168,7 @@ impl FrameKind {
             42 => Some(Self::CursorPosition),
             43 => Some(Self::CursorData),
             44 => Some(Self::ClipboardChunk),
+            45 => Some(Self::DisplayList),
             _ => None,
         }
     }
@@ -358,11 +361,12 @@ mod tests {
             FrameKind::CursorPosition,
             FrameKind::CursorData,
             FrameKind::ClipboardChunk,
+            FrameKind::DisplayList,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(45), None);
+        assert_eq!(FrameKind::from_u8(46), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

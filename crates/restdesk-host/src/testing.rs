@@ -29,7 +29,7 @@ pub struct TestBackend {
     /// 测试观测：最近一次创建采集源是否要求放大镜兼容采集
     last_capture_magnifier: Arc<AtomicBool>,
     privacy: RecordingPrivacy,
-    displays: Vec<DisplayInfo>,
+    displays: Arc<Mutex<Vec<DisplayInfo>>>,
     system_actions: Arc<Mutex<Vec<SystemActionKind>>>,
     audio: bool,
     /// 测试观测：音频线程每次创建采集时传入的输入设备名称
@@ -77,7 +77,7 @@ impl TestBackend {
             magnifier_screen_created: Arc::new(AtomicUsize::new(0)),
             last_capture_magnifier: Arc::new(AtomicBool::new(false)),
             privacy: RecordingPrivacy::new(),
-            displays,
+            displays: Arc::new(Mutex::new(displays)),
             system_actions: Arc::new(Mutex::new(Vec::new())),
             audio: false,
             audio_inputs: Arc::new(Mutex::new(Vec::new())),
@@ -221,6 +221,11 @@ impl TestBackend {
             self.magnifier_screen_created
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// 供测试模拟显示器热插拔：共享修改后端当前显示器列表。
+    pub fn displays_handle(&self) -> Arc<Mutex<Vec<DisplayInfo>>> {
+        Arc::clone(&self.displays)
     }
 }
 
@@ -433,8 +438,11 @@ impl HostBackend for TestBackend {
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         let d = self
             .displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|d| d.index == index)
+            .cloned()
             .ok_or_else(|| PlatformError::Api(format!("显示器序号不存在: {index}")))?;
         self.screen_created.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(SyntheticScreenSource::new(d.width, d.height)))
@@ -454,7 +462,10 @@ impl HostBackend for TestBackend {
     }
 
     fn list_displays(&self) -> Vec<DisplayInfo> {
-        self.displays.clone()
+        self.displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn supports_camera(&self) -> bool {

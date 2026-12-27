@@ -101,6 +101,37 @@ pub enum KeyCode {
     Pause,
     NumLock,
     ContextMenu,
+
+    /// ISO 键盘多出的反斜杠键（`VK_OEM_102`，位于左 Shift 与 Z 之间，参照 RustDesk IntlBackslash）
+    IntlBackslash,
+    /// 日/韩键盘扩展 OEM 键（`VK_OEM_AX`）
+    OemAx,
+    /// 部分欧洲键盘扩展 OEM 键（`VK_OEM_8`）
+    Oem8,
+    /// 巴西 ABNT 键盘 C1 键（`VK_ABNT_C1`）
+    AbntC1,
+    /// 巴西 ABNT 键盘 C2 键（`VK_ABNT_C2`）
+    AbntC2,
+
+    /// 多媒体/浏览器/启动键（参照 RustDesk 多媒体键转发）
+    VolumeMute,
+    VolumeDown,
+    VolumeUp,
+    MediaNextTrack,
+    MediaPrevTrack,
+    MediaStop,
+    MediaPlayPause,
+    LaunchMail,
+    LaunchMediaSelect,
+    LaunchApp1,
+    LaunchApp2,
+    BrowserBack,
+    BrowserForward,
+    BrowserRefresh,
+    BrowserStop,
+    BrowserSearch,
+    BrowserFavorites,
+    BrowserHome,
 }
 
 impl KeyCode {
@@ -194,6 +225,29 @@ impl KeyCode {
         Self::Pause,
         Self::NumLock,
         Self::ContextMenu,
+        Self::IntlBackslash,
+        Self::OemAx,
+        Self::Oem8,
+        Self::AbntC1,
+        Self::AbntC2,
+        Self::VolumeMute,
+        Self::VolumeDown,
+        Self::VolumeUp,
+        Self::MediaNextTrack,
+        Self::MediaPrevTrack,
+        Self::MediaStop,
+        Self::MediaPlayPause,
+        Self::LaunchMail,
+        Self::LaunchMediaSelect,
+        Self::LaunchApp1,
+        Self::LaunchApp2,
+        Self::BrowserBack,
+        Self::BrowserForward,
+        Self::BrowserRefresh,
+        Self::BrowserStop,
+        Self::BrowserSearch,
+        Self::BrowserFavorites,
+        Self::BrowserHome,
     ];
 
     /// 是否为修饰键（Ctrl/Shift/Alt/Meta）。
