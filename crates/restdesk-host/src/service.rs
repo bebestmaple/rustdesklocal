@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::system::{default_receive_dir, default_recording_dir};
 use restdesk_platform::{
-    AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
-    ScreenCaptureOptions, ScreenSource, create_camera_source, create_clipboard, create_input_sink,
-    create_privacy_shield, create_screen_source, create_screen_source_for,
+    AudioCapture, ClipboardAccess, CompositeScreenSource, CursorSnapshot, InputSink, PlatformError,
+    PrivacyShield, ScreenCaptureOptions, ScreenSource, create_camera_source, create_clipboard,
+    create_input_sink, create_privacy_shield, create_screen_source, create_screen_source_for,
     create_screen_source_for_with_options, create_screen_source_with_options, list_cameras,
     list_displays,
 };
@@ -65,6 +65,12 @@ pub trait HostBackend: Send + Sync {
     fn create_clipboard(&self) -> Box<dyn ClipboardAccess>;
     /// 为一次会话创建隐私屏遮罩控制器。
     fn create_privacy(&self) -> Box<dyn PrivacyShield>;
+    /// 采集当前鼠标光标快照（位置、可见性与形状），用于远端光标同步。
+    ///
+    /// 默认返回 `None`（不发送光标帧）；真实系统后端与测试替身覆盖。
+    fn cursor_snapshot(&self) -> Option<CursorSnapshot> {
+        None
+    }
     /// 枚举全部显示器（返回空列表时由会话层回退为单显示器）。
     fn list_displays(&self) -> Vec<DisplayInfo> {
         Vec::new()
@@ -177,6 +183,10 @@ impl HostBackend for SystemBackend {
 
     fn create_privacy(&self) -> Box<dyn PrivacyShield> {
         create_privacy_shield()
+    }
+
+    fn cursor_snapshot(&self) -> Option<CursorSnapshot> {
+        restdesk_platform::capture_cursor().ok().flatten()
     }
 
     fn list_displays(&self) -> Vec<DisplayInfo> {

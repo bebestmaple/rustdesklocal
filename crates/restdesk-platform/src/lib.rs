@@ -16,6 +16,7 @@ pub mod audio;
 pub mod audio_codec;
 pub mod camera;
 pub mod clipboard;
+pub mod cursor;
 pub mod input;
 pub mod keymap;
 pub mod privacy;
@@ -28,6 +29,8 @@ mod windows;
 mod windows_audio;
 #[cfg(windows)]
 mod windows_camera;
+#[cfg(windows)]
+mod windows_cursor;
 #[cfg(windows)]
 mod windows_dxgi;
 #[cfg(windows)]
@@ -46,6 +49,7 @@ pub use audio_codec::{
 };
 pub use camera::{CameraInfo, create_camera_source, list_cameras};
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
+pub use cursor::{CursorShape, CursorSnapshot, MAX_CURSOR_DIMENSION, capture_cursor};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
 pub use privacy::{
     PrivacyOptions, PrivacyReport, PrivacyShield, create_privacy_shield, list_privacy_modes,

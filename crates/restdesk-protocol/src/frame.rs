@@ -110,6 +110,10 @@ pub enum FrameKind {
     VoiceCallRequest = 40,
     /// 双向：语音通话应答（参照 RustDesk VoiceCallResponse）
     VoiceCallResponse = 41,
+    /// 服务端 -> 客户端：远端鼠标光标位置与可见性（虚拟桌面坐标）
+    CursorPosition = 42,
+    /// 服务端 -> 客户端：远端鼠标光标形状（按 id 缓存，参照 RustDesk CursorData）
+    CursorData = 43,
 }
 
 impl FrameKind {
@@ -157,6 +161,8 @@ impl FrameKind {
             39 => Some(Self::SessionOption),
             40 => Some(Self::VoiceCallRequest),
             41 => Some(Self::VoiceCallResponse),
+            42 => Some(Self::CursorPosition),
+            43 => Some(Self::CursorData),
             _ => None,
         }
     }
@@ -346,11 +352,13 @@ mod tests {
             FrameKind::SessionOption,
             FrameKind::VoiceCallRequest,
             FrameKind::VoiceCallResponse,
+            FrameKind::CursorPosition,
+            FrameKind::CursorData,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(42), None);
+        assert_eq!(FrameKind::from_u8(44), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

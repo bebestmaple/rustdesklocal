@@ -9,7 +9,8 @@ use restdesk_platform::clipboard::{ClipboardAccess, MemoryClipboard};
 use restdesk_platform::input::{InputSink, RecordingInputSink};
 use restdesk_platform::screen::{ScreenSource, SyntheticScreenSource};
 use restdesk_platform::{
-    AudioCapture, PlatformError, PrivacyOptions, PrivacyReport, SyntheticAudioCapture,
+    AudioCapture, CursorShape, CursorSnapshot, PlatformError, PrivacyOptions, PrivacyReport,
+    SyntheticAudioCapture,
 };
 use restdesk_protocol::{DisplayInfo, InputEvent, PrivacyMode, SystemActionKind};
 
@@ -37,6 +38,8 @@ pub struct TestBackend {
     cameras: Vec<DisplayInfo>,
     /// 测试观测：创建摄像头采集源的次数
     camera_created: Arc<AtomicUsize>,
+    /// 合成鼠标光标快照（默认 `None`，不产生远端光标帧）
+    cursor: Arc<Mutex<Option<CursorSnapshot>>>,
 }
 
 impl TestBackend {
@@ -80,6 +83,39 @@ impl TestBackend {
             audio_inputs: Arc::new(Mutex::new(Vec::new())),
             cameras: Vec::new(),
             camera_created: Arc::new(AtomicUsize::new(0)),
+            cursor: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 注入初始鼠标光标快照（用于远端光标同步集成测试）。
+    pub fn with_cursor(mut self, snapshot: CursorSnapshot) -> Self {
+        self.cursor = Arc::new(Mutex::new(Some(snapshot)));
+        self
+    }
+
+    /// 更新测试后端的鼠标光标快照；传入 `None` 模拟采集不可用。
+    pub fn set_cursor_snapshot(&self, snapshot: Option<CursorSnapshot>) {
+        if let Ok(mut guard) = self.cursor.lock() {
+            *guard = snapshot;
+        }
+    }
+
+    /// 构造指定位置/可见性的合成光标快照（默认带 2x2 形状用于断言）。
+    pub fn synthetic_cursor(x: i32, y: i32, visible: bool) -> CursorSnapshot {
+        let shape = CursorShape {
+            width: 2,
+            height: 2,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        };
+        CursorSnapshot {
+            x,
+            y,
+            visible,
+            shape: if visible { Some(shape) } else { None },
         }
     }
 
@@ -411,6 +447,10 @@ impl HostBackend for TestBackend {
     ) -> Result<Box<dyn ScreenSource>, PlatformError> {
         self.record_capture_options(options);
         self.create_screen_for(index)
+    }
+
+    fn cursor_snapshot(&self) -> Option<CursorSnapshot> {
+        self.cursor.lock().ok().and_then(|guard| guard.clone())
     }
 
     fn list_displays(&self) -> Vec<DisplayInfo> {

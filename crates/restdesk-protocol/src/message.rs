@@ -1266,6 +1266,53 @@ pub struct VoiceCallResponseMsg {
     pub ack_timestamp: i64,
 }
 
+/// 远端光标形状允许的最大边长（像素），用于拒绝异常大的光标负载。
+pub const MAX_CURSOR_DIMENSION: u32 = 256;
+
+/// 服务端 -> 客户端：远端鼠标光标位置与可见性。
+///
+/// 坐标使用被控端虚拟桌面绝对像素坐标（与 `DisplayInfo.origin_x/origin_y` 同坐标系），
+/// 主控端按当前显示区域换算到画面内位置；对应 RustDesk 的 `CursorPosition`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorPositionMsg {
+    pub x: i32,
+    pub y: i32,
+    /// 被控端当前是否显示鼠标光标（如密码框、全屏应用可能隐藏）
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+/// 服务端 -> 客户端：远端鼠标光标形状。
+///
+/// `id` 为形状内容标识，同一形状只发送一次，主控端按 `id` 缓存纹理；
+/// `rgba` 为紧凑的 RGBA8888 像素（长度必须等于 `width * height * 4`），
+/// `hot_x/hot_y` 为热点像素坐标；对应 RustDesk 的 `CursorData`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorDataMsg {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub hot_x: u32,
+    #[serde(default)]
+    pub hot_y: u32,
+    #[serde(default)]
+    pub rgba: Vec<u8>,
+}
+
+impl CursorDataMsg {
+    /// 校验尺寸、热点与像素负载是否合法。
+    pub fn is_valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= MAX_CURSOR_DIMENSION
+            && self.height <= MAX_CURSOR_DIMENSION
+            && self.hot_x <= self.width
+            && self.hot_y <= self.height
+            && self.rgba.len() == (self.width as usize) * (self.height as usize) * 4
+    }
+}
+
 /// 单个文件块的最大数据长度（256 KiB），用于拒绝异常大的块。
 pub const MAX_FILE_CHUNK_DATA: usize = 256 * 1024;
 
@@ -2436,5 +2483,55 @@ mod tests {
         let legacy: TestDelayMsg = decode_json(br#"{"from_client":false}"#).unwrap();
         assert_eq!(legacy.last_delay, 0);
         assert_eq!(legacy.target_bitrate, 0);
+    }
+    #[test]
+    fn 远端光标位置与形状报文编解码并校验合法性() {
+        let pos = CursorPositionMsg {
+            x: -120,
+            y: 640,
+            visible: true,
+        };
+        let back: CursorPositionMsg = decode_json(&encode_json(&pos).unwrap()).unwrap();
+        assert_eq!(back, pos);
+        // 缺省 visible 字段按可见处理
+        let legacy: CursorPositionMsg = decode_json(br#"{"x":10,"y":20}"#).unwrap();
+        assert!(legacy.visible);
+
+        let shape = CursorDataMsg {
+            id: 0x1234_5678_9abc_def0,
+            width: 2,
+            height: 2,
+            hot_x: 1,
+            hot_y: 0,
+            rgba: vec![255; 16],
+        };
+        assert!(shape.is_valid());
+        let back: CursorDataMsg = decode_json(&encode_json(&shape).unwrap()).unwrap();
+        assert_eq!(back, shape);
+        // 尺寸越界、热点越界与像素长度不匹配均被拒绝
+        let mut bad = shape.clone();
+        bad.width = 0;
+        assert!(!bad.is_valid());
+        let mut bad = shape.clone();
+        bad.width = MAX_CURSOR_DIMENSION + 1;
+        bad.rgba = vec![0; (bad.width as usize) * 4];
+        assert!(!bad.is_valid());
+        let mut bad = shape.clone();
+        bad.hot_x = bad.width + 1;
+        assert!(!bad.is_valid());
+        let mut bad = shape;
+        bad.rgba.pop();
+        assert!(!bad.is_valid());
+
+        assert_eq!(
+            crate::FrameKind::from_u8(42),
+            Some(crate::FrameKind::CursorPosition)
+        );
+        assert_eq!(
+            crate::FrameKind::from_u8(43),
+            Some(crate::FrameKind::CursorData)
+        );
+        assert_eq!(crate::FrameKind::CursorPosition.as_u8(), 42);
+        assert_eq!(crate::FrameKind::CursorData.as_u8(), 43);
     }
 }

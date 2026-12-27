@@ -17,10 +17,10 @@ use restdesk_client::{
 };
 use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState, SystemBackend};
-use restdesk_platform::ClipboardAccess;
+use restdesk_platform::{ClipboardAccess, CursorShape, CursorSnapshot};
 use restdesk_protocol::{
-    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, ConnType, EncryptionMode, FrameKind, InputEvent,
-    KeyCode, MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, ConnType, CursorDataMsg, EncryptionMode, FrameKind,
+    InputEvent, KeyCode, MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode,
     SystemActionKind, VerificationMethod,
 };
 use restdesk_transport::Conn;
@@ -116,6 +116,20 @@ fn wait_for<F: Fn(&ClientEvent) -> bool>(
         }
     }
     None
+}
+
+/// 收集一段时间内到达的全部会话事件（测试中用于断言“没有收到某类事件”）。
+fn collect_events_for(session: &ClientSession, duration: Duration) -> Vec<ClientEvent> {
+    let deadline = Instant::now() + duration;
+    let mut out = Vec::new();
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ev) => out.push(ev),
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    out
 }
 
 /// 在超时时间内等待某个条件成立。
@@ -2904,5 +2918,176 @@ fn 文件传输连接在未授权时返回明确原因() {
     assert!(wait_until(Duration::from_secs(3), || !state.is_busy()));
     assert_eq!(backend.screen_created_count(), 0);
     assert_eq!(backend.camera_created_count(), 0);
+    host.stop();
+}
+
+#[test]
+fn 远端光标位置与形状按变化增量同步() {
+    let backend = TestBackend::new(64, 48).with_cursor(TestBackend::synthetic_cursor(32, 24, true));
+    let initial_shape = backend
+        .cursor_snapshot()
+        .and_then(|snap| snap.shape)
+        .expect("测试后端应带合成光标形状");
+    let initial_id = initial_shape.content_id();
+    let (mut host, state, addr) = start_test_host(&backend, "880025");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880025", "光标测试主控端"))
+        .expect("连接被控端失败");
+
+    // 首次同步：发送一次当前位置与一次完整形状，之后位置/形状不变时不重复发送
+    let events = collect_events_for(&session, Duration::from_millis(300));
+    let positions: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::CursorPosition { x, y, visible } => Some((*x, *y, *visible)),
+            _ => None,
+        })
+        .collect();
+    let shapes: Vec<CursorDataMsg> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::CursorData(msg) => Some(msg.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions, vec![(32, 24, true)], "光标位置应只发送一次");
+    assert_eq!(shapes.len(), 1, "光标形状应只发送一次");
+    assert_eq!(shapes[0].id, initial_id);
+    assert_eq!((shapes[0].width, shapes[0].height), (2, 2));
+    assert_eq!((shapes[0].hot_x, shapes[0].hot_y), (0, 0));
+    assert_eq!(shapes[0].rgba, initial_shape.rgba);
+    assert!(shapes[0].is_valid());
+
+    // 仅位置变化（包含负坐标，覆盖多显示器虚拟桌面左侧）：只发位置，不重发形状
+    backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(-12, 500, true)));
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    let positions: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::CursorPosition { x, y, visible } => Some((*x, *y, *visible)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions, vec![(-12, 500, true)], "应收到新的绝对坐标");
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorData(_))),
+        "形状未变化不应重复发送 CursorData"
+    );
+
+    // 隐藏光标：visible=false，不发送形状
+    backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(40, 30, false)));
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    let positions: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::CursorPosition { x, y, visible } => Some((*x, *y, *visible)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions, vec![(40, 30, false)], "隐藏状态应随位置一起下发");
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorData(_))),
+        "隐藏光标不携带形状"
+    );
+
+    // 形状变化：发送新形状与新的可见状态，不改用旧 id
+    let changed = CursorSnapshot {
+        x: 40,
+        y: 30,
+        visible: true,
+        shape: Some(CursorShape {
+            width: 1,
+            height: 1,
+            hot_x: 1,
+            hot_y: 1,
+            rgba: vec![10, 20, 30, 255],
+        }),
+    };
+    let changed_id = changed.shape.as_ref().unwrap().content_id();
+    backend.set_cursor_snapshot(Some(changed));
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    let positions: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::CursorPosition { x, y, visible } => Some((*x, *y, *visible)),
+            _ => None,
+        })
+        .collect();
+    let shapes: Vec<CursorDataMsg> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientEvent::CursorData(msg) => Some(msg.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions, vec![(40, 30, true)], "恢复可见应下发位置");
+    assert_eq!(shapes.len(), 1, "形状变化应只发送一次新形状");
+    assert_eq!(shapes[0].id, changed_id);
+    assert_ne!(shapes[0].id, initial_id);
+    assert_eq!((shapes[0].width, shapes[0].height), (1, 1));
+    assert_eq!(shapes[0].rgba, vec![10, 20, 30, 255]);
+
+    // 位置与形状均稳定：不再产生任何光标帧
+    let events = collect_events_for(&session, Duration::from_millis(200));
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev,
+            ClientEvent::CursorPosition { .. } | ClientEvent::CursorData(_)
+        )),
+        "稳定状态不应重复发送光标帧"
+    );
+
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 文件传输与摄像头会话不发送远端光标帧() {
+    // 独立文件传输会话：被控端不启动光标线程
+    let backend = TestBackend::new(64, 48).with_cursor(TestBackend::synthetic_cursor(10, 10, true));
+    let recv = TempDir::new("cursor-no-ft");
+    let (mut host, state, addr) = start_test_host_with_options(
+        &backend,
+        "880026",
+        "880026",
+        "无光标文件传输被控端",
+        recv.path().to_path_buf(),
+    );
+    let mut session = ClientSession::connect(file_transfer_options(addr, "880026", "文件主控端"))
+        .expect("文件传输连接应成功");
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev,
+            ClientEvent::CursorPosition { .. } | ClientEvent::CursorData(_)
+        )),
+        "文件传输会话不应发送远端光标帧"
+    );
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+
+    // 摄像头会话：同样不启动光标线程
+    let camera_backend = TestBackend::new(64, 48)
+        .with_camera(32, 24)
+        .with_cursor(TestBackend::synthetic_cursor(12, 12, true));
+    let (mut host, state, addr) = start_test_host(&camera_backend, "880027");
+    let mut opts = ConnectOptions::new(addr, "880027", "摄像头主控端");
+    opts.conn_type = ConnType::ViewCamera;
+    let mut session = ClientSession::connect(opts).expect("摄像头连接应成功");
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev,
+            ClientEvent::CursorPosition { .. } | ClientEvent::CursorData(_)
+        )),
+        "摄像头会话不应发送远端光标帧"
+    );
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
     host.stop();
 }

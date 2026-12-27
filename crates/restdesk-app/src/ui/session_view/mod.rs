@@ -669,6 +669,15 @@ enum FmAction {
     LocalPickFolder,
 }
 
+/// 主控端缓存的远端光标形状（按形状 id 复用纹理，参照 RustDesk CursorData 缓存）。
+pub(super) struct RemoteCursorShape {
+    pub texture: TextureHandle,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+}
+
 /// 一次远程控制会话的界面状态。
 pub struct SessionView {
     session: ClientSession,
@@ -695,6 +704,12 @@ pub struct SessionView {
     last_clip_poll: Instant,
     /// 最近一次收到远端剪贴板的时刻（用于短暂提示）
     clipboard_flash: Option<Instant>,
+    /// 远端鼠标光标位置与可见性（虚拟桌面绝对坐标，参照 RustDesk CursorPosition）
+    remote_cursor: Option<(i32, i32, bool)>,
+    /// 当前使用的远端光标形状 id
+    remote_cursor_shape_id: Option<u64>,
+    /// 已缓存的光标形状纹理（按内容 id 去重）
+    remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
     /// 每个会话窗口在远端处于按下状态的鼠标按键（按窗口隔离，避免多窗口互相干扰）
     held_buttons: HashMap<u64, HashSet<MouseButton>>,
     /// 当前在远端处于按下状态的键盘按键（保证按下与抬起成对发送）
@@ -869,6 +884,9 @@ impl SessionView {
             last_synced_files: None,
             last_clip_poll: Instant::now(),
             clipboard_flash: None,
+            remote_cursor: None,
+            remote_cursor_shape_id: None,
+            remote_cursor_shapes: HashMap::new(),
             held_buttons: HashMap::new(),
             pressed_keys: HashMap::new(),
             modifiers: ModState::default(),
@@ -1111,6 +1129,41 @@ impl SessionView {
                 }
                 Ok(ClientEvent::SwitchBack) => {
                     self.switch_back_requested = true;
+                }
+                Ok(ClientEvent::CursorPosition { x, y, visible }) => {
+                    self.remote_cursor = Some((x, y, visible));
+                }
+                Ok(ClientEvent::CursorData(msg)) => {
+                    if !msg.is_valid() {
+                        continue;
+                    }
+                    self.remote_cursor_shape_id = Some(msg.id);
+                    if self.remote_cursor_shapes.contains_key(&msg.id) {
+                        continue;
+                    }
+                    // 光标形状种类有限；极端情况下超过上限时清空重建，避免无限占用纹理
+                    if self.remote_cursor_shapes.len() >= 64 {
+                        self.remote_cursor_shapes.clear();
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [msg.width as usize, msg.height as usize],
+                        &msg.rgba,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("remote-cursor-{:016x}", msg.id),
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    );
+                    self.remote_cursor_shapes.insert(
+                        msg.id,
+                        RemoteCursorShape {
+                            texture,
+                            width: msg.width,
+                            height: msg.height,
+                            hot_x: msg.hot_x,
+                            hot_y: msg.hot_y,
+                        },
+                    );
                 }
                 Ok(ClientEvent::AudioFormat {
                     sample_rate,

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use restdesk_host::{HostBackend, HostService, SystemBackend};
 use restdesk_platform::{
-    AudioCapture, ClipboardAccess, CompositeScreenSource, InputSink, PlatformError, PrivacyShield,
-    ScreenSource,
+    AudioCapture, ClipboardAccess, CompositeScreenSource, CursorSnapshot, InputSink, PlatformError,
+    PrivacyShield, ScreenSource,
 };
 use restdesk_protocol::{DisplayInfo, SystemActionKind};
 use restdesk_transport::discovery::{
@@ -179,6 +179,10 @@ impl HostBackend for ServiceBackend {
 
     fn create_privacy(&self) -> Box<dyn PrivacyShield> {
         SystemBackend.create_privacy()
+    }
+
+    fn cursor_snapshot(&self) -> Option<CursorSnapshot> {
+        SystemBackend.cursor_snapshot()
     }
 
     fn list_displays(&self) -> Vec<DisplayInfo> {

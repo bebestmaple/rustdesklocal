@@ -31,15 +31,15 @@ use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge,
-    ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, DirRequest, DisplayInfo, DisplayMsg,
-    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, MAX_PORT_FORWARD_CHUNK, PermissionKind, Permissions, PingMsg, PongMsg,
-    PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
-    SystemActionKind, SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
-    decode_file_chunk, decode_image_payload, decode_json, decode_port_forward_data,
-    encode_file_chunk, encode_image_payload, encode_json, encode_port_forward_data,
-    encode_video_payload,
+    ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
+    DirRequest, DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone,
+    FileOffer, FilePullRequest, FileResult, InputEvent, MAX_PORT_FORWARD_CHUNK, PermissionKind,
+    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen, PortForwardResult,
+    PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, decode_file_chunk, decode_image_payload, decode_json,
+    decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
+    encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -916,6 +916,21 @@ pub fn handle_connection(
             .map_err(|e| log::warn!("启动被控端切回线程失败: {e}"))
             .ok()
     };
+    // 远端鼠标光标同步线程：独立于推流循环，屏幕静止时也能持续发送位置与形状变化
+    let cursor_thread: Option<thread::JoinHandle<()>> = if file_transfer || view_camera {
+        None
+    } else {
+        let backend = Arc::clone(&backend);
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("restdesk-host-cursor".to_string())
+            .spawn(move || {
+                cursor_loop(&backend, &writer, &stop);
+            })
+            .map_err(|e| log::warn!("启动被控端光标线程失败: {e}"))
+            .ok()
+    };
     let mut current_display = cur_display.clone();
     // 语音通话应答线程：轮询本机界面的接听/拒绝决定并回发 VoiceCallResponse
     let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer {
@@ -1780,6 +1795,9 @@ pub fn handle_connection(
     if let Some(h) = voice_thread {
         let _ = h.join();
     }
+    if let Some(h) = cursor_thread {
+        let _ = h.join();
+    }
     state.stop_voice_call();
     state.set_chat_sender(None);
     state.set_switch_back_sender(None);
@@ -2301,6 +2319,68 @@ fn reconcile_privacy_capture(
     }
     if let Err(e) = switch_capture_for_privacy(backend, state, slot, want_magnifier) {
         log::warn!("切换隐私屏采集方式失败（放大镜={want_magnifier}）: {e}");
+    }
+}
+
+/// 远端鼠标光标同步线程：约 30ms 采集一次，仅在位置/可见性或形状变化时发送。
+///
+/// 位置与形状分别对应 RustDesk 的 `CursorPosition` 与 `CursorData`，
+/// 形状按内容 id 去重，避免每帧重复传输位图。
+fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &AtomicBool) {
+    let mut last_pos: Option<(i32, i32, bool)> = None;
+    let mut last_shape_id: Option<u64> = None;
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(snap) = backend.cursor_snapshot() {
+            let pos_key = (snap.x, snap.y, snap.visible);
+            if last_pos != Some(pos_key) {
+                let msg = CursorPositionMsg {
+                    x: snap.x,
+                    y: snap.y,
+                    visible: snap.visible,
+                };
+                match encode_json(&msg) {
+                    Ok(bytes) => {
+                        if let Err(e) = write_locked(writer, FrameKind::CursorPosition, &bytes) {
+                            log::debug!("发送远端光标位置失败（连接已断开）: {e}");
+                            break;
+                        }
+                        last_pos = Some(pos_key);
+                    }
+                    Err(e) => log::debug!("编码远端光标位置失败: {e}"),
+                }
+            }
+            if let Some(shape) = snap.shape
+                && shape.is_valid()
+            {
+                let id = shape.content_id();
+                if last_shape_id != Some(id) {
+                    let msg = CursorDataMsg {
+                        id,
+                        width: shape.width,
+                        height: shape.height,
+                        hot_x: shape.hot_x,
+                        hot_y: shape.hot_y,
+                        rgba: shape.rgba,
+                    };
+                    if msg.is_valid() {
+                        match encode_json(&msg) {
+                            Ok(bytes) => {
+                                if let Err(e) = write_locked(writer, FrameKind::CursorData, &bytes)
+                                {
+                                    log::debug!("发送远端光标形状失败（连接已断开）: {e}");
+                                    break;
+                                }
+                                last_shape_id = Some(id);
+                            }
+                            Err(e) => log::debug!("编码远端光标形状失败: {e}"),
+                        }
+                    } else {
+                        log::debug!("忽略大小非法的远端光标形状: {id:#x}");
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
     }
 }
 

@@ -1,6 +1,53 @@
 use super::*;
 
 impl SessionView {
+    /// 返回当前采集画面的虚拟桌面原点（与远端光标事件同一坐标系）。
+    fn capture_virtual_origin(&self) -> (i32, i32) {
+        self.displays
+            .iter()
+            .find(|d| d.index == self.current_display)
+            .map(|d| (d.origin_x, d.origin_y))
+            .unwrap_or((0, 0))
+    }
+
+    /// 在当前视图上叠加绘制远端鼠标光标；实际绘制返回 `true`。
+    fn paint_remote_cursor(
+        &self,
+        painter: &egui::Painter,
+        img_rect: Rect,
+        view: &super::RemoteCanvasView,
+    ) -> bool {
+        let Some((x, y, visible)) = self.remote_cursor else {
+            return false;
+        };
+        if !visible {
+            return false;
+        }
+        let Some(shape) = self
+            .remote_cursor_shape_id
+            .and_then(|id| self.remote_cursor_shapes.get(&id))
+        else {
+            return false;
+        };
+        let Some(rect) = remote_cursor_rect(
+            (x, y, visible),
+            self.capture_virtual_origin(),
+            view,
+            (shape.hot_x, shape.hot_y),
+            (shape.width, shape.height),
+            img_rect,
+        ) else {
+            return false;
+        };
+        painter.image(
+            shape.texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        true
+    }
+
     /// 绘制会话界面（工具条 + 远程画面），返回用户操作。
     pub fn show(&mut self, ui: &mut egui::Ui) -> SessionAction {
         if self.view_camera {
@@ -597,6 +644,16 @@ impl SessionView {
         let img_rect = fit_rect(canvas_rect, view.view_w, view.view_h);
         painter.image(tex_id, img_rect, view.uv, Color32::WHITE);
 
+        // 远端鼠标光标叠加绘制（参照 RustDesk show_remote_cursor）：仅在远端光标可见且
+        // 落在当前视图范围内时绘制，并在画面上隐藏本地系统光标
+        let drew_remote_cursor = self.paint_remote_cursor(&painter, img_rect, &view);
+        if drew_remote_cursor
+            && let Some(pointer) = response.hover_pos()
+            && img_rect.contains(pointer)
+        {
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::None);
+        }
+
         // 点击画面后获取键盘焦点（有焦点才转发键盘事件）
         if response.clicked() || response.is_pointer_button_down_on() {
             response.request_focus();
@@ -973,4 +1030,38 @@ impl SessionView {
 
         action
     }
+}
+/// 计算远端光标在当前视图上的绘制矩形。
+///
+/// `cursor` 为被控端下发的虚拟桌面绝对坐标与可见性，`capture_origin` 为当前采集画面
+/// 的虚拟桌面原点，`view.offset_x/y` 为视图相对采集画面的偏移（“全部显示器”裁剪或单屏
+/// 显示），再按画面缩放比例与热点换算到界面坐标；不可见、形状无效或落在视图外时返回
+/// `None`。
+pub(super) fn remote_cursor_rect(
+    cursor: (i32, i32, bool),
+    capture_origin: (i32, i32),
+    view: &super::RemoteCanvasView,
+    hot: (u32, u32),
+    size: (u32, u32),
+    img_rect: Rect,
+) -> Option<Rect> {
+    let (x, y, visible) = cursor;
+    if !visible || size.0 == 0 || size.1 == 0 || view.view_w == 0 || view.view_h == 0 {
+        return None;
+    }
+    let local_x = x - (capture_origin.0 + view.offset_x);
+    let local_y = y - (capture_origin.1 + view.offset_y);
+    if local_x < 0 || local_y < 0 || local_x >= view.view_w as i32 || local_y >= view.view_h as i32
+    {
+        return None;
+    }
+    let scale_x = img_rect.width() / view.view_w as f32;
+    let scale_y = img_rect.height() / view.view_h as f32;
+    let min = img_rect.min
+        + egui::vec2(
+            local_x as f32 * scale_x - hot.0 as f32 * scale_x,
+            local_y as f32 * scale_y - hot.1 as f32 * scale_y,
+        );
+    let rect_size = egui::vec2(size.0 as f32 * scale_x, size.1 as f32 * scale_y);
+    Some(Rect::from_min_size(min, rect_size))
 }

@@ -25,13 +25,13 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, DirOp, DirRequest, DirResponse,
-    DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
-    FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
-    OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
-    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
+    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
+    DirOp, DirRequest, DirResponse, DisplayInfo, DisplayMsg, DownloadStart, FileAccept, FileCancel,
+    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA,
+    MAX_FILE_CHUNK_DATA, OwnedVideoFrame, Permissions, PingMsg, PongMsg, PortForwardClose,
+    PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
+    SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
+    TrustGrant, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
     decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
     is_valid_switch_uuid,
 };
@@ -387,6 +387,10 @@ pub enum ClientEvent {
     Display(DisplayInfo),
     /// 收到被控端发送的聊天消息（参照 RustDesk 文字聊天）
     Chat(String),
+    /// 远端鼠标光标位置与可见性（虚拟桌面绝对坐标，参照 RustDesk CursorPosition）
+    CursorPosition { x: i32, y: i32, visible: bool },
+    /// 远端鼠标光标形状（按 id 缓存，参照 RustDesk CursorData）
+    CursorData(CursorDataMsg),
     /// 被控端返回的系统快捷动作执行结果
     SystemAction {
         action: SystemActionKind,
@@ -1895,6 +1899,31 @@ fn reader_loop(
                             }
                         } else {
                             log::warn!("忽略未授权或重复的切回控制端请求");
+                        }
+                    }
+                    FrameKind::CursorPosition => {
+                        if let Ok(msg) = decode_json::<CursorPositionMsg>(&payload) {
+                            if tx
+                                .send(ClientEvent::CursorPosition {
+                                    x: msg.x,
+                                    y: msg.y,
+                                    visible: msg.visible,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    FrameKind::CursorData => {
+                        if let Ok(msg) = decode_json::<CursorDataMsg>(&payload) {
+                            if msg.is_valid() {
+                                if tx.send(ClientEvent::CursorData(msg)).is_err() {
+                                    break;
+                                }
+                            } else {
+                                log::debug!("忽略非法远端光标形状: id={:#x}", msg.id);
+                            }
                         }
                     }
                     FrameKind::Chat => {

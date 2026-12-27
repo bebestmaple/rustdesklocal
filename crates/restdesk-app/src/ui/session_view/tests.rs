@@ -1,3 +1,4 @@
+use super::view::remote_cursor_rect;
 use super::*;
 use egui::pos2;
 
@@ -411,4 +412,77 @@ fn 本地目录列表文件夹优先并支持隐藏过滤() {
     assert!(all.iter().any(|e| e.name == ".hidden"));
     assert!(list_local_dir(&base.join("not-exist"), false).is_err());
     let _ = std::fs::remove_dir_all(&base);
+}
+#[test]
+fn 远端光标按视图原点缩放与热点换算() {
+    let frame = fit_rect(canvas(), 1920, 1080);
+    let view = RemoteCanvasView::full(1920, 1080);
+    // 光标位于采集原点 (100,50) 的画面中心，缩放 800/1920，热点 (2,3)
+    let rect = remote_cursor_rect(
+        (100 + 960, 50 + 540, true),
+        (100, 50),
+        &view,
+        (2, 3),
+        (32, 32),
+        frame,
+    )
+    .expect("视图内的可见光标应可绘制");
+    let scale = 800.0 / 1920.0;
+    assert!((rect.width() - 32.0 * scale).abs() < 0.001);
+    assert!((rect.height() - 32.0 * scale).abs() < 0.001);
+    assert!((rect.min.x - (frame.min.x + (960.0 - 2.0) * scale)).abs() < 0.001);
+    assert!((rect.min.y - (frame.min.y + (540.0 - 3.0) * scale)).abs() < 0.001);
+    // 负坐标（左侧副屏）同样按虚拟桌面原点换算
+    let crop_view = RemoteCanvasView {
+        uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(0.5, 1.0)),
+        view_w: 960,
+        view_h: 1080,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    let frame_left = fit_rect(canvas(), 960, 1080);
+    let left = remote_cursor_rect(
+        (-100 + 10, 20, true),
+        (-100, 0),
+        &crop_view,
+        (0, 0),
+        (10, 10),
+        frame_left,
+    )
+    .expect("负坐标视图内光标应可绘制");
+    assert!((left.min.x - (frame_left.min.x + 10.0 * (frame_left.width() / 960.0))).abs() < 0.001);
+    // 视图外、隐藏或尺寸为 0 均不绘制
+    assert!(
+        remote_cursor_rect(
+            (100 + 1920, 50, true),
+            (100, 50),
+            &view,
+            (0, 0),
+            (8, 8),
+            frame
+        )
+        .is_none()
+    );
+    assert!(
+        remote_cursor_rect((100, 50, false), (100, 50), &view, (0, 0), (8, 8), frame).is_none()
+    );
+    assert!(remote_cursor_rect((100, 50, true), (100, 50), &view, (0, 0), (0, 8), frame).is_none());
+    let zero_view = RemoteCanvasView {
+        uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        view_w: 0,
+        view_h: 0,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    assert!(
+        remote_cursor_rect(
+            (100, 50, true),
+            (100, 50),
+            &zero_view,
+            (0, 0),
+            (8, 8),
+            frame
+        )
+        .is_none()
+    );
 }
