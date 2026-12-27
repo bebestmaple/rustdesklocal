@@ -257,7 +257,7 @@ fn whoami_name() -> String {
     std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string())
 }
 
-/// 安装并启动后台服务：把当前配置写入共享配置（本机作用域 DPAPI），注册自动启动服务。
+/// 安装并启动后台服务：把当前配置写入共享配置（敏感字段由同目录 `config.key` 跨平台加密），注册自动启动服务。
 pub fn install_service(exe: &Path, source_config: Option<&Path>) -> Result<(), String> {
     let dir = config::service_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建服务数据目录失败: {e}"))?;

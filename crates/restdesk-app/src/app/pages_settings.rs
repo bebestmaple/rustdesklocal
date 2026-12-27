@@ -13,7 +13,7 @@ impl RustDeskLocalApp {
                     ui.label(RichText::new("服务与画质").strong().size(15.0));
                     theme::help_icon(
                         ui,
-                        "一次性密码为 6/8/10 位数字，使用后自动轮换；永久密码为 6-64 个字符，使用 Windows DPAPI 加密保存。优先加密：双方支持时启用 ChaCha20-Poly1305；一方强制、另一方关闭时拒绝连接。控制端口需重启后生效。",
+                        "一次性密码为 6/8/10 位数字，使用后自动轮换；永久密码为 6-64 个字符，使用本机密钥加密保存。优先加密：双方支持时启用 ChaCha20-Poly1305；一方强制、另一方关闭时拒绝连接。控制端口需重启后生效。",
                     );
                 });
                 ui.add_space(6.0);
@@ -277,7 +277,7 @@ impl RustDeskLocalApp {
                     ui.label(RichText::new("安全与访问控制").strong().size(15.0));
                     theme::help_icon(
                         ui,
-                        "一次性密码在成功建立会话后自动轮换；永久密码以 DPAPI 密文保存。IP 规则支持 IPv4/IPv6 单地址、CIDR 网段与 IPv4 通配符（如 192.168.1.*），黑名单优先于白名单。",
+                        "一次性密码在成功建立会话后自动轮换；永久密码以本机密钥加密保存。IP 规则支持 IPv4/IPv6 单地址、CIDR 网段与 IPv4 通配符（如 192.168.1.*），黑名单优先于白名单。",
                     );
                 });
                 ui.add_space(6.0);
@@ -569,28 +569,45 @@ impl RustDeskLocalApp {
                             }
                         }
                     }
-                    if ui.button("一键放行（需管理员权限）").clicked() {
-                        match system_integration::apply_firewall_rules(self.cfg.discovery_port, self.cfg.control_port) {
-                            Ok(()) => {
-                                self.settings_message = Some(("已添加 Windows 防火墙入站放行规则".to_string(), false));
-                                self.push_toast("防火墙规则已添加", false);
-                            }
-                            Err(e) => {
-                                self.settings_message = Some((format!("一键放行失败：{e}"), true));
-                                self.push_toast("防火墙放行失败（请以管理员身份运行 RustDeskLocal）", true);
-                            }
-                        }
-                    }
                 });
                 ui.add_space(4.0);
-                for cmd in firewall_commands(self.cfg.discovery_port, self.cfg.control_port) {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&cmd).monospace().size(12.0)));
-                        if ui.small_button("复制").clicked() {
-                            self.copy_text(&cmd, "命令已复制到剪贴板");
+                egui::CollapsingHeader::new("防火墙规则")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("一键放行（需管理员权限）").clicked() {
+                                match system_integration::apply_firewall_rules(
+                                    self.cfg.discovery_port,
+                                    self.cfg.control_port,
+                                ) {
+                                    Ok(()) => {
+                                        self.settings_message = Some((
+                                            "已添加 Windows 防火墙入站放行规则".to_string(),
+                                            false,
+                                        ));
+                                        self.push_toast("防火墙规则已添加", false);
+                                    }
+                                    Err(e) => {
+                                        self.settings_message =
+                                            Some((format!("一键放行失败：{e}"), true));
+                                        self.push_toast(
+                                            "防火墙放行失败（请以管理员身份运行 RustDeskLocal）",
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        for cmd in firewall_commands(self.cfg.discovery_port, self.cfg.control_port) {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&cmd).monospace().size(12.0)));
+                                if ui.small_button("复制").clicked() {
+                                    self.copy_text(&cmd, "命令已复制到剪贴板");
+                                }
+                            });
                         }
                     });
-                }
             });
         });
     }

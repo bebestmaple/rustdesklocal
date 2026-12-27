@@ -16,7 +16,9 @@ use restdesk_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::infra::secret::{SecretScope, is_protected, protect_secret_scoped, unprotect_secret};
+use crate::infra::secret::{
+    SecretScope, is_protected, protect_secret, secret_key_path, unprotect_secret,
+};
 
 /// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +52,10 @@ pub struct AppConfig {
     pub discovery_port: u16,
     /// 是否启用局域网自动发现（UDP 广播/查询）；关闭后仍可通过输入 IP 直接连接
     pub discovery_enabled: bool,
-    /// 永久访问密码（内存中保存明文，落盘时由 `fixed_password_protected` 经 DPAPI 加密保存）
+    /// 永久访问密码（内存中保存明文，落盘时由 `fixed_password_protected` 经 ChaCha20-Poly1305 加密保存）
     #[serde(skip_serializing)]
     pub fixed_password: String,
-    /// DPAPI 保护后的永久密码（仅用于落盘，加载时解密到 `fixed_password`）
+    /// 加密保护后的永久密码（仅用于落盘，加载时解密到 `fixed_password`）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fixed_password_protected: String,
     /// 一次性密码长度（6/8/10，参照 RustDesk）
@@ -109,19 +111,19 @@ pub struct AppConfig {
     /// 传入会话（本机被控）期间保持本机屏幕常亮（参照 RustDesk）
     #[serde(default = "default_true")]
     pub keep_awake_incoming: bool,
-    /// 双重认证（2FA）Base32 密钥（内存明文，落盘经 DPAPI 加密）
+    /// 双重认证（2FA）Base32 密钥（内存明文，落盘经跨平台 AEAD 加密）
     #[serde(skip_serializing)]
     pub totp_secret: String,
-    /// DPAPI 保护后的双重认证密钥（仅用于落盘）
+    /// 加密保护后的双重认证密钥（仅用于落盘）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub totp_secret_protected: String,
     /// 本机作为被控端时已记住的受信任设备（仅保存令牌摘要）
     #[serde(default)]
     pub trusted_clients: Vec<TrustedClient>,
-    /// 本机作为主控端时按被控端设备码保存的受信任设备令牌（内存明文，落盘经 DPAPI 加密）
+    /// 本机作为主控端时按被控端设备码保存的受信任设备令牌（内存明文，落盘经跨平台 AEAD 加密）
     #[serde(skip_serializing)]
     pub trust_tokens: HashMap<String, TrustGrant>,
-    /// DPAPI 保护后的受信任设备令牌表（仅用于落盘）
+    /// 加密保护后的受信任设备令牌表（仅用于落盘）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trust_tokens_protected: String,
     /// 启动时自动检查更新（参照 RustDesk 的自动更新）
@@ -258,24 +260,25 @@ pub fn effective_service_recording_dir(value: &str) -> PathBuf {
 impl AppConfig {
     /// 从文件加载配置；文件不存在或内容损坏时返回默认配置。
     ///
-    /// 同时兼容当前用户作用域（`dpapi:`）与本机作用域（`dpapim:`）密文。
+    /// 自动识别跨平台 `aeadv1:` 密文，并只读兼容旧版 `dpapi:` / `dpapim:` 密文。
     pub fn load(path: &Path) -> Self {
         Self::load_scoped(path, SecretScope::User)
     }
 
-    /// 按指定作用域从文件加载配置（读取时自动识别密文作用域）。
+    /// 按指定作用域从文件加载配置（读取时自动识别密文格式与来源）。
     pub fn load_scoped(path: &Path, _scope: SecretScope) -> Self {
+        let key_path = secret_key_path(path);
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
                 Ok(mut cfg) => {
                     // 优先解密受保护字段；旧版明文 `fixed_password` 仍可读取并在下次保存时迁移为密文
                     if !cfg.fixed_password_protected.is_empty() {
                         if is_protected(&cfg.fixed_password_protected) {
-                            match unprotect_secret(&cfg.fixed_password_protected) {
+                            match unprotect_secret(&cfg.fixed_password_protected, &key_path) {
                                 Some(p) => cfg.fixed_password = p,
                                 None => {
                                     log::warn!(
-                                        "配置文件 {} 中的永久密码无法解密（可能复制自其他 Windows 账户），已清空",
+                                        "配置文件 {} 中的永久密码无法解密（密钥文件缺失、损坏或配置来自其他设备），已清空",
                                         path.display()
                                     );
                                     cfg.fixed_password.clear();
@@ -289,7 +292,7 @@ impl AppConfig {
                     }
                     if !cfg.totp_secret_protected.is_empty() {
                         if is_protected(&cfg.totp_secret_protected) {
-                            match unprotect_secret(&cfg.totp_secret_protected) {
+                            match unprotect_secret(&cfg.totp_secret_protected, &key_path) {
                                 Some(s) => cfg.totp_secret = s,
                                 None => {
                                     log::warn!("配置文件中的双重认证密钥无法解密，已清空");
@@ -304,7 +307,7 @@ impl AppConfig {
                     }
                     if !cfg.trust_tokens_protected.is_empty() {
                         if is_protected(&cfg.trust_tokens_protected) {
-                            match unprotect_secret(&cfg.trust_tokens_protected) {
+                            match unprotect_secret(&cfg.trust_tokens_protected, &key_path) {
                                 Some(s) => {
                                     cfg.trust_tokens = serde_json::from_str(&s).unwrap_or_default();
                                 }
@@ -330,34 +333,34 @@ impl AppConfig {
         }
     }
 
-    /// 保存配置（自动创建父目录；永久密码使用当前用户 DPAPI 加密后落盘，不写明文）。
+    /// 保存配置（自动创建父目录；敏感字段使用跨平台 ChaCha20-Poly1305 加密后落盘，不写明文）。
     #[cfg(test)]
     pub fn save(&self, path: &Path) -> io::Result<()> {
         self.save_scoped(path, SecretScope::User)
     }
 
-    /// 按指定作用域保存配置（后台服务共享配置使用本机作用域，SYSTEM 与桌面端均可解密）。
-    pub fn save_scoped(&self, path: &Path, scope: SecretScope) -> io::Result<()> {
+    /// 按指定作用域保存配置（后台服务共享配置与用户配置使用同名密钥文件保护）。
+    pub fn save_scoped(&self, path: &Path, _scope: SecretScope) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let key_path = secret_key_path(path);
         let mut disk = self.clone();
         disk.fixed_password_protected = if self.fixed_password.is_empty() {
             String::new()
         } else {
-            protect_secret_scoped(&self.fixed_password, scope)
+            protect_secret(&self.fixed_password, &key_path)?
         };
         disk.totp_secret_protected = if self.totp_secret.is_empty() {
             String::new()
         } else {
-            protect_secret_scoped(&self.totp_secret, scope)
+            protect_secret(&self.totp_secret, &key_path)?
         };
         disk.trust_tokens_protected = if self.trust_tokens.is_empty() {
             String::new()
         } else {
-            serde_json::to_string(&self.trust_tokens)
-                .map(|s| protect_secret_scoped(&s, scope))
-                .unwrap_or_default()
+            let json = serde_json::to_string(&self.trust_tokens).map_err(io::Error::other)?;
+            protect_secret(&json, &key_path)?
         };
         let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
         fs::write(path, text)
@@ -487,14 +490,18 @@ impl AppConfig {
     /// 按指定作用域加载并初始化配置。
     pub fn load_or_init_scoped(path: &Path, seed: &str, scope: SecretScope) -> Self {
         let existed = path.exists();
-        // 旧版配置文件曾以明文字段 `fixed_password` 保存，加载后需强制重写为密文格式
-        let had_legacy_plaintext = existed
-            && fs::read_to_string(path)
-                .map(|t| t.contains("\"fixed_password\""))
-                .unwrap_or(false);
+        let raw = existed
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
+            .unwrap_or_default();
+        // 旧版明文 `fixed_password` 或旧版受保护编码在加载后强制重写为跨平台密文
+        let needs_secret_migration = raw.contains("\"fixed_password\"")
+            || raw.contains("\"dpapi:")
+            || raw.contains("\"dpapim:")
+            || raw.contains("\"plain:");
         let mut cfg = Self::load(path);
         let changed = cfg.sanitize(seed);
-        if changed || !existed || had_legacy_plaintext {
+        if changed || !existed || needs_secret_migration {
             if let Err(e) = cfg.save_scoped(path, scope) {
                 log::warn!("保存配置 {} 失败: {e}", path.display());
             }
@@ -694,8 +701,32 @@ mod tests {
         let disk = fs::read_to_string(&path).unwrap();
         assert!(!disk.contains("legacy123"));
         assert!(disk.contains("fixed_password_protected"));
+        assert!(disk.contains("aeadv1:"));
         assert_eq!(AppConfig::load(&path).fixed_password, "legacy123");
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(secret_key_path(&path));
+
+        // 旧版 plain: 编码（legacy123 的十六进制）在下次加载初始化时迁移为跨平台密文
+        let legacy_protected = temp_path("legacy-protected");
+        fs::write(
+            &legacy_protected,
+            r#"{"device_id":"123456789","fixed_password_protected":"plain:6c6567616379313233","fps":15,"quality":70}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AppConfig::load(&legacy_protected).fixed_password,
+            "legacy123"
+        );
+        let _ = AppConfig::load_or_init(&legacy_protected, "seed");
+        let disk = fs::read_to_string(&legacy_protected).unwrap();
+        assert!(disk.contains("aeadv1:"));
+        assert!(!disk.contains("plain:"));
+        assert_eq!(
+            AppConfig::load(&legacy_protected).fixed_password,
+            "legacy123"
+        );
+        let _ = fs::remove_file(&legacy_protected);
+        let _ = fs::remove_file(secret_key_path(&legacy_protected));
     }
 
     #[test]
@@ -957,8 +988,9 @@ mod tests {
     }
 
     #[test]
-    fn 本机作用域配置保存密文并可跨作用域读取() {
+    fn 共享配置保存跨平台密文并可读取() {
         let path = temp_path("machine-scope");
+        let key_path = secret_key_path(&path);
         let mut cfg = AppConfig::default();
         cfg.device_id = "123456789".into();
         cfg.fixed_password = "ServicePass-123".into();
@@ -966,10 +998,12 @@ mod tests {
         cfg.save_scoped(&path, SecretScope::Machine).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("ServicePass-123"));
-        assert!(raw.contains("dpapim:"), "共享配置应使用本机作用域密文");
+        assert!(raw.contains("aeadv1:"), "新配置应使用跨平台密文");
+        assert!(key_path.exists(), "保存密文时应生成同名密钥文件");
         let loaded = AppConfig::load_scoped(&path, SecretScope::Machine);
         assert_eq!(loaded.fixed_password, "ServicePass-123");
         assert_eq!(loaded.totp_secret, cfg.totp_secret);
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&key_path);
     }
 }

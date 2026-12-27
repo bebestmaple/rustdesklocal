@@ -251,14 +251,13 @@ impl RustDeskLocalApp {
                         );
                     });
                     ui.add_space(40.0);
-                    // 右：一次性密码与永久密码
+                    // 右：一次性密码
                     let running = self.host_snapshot.running;
                     let one_time = if running {
                         self.host_snapshot.one_time_password.clone()
                     } else {
                         "------".to_string()
                     };
-                    let permanent = self.host_snapshot.permanent_password.clone();
                     let verification = self.host_snapshot.verification_method;
                     let approval = self.host_snapshot.approval_mode;
                     ui.vertical(|ui| {
@@ -309,26 +308,6 @@ impl RustDeskLocalApp {
                                 }
                             }
                         });
-                        ui.add_space(2.0);
-                        if permanent.is_empty() {
-                            ui.label(theme::muted("永久密码：未设置").small());
-                        } else {
-                            let perm_shown = if self.password_visible {
-                                permanent.clone()
-                            } else {
-                                "●".repeat(permanent.len().clamp(6, 12))
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("永久密码：{perm_shown}"))
-                                        .color(colors::TEXT)
-                                        .size(13.0),
-                                );
-                                if ui.small_button("复制永久密码").clicked() {
-                                    self.copy_text(&permanent, "永久密码已复制到剪贴板");
-                                }
-                            });
-                        }
                         });
                 });
 
