@@ -264,6 +264,20 @@ impl SessionView {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
+    /// 切换某个独立显示器窗口的全屏状态（只影响该子窗口，不影响主窗口）。
+    pub(super) fn toggle_detached_fullscreen(&mut self, ctx: &egui::Context, display_index: u32) {
+        let next = !self.detached_fullscreen.contains(&display_index);
+        if next {
+            self.detached_fullscreen.insert(display_index);
+        } else {
+            self.detached_fullscreen.remove(&display_index);
+        }
+        ctx.send_viewport_cmd_to(
+            Self::detached_viewport_id(display_index),
+            egui::ViewportCommand::Fullscreen(next),
+        );
+    }
+
     /// 把当前修饰键状态同步给远端（只在状态变化时发送，包含 Win 键粘滞状态）。
     pub(super) fn sync_modifiers(&mut self, ctx: &egui::Context) {
         let m = ctx.input(|i| i.modifiers);
@@ -280,11 +294,12 @@ impl SessionView {
     }
 
     /// 画面失去键盘焦点时释放所有按下的键、鼠标按键与修饰键，避免远端“卡键”。
+    ///
+    /// 独立显示器窗口共享同一远端会话，任一窗口失焦时统一释放全部窗口的按下状态，
+    /// 鼠标释放坐标使用各自窗口最后记录的远端坐标。
     pub(super) fn release_all(&mut self) {
-        if self.pressed_keys.is_empty()
-            && self.held_buttons.is_empty()
-            && self.modifiers == ModState::default()
-        {
+        let any_mouse = self.held_buttons.values().any(|set| !set.is_empty());
+        if self.pressed_keys.is_empty() && !any_mouse && self.modifiers == ModState::default() {
             return;
         }
         let keys: Vec<KeyCode> = self.pressed_keys.drain().map(|(_, code)| code).collect();
@@ -300,15 +315,18 @@ impl SessionView {
             self.send_raw(ModState::default().to_event());
         }
         self.modifiers = ModState::default();
-        let (x, y) = self.last_mouse.unwrap_or((0, 0));
-        let buttons: Vec<MouseButton> = self.held_buttons.drain().collect();
-        for button in buttons {
-            self.send_raw(InputEvent::MouseButton {
-                button,
-                pressed: false,
-                x,
-                y,
-            });
+        let held = std::mem::take(&mut self.held_buttons);
+        for (window_key, buttons) in held {
+            let (x, y) = self.last_mouse.get(&window_key).copied().unwrap_or((0, 0));
+            for button in buttons {
+                self.send_raw(InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                    x,
+                    y,
+                });
+            }
         }
+        self.last_mouse.clear();
     }
 }

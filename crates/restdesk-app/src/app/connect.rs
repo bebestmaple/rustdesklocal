@@ -23,6 +23,7 @@ impl RustDeskLocalApp {
                     self.cfg.keyboard_mode,
                     self.cfg.privacy_lock_input,
                     self.cfg.recording_directory(),
+                    self.cfg.displays_as_individual_windows,
                 );
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
@@ -121,6 +122,7 @@ impl RustDeskLocalApp {
                     self.cfg.keyboard_mode,
                     self.cfg.privacy_lock_input,
                     self.cfg.recording_directory(),
+                    self.cfg.displays_as_individual_windows,
                 );
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();

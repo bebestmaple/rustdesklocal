@@ -100,6 +100,9 @@ pub struct AppConfig {
     pub encryption_mode: EncryptionMode,
     /// 远程会话开启隐私屏时默认同时锁定被控端本机键鼠
     pub privacy_lock_input: bool,
+    /// 远程会话中在每个显示器各自的独立窗口显示（参照 RustDesk 的 `displays-as-individual-windows`）
+    #[serde(default)]
+    pub displays_as_individual_windows: bool,
     /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
@@ -165,6 +168,7 @@ impl Default for AppConfig {
             service_recording_dir: String::new(),
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
+            displays_as_individual_windows: false,
             keyboard_mode: KeyboardMode::Translate,
             text_input_mode: true,
             keep_awake_outgoing: true,
@@ -817,6 +821,7 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(cfg.encryption_mode, EncryptionMode::Preferred);
         assert!(!cfg.privacy_lock_input);
+        assert!(!cfg.displays_as_individual_windows);
         assert!(cfg.text_input_mode);
         assert!(cfg.minimize_to_tray);
         assert!(!cfg.start_minimized);

@@ -33,6 +33,7 @@ mod controls;
 mod file_manager;
 mod file_manager_ui;
 mod file_transfer;
+mod individual;
 mod view;
 
 /// 会话界面的操作结果（返回给主应用处理）。
@@ -76,13 +77,29 @@ pub fn fit_rect(canvas: Rect, frame_w: u32, frame_h: u32) -> Rect {
 }
 
 /// 把界面坐标映射到远端屏幕像素坐标；坐标不在画面内（黑边区域）时返回 `None`。
+#[cfg(test)]
 pub fn map_pos_to_remote(
     pos: Pos2,
     img_rect: Rect,
     frame_w: u32,
     frame_h: u32,
 ) -> Option<(i32, i32)> {
-    if frame_w == 0 || frame_h == 0 || img_rect.width() <= 0.0 || img_rect.height() <= 0.0 {
+    map_pos_to_view(pos, img_rect, frame_w, frame_h, 0, 0)
+}
+
+/// 把界面坐标映射到某个显示区域的远端像素坐标，并加上该区域在采集画面中的偏移。
+///
+/// `view_w × view_h` 是该区域在远端虚拟桌面中的像素尺寸（不受传输缩放比例影响），
+/// `offset_x/offset_y` 是该区域左上角在当前采集画面坐标系中的位置（全部显示器合并视图下用于定位单个显示器）。
+pub fn map_pos_to_view(
+    pos: Pos2,
+    img_rect: Rect,
+    view_w: u32,
+    view_h: u32,
+    offset_x: i32,
+    offset_y: i32,
+) -> Option<(i32, i32)> {
+    if view_w == 0 || view_h == 0 || img_rect.width() <= 0.0 || img_rect.height() <= 0.0 {
         return None;
     }
     if !img_rect.contains(pos) {
@@ -90,26 +107,103 @@ pub fn map_pos_to_remote(
     }
     let nx = ((pos.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 0.999_999);
     let ny = ((pos.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 0.999_999);
-    let x = (nx * frame_w as f32).floor() as i32;
-    let y = (ny * frame_h as f32).floor() as i32;
+    let x = (nx * view_w as f32).floor() as i32;
+    let y = (ny * view_h as f32).floor() as i32;
     Some((
-        x.clamp(0, frame_w as i32 - 1),
-        y.clamp(0, frame_h as i32 - 1),
+        offset_x + x.clamp(0, view_w as i32 - 1),
+        offset_y + y.clamp(0, view_h as i32 - 1),
     ))
 }
 
 /// 把任意界面坐标夹紧到远端画面范围内（用于在画面外松开鼠标按键时的释放事件，避免远端“卡键”）。
+#[cfg(test)]
 pub fn clamp_remote_pos(pos: Pos2, img_rect: Rect, frame_w: u32, frame_h: u32) -> (i32, i32) {
-    if frame_w == 0 || frame_h == 0 || img_rect.width() <= 0.0 || img_rect.height() <= 0.0 {
-        return (0, 0);
+    clamp_pos_to_view(pos, img_rect, frame_w, frame_h, 0, 0)
+}
+
+/// 把任意界面坐标夹紧到某个显示区域的远端像素坐标，并加上该区域在采集画面中的偏移。
+pub fn clamp_pos_to_view(
+    pos: Pos2,
+    img_rect: Rect,
+    view_w: u32,
+    view_h: u32,
+    offset_x: i32,
+    offset_y: i32,
+) -> (i32, i32) {
+    if view_w == 0 || view_h == 0 || img_rect.width() <= 0.0 || img_rect.height() <= 0.0 {
+        return (offset_x, offset_y);
     }
     let x = pos.x.clamp(img_rect.min.x, img_rect.max.x);
     let y = pos.y.clamp(img_rect.min.y, img_rect.max.y);
     let nx = ((x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
     let ny = ((y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
-    let rx = ((nx * frame_w as f32).floor() as i32).clamp(0, frame_w as i32 - 1);
-    let ry = ((ny * frame_h as f32).floor() as i32).clamp(0, frame_h as i32 - 1);
-    (rx, ry)
+    let rx = ((nx * view_w as f32).floor() as i32).clamp(0, view_w as i32 - 1);
+    let ry = ((ny * view_h as f32).floor() as i32).clamp(0, view_h as i32 - 1);
+    (offset_x + rx, offset_y + ry)
+}
+
+/// 单个显示器在“全部显示器”合并画面中的裁剪区域（远端像素坐标，相对合并画面左上角）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 画布绘制与输入映射所需的视图参数。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RemoteCanvasView {
+    /// 画面纹理上要显示的区域（归一化 UV）
+    pub uv: Rect,
+    /// 视图在远端屏幕像素坐标系中的宽高
+    pub view_w: u32,
+    pub view_h: u32,
+    /// 视图左上角在当前采集画面坐标系中的偏移
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+impl RemoteCanvasView {
+    fn full(frame_w: u32, frame_h: u32) -> Self {
+        Self {
+            uv: Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            view_w: frame_w.max(1),
+            view_h: frame_h.max(1),
+            offset_x: 0,
+            offset_y: 0,
+        }
+    }
+}
+
+/// 计算指定显示器在合并画面中的裁剪区域；显示器或合并信息缺失、坐标越界时返回 `None`。
+pub fn display_crop_in_merged(displays: &[DisplayInfo], display_index: u32) -> Option<DisplayCrop> {
+    let display = displays.iter().find(|d| d.index == display_index)?;
+    let merged = displays
+        .iter()
+        .find(|d| d.index == restdesk_protocol::ALL_DISPLAYS_INDEX)?;
+    if merged.width == 0 || merged.height == 0 || display.width == 0 || display.height == 0 {
+        return None;
+    }
+    let dx = i64::from(display.origin_x) - i64::from(merged.origin_x);
+    let dy = i64::from(display.origin_y) - i64::from(merged.origin_y);
+    if dx < 0 || dy < 0 || dx >= i64::from(merged.width) || dy >= i64::from(merged.height) {
+        return None;
+    }
+    let x = dx as u32;
+    let y = dy as u32;
+    // 与合并画面求交，避免显示器布局变化期间裁剪区域超出纹理
+    let width = display.width.min(merged.width - x);
+    let height = display.height.min(merged.height - y);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(DisplayCrop {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 /// 把 egui 滚轮增量换算为 Windows `WHEEL_DELTA` 的倍数（一格 = 120）。
@@ -600,8 +694,8 @@ pub struct SessionView {
     last_clip_poll: Instant,
     /// 最近一次收到远端剪贴板的时刻（用于短暂提示）
     clipboard_flash: Option<Instant>,
-    /// 当前在远端处于按下状态的鼠标按键
-    held_buttons: HashSet<MouseButton>,
+    /// 每个会话窗口在远端处于按下状态的鼠标按键（按窗口隔离，避免多窗口互相干扰）
+    held_buttons: HashMap<u64, HashSet<MouseButton>>,
     /// 当前在远端处于按下状态的键盘按键（保证按下与抬起成对发送）
     pressed_keys: HashMap<egui::Key, KeyCode>,
     /// 最近一次同步给远端的修饰键状态
@@ -610,8 +704,10 @@ pub struct SessionView {
     meta_sticky: bool,
     /// 键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     keyboard_mode: KeyboardMode,
-    /// 最近一次发送给远端的鼠标坐标（远端像素）
-    last_mouse: Option<(i32, i32)>,
+    /// 每个会话窗口最近一次发送给远端的鼠标坐标（远端像素）
+    last_mouse: HashMap<u64, (i32, i32)>,
+    /// 当前持有键盘输入的窗口标识（主窗口为 0，独立显示器窗口为显示器序号 + 1）
+    input_owner: Option<u64>,
     /// 是否处于全屏显示
     fullscreen: bool,
     /// 是否请求开启隐私屏（以被控端回发确认的实际状态为准）
@@ -626,6 +722,16 @@ pub struct SessionView {
     displays: Vec<DisplayInfo>,
     /// 当前采集的显示器序号
     current_display: u32,
+    /// 主窗口当前显示内容的显示器序号（独立窗口模式下可为单个显示器或“全部显示器”）
+    main_display: u32,
+    /// 是否启用“在独立窗口中显示每个显示器”（参照 RustDesk）
+    displays_as_individual_windows: bool,
+    /// 已打开的独立显示器窗口（显示器序号）
+    detached_displays: Vec<u32>,
+    /// 处于全屏状态的独立显示器窗口
+    detached_fullscreen: HashSet<u32>,
+    /// 用于在会话销毁时关闭剩余独立窗口
+    egui_ctx: egui::Context,
     /// 当前画质参数
     fps: u8,
     quality: u8,
@@ -706,6 +812,7 @@ impl SessionView {
         keyboard_mode: KeyboardMode,
         privacy_lock_input: bool,
         recording_dir: PathBuf,
+        displays_as_individual_windows: bool,
     ) -> Self {
         let info = session.info().clone();
         let view_camera = session.is_view_camera();
@@ -755,18 +862,24 @@ impl SessionView {
             last_synced_files: None,
             last_clip_poll: Instant::now(),
             clipboard_flash: None,
-            held_buttons: HashSet::new(),
+            held_buttons: HashMap::new(),
             pressed_keys: HashMap::new(),
             modifiers: ModState::default(),
             meta_sticky: false,
             keyboard_mode,
-            last_mouse: None,
+            last_mouse: HashMap::new(),
+            input_owner: None,
             fullscreen: false,
             privacy_requested: false,
             privacy_lock_input,
             privacy_input_locked: false,
             privacy_message: None,
             current_display,
+            main_display: current_display,
+            displays_as_individual_windows,
+            detached_displays: Vec::new(),
+            detached_fullscreen: HashSet::new(),
+            egui_ctx: ctx.clone(),
             displays,
             fps,
             quality,
@@ -1150,7 +1263,7 @@ impl SessionView {
                     // 切换显示器后旧画面尺寸不再适用，等待新显示器的首帧
                     self.texture = None;
                     self.texture_size = (0, 0);
-                    self.last_mouse = None;
+                    self.last_mouse.clear();
                     let label = if self.view_camera {
                         camera_label(&info)
                     } else {

@@ -375,18 +375,30 @@ impl eframe::App for RustDeskLocalApp {
 
         // 处于远程会话中：整屏显示会话视图
         if self.session.is_some() {
+            let mut individual_windows_changed = false;
             let error = self.session.as_mut().and_then(|s| s.take_error());
             if let Some(reason) = error {
                 self.session = None;
                 self.push_toast(format!("远程会话已结束：{reason}"), true);
             } else if let Some(session) = &mut self.session {
-                match session.show(ui) {
+                let action = session.show(ui);
+                let individual = session.displays_as_individual_windows();
+                if individual != self.cfg.displays_as_individual_windows {
+                    self.cfg.displays_as_individual_windows = individual;
+                    individual_windows_changed = true;
+                }
+                match action {
                     SessionAction::None => {}
                     SessionAction::Disconnect => {
                         self.session = None;
                         self.push_toast("已断开远程连接", false);
                     }
                     SessionAction::SwitchSides => self.request_switch_sides(false),
+                }
+            }
+            if individual_windows_changed {
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存独立窗口显示设置失败: {e}");
                 }
             }
             self.show_toast(&ctx);

@@ -31,6 +31,7 @@ impl SessionView {
         // 工具条内的操作先暂存，绘制结束后统一执行，避免同时可变借用多个字段
         let mut quality_changed = false;
         let mut display_changed: Option<u32> = None;
+        let mut individual_changed: Option<bool> = None;
         let mut privacy_change: Option<(bool, bool)> = None;
         let mut toggle_sticky_meta = false;
         let mut pull_one: Option<(u32, u32)> = None;
@@ -72,14 +73,21 @@ impl SessionView {
                     ui.label(RichText::new(enc_text).color(enc_color).small());
                     ui.separator();
 
-                    // 显示器下拉框
+                    // 显示器下拉框（独立窗口模式下主窗口显示自己负责的显示器，其余显示器从下拉框打开）
                     let displays = self.displays.clone();
+                    let selected_display = if self.current_display
+                        == restdesk_protocol::ALL_DISPLAYS_INDEX
+                    {
+                        self.main_display
+                    } else {
+                        self.current_display
+                    };
                     let cur_label = displays
                         .iter()
-                        .find(|d| d.index == self.current_display)
+                        .find(|d| d.index == selected_display)
                         .map(display_label)
-                        .unwrap_or_else(|| format!("显示器 {}", self.current_display + 1));
-                    let mut sel = self.current_display;
+                        .unwrap_or_else(|| format!("显示器 {}", selected_display + 1));
+                    let mut sel = selected_display;
                     egui::ComboBox::from_id_salt("restdesk-display-combo")
                         .selected_text(cur_label)
                         .width(210.0)
@@ -88,8 +96,17 @@ impl SessionView {
                                 ui.selectable_value(&mut sel, d.index, display_label(d));
                             }
                         });
-                    if sel != self.current_display {
+                    if sel != selected_display {
                         display_changed = Some(sel);
+                    }
+                    if self.real_display_count() > 1 {
+                        let mut individual = self.displays_as_individual_windows;
+                        if ui
+                            .checkbox(&mut individual, "在独立窗口中显示每个显示器")
+                            .changed()
+                        {
+                            individual_changed = Some(individual);
+                        }
                     }
 
                     // 画质预设下拉框
@@ -273,7 +290,7 @@ impl SessionView {
                     );
                     if mode_changed {
                         self.release_all();
-                        self.last_mouse = None;
+                        self.last_mouse.clear();
                     }
                     if ui
                         .selectable_label(self.meta_sticky, "Win 键")
@@ -305,7 +322,7 @@ impl SessionView {
                     if ro.changed() {
                         // 切换模式时释放远端可能残留的按键状态，避免卡键
                         self.release_all();
-                        self.last_mouse = None;
+                        self.last_mouse.clear();
                         // 只读模式下不向被控端发送锁定选项（与 RustDesk 一致）
                         self.sync_lock_after_session_end();
                         if self.read_only {
@@ -525,8 +542,11 @@ impl SessionView {
                 "Win 键粘滞已关闭"
             });
         }
+        if let Some(enabled) = individual_changed {
+            self.set_displays_as_individual_windows(enabled);
+        }
         if let Some(index) = display_changed {
-            self.request_display(index);
+            self.select_display(ui.ctx(), index);
         }
         if quality_changed {
             self.apply_quality();
@@ -551,193 +571,19 @@ impl SessionView {
         }
 
         // ---------- 中央远程画面 ----------
-        let tex_id = self.texture.as_ref().map(|t| t.id());
-        let (fw, fh) = self.texture_size;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(colors::CANVAS))
             .show(ui, |ui| {
-                let avail = ui.available_size();
-                let (response, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
-                let canvas_rect = response.rect;
-                painter.rect_filled(canvas_rect, 0.0, colors::CANVAS);
-
-                let Some(tex_id) = tex_id else {
-                    painter.text(
-                        canvas_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "正在等待远程画面…",
-                        egui::FontId::proportional(18.0),
-                        colors::MUTED,
+                let view = self.main_canvas_view();
+                ui.push_id(("restdesk-remote-canvas", 0u64), |ui| {
+                    self.show_remote_canvas_contents(
+                        ui,
+                        0,
+                        Some(view),
+                        None,
+                        Some("正在等待远程画面…"),
                     );
-                    return;
-                };
-                let img_rect = fit_rect(canvas_rect, fw, fh);
-                painter.image(
-                    tex_id,
-                    img_rect,
-                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-
-                // 点击画面后获取键盘焦点（有焦点才转发键盘事件）
-                if response.clicked() || response.is_pointer_button_down_on() {
-                    response.request_focus();
-                }
-                let has_focus = response.has_focus();
-
-                // 鼠标移动
-                let hover = response
-                    .hover_pos()
-                    .or_else(|| response.interact_pointer_pos());
-                if let Some(pos) = hover {
-                    if let Some((rx, ry)) = map_pos_to_remote(pos, img_rect, fw, fh) {
-                        if self.last_mouse != Some((rx, ry)) {
-                            self.last_mouse = Some((rx, ry));
-                            self.send(InputEvent::MouseMove { x: rx, y: ry });
-                        }
-                    }
-                }
-
-                // 鼠标按键 / 滚轮 / 键盘 / 文本事件
-                let (events, mods) = ui.ctx().input(|i| (i.events.clone(), i.modifiers));
-                let text_passthrough = self.keyboard_mode == KeyboardMode::Translate
-                    && !mods.ctrl
-                    && !mods.alt
-                    && !self.meta_sticky;
-                for event in events {
-                    match event {
-                        egui::Event::PointerButton {
-                            pos,
-                            button,
-                            pressed,
-                            ..
-                        } => {
-                            let Some(mb) = map_pointer_button(button) else {
-                                continue;
-                            };
-                            if pressed {
-                                if let Some((rx, ry)) = map_pos_to_remote(pos, img_rect, fw, fh) {
-                                    self.held_buttons.insert(mb);
-                                    self.last_mouse = Some((rx, ry));
-                                    self.send(InputEvent::MouseButton {
-                                        button: mb,
-                                        pressed: true,
-                                        x: rx,
-                                        y: ry,
-                                    });
-                                }
-                            } else if self.held_buttons.remove(&mb) {
-                                // 抬起：即使指针已移出画面也必须在远端释放按键，坐标夹紧到画面边缘
-                                let (rx, ry) = clamp_remote_pos(pos, img_rect, fw, fh);
-                                self.last_mouse = Some((rx, ry));
-                                self.send(InputEvent::MouseButton {
-                                    button: mb,
-                                    pressed: false,
-                                    x: rx,
-                                    y: ry,
-                                });
-                            }
-                        }
-                        egui::Event::MouseWheel { unit, delta, .. } => {
-                            if response.hovered() || has_focus {
-                                let d = wheel_to_delta(unit, delta.y);
-                                if d != 0 {
-                                    let pos = self.last_mouse.or_else(|| {
-                                        response
-                                            .hover_pos()
-                                            .and_then(|p| map_pos_to_remote(p, img_rect, fw, fh))
-                                    });
-                                    if let Some((rx, ry)) = pos {
-                                        self.send(InputEvent::MouseWheel {
-                                            delta: d,
-                                            x: rx,
-                                            y: ry,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        egui::Event::Text(text) => {
-                            // Unicode / 输入法文本直传：绕开主控端键盘布局与输入法，直接注入字符
-                            if has_focus
-                                && self.keyboard_mode == KeyboardMode::Translate
-                                && !text.is_empty()
-                                && !mods.ctrl
-                                && !mods.alt
-                                && !self.meta_sticky
-                            {
-                                self.send(InputEvent::Text { text });
-                            }
-                        }
-                        egui::Event::Key {
-                            key,
-                            pressed,
-                            repeat,
-                            ..
-                        } => {
-                            // F11 由主控端本地处理（切换全屏），不转发到远端
-                            if key == egui::Key::F11 && pressed && !repeat {
-                                self.toggle_fullscreen(ui.ctx());
-                                continue;
-                            }
-                            // 全屏时 Esc 退出全屏，不转发到远端
-                            if key == egui::Key::Escape && pressed && self.fullscreen && !repeat {
-                                self.toggle_fullscreen(ui.ctx());
-                                continue;
-                            }
-                            if !has_focus || repeat {
-                                continue;
-                            }
-                            if pressed {
-                                // 文本直传开启且未按 Ctrl/Alt 时，可打印字符交给 Event::Text，避免重复输入
-                                if text_passthrough && is_text_input_key(key) {
-                                    continue;
-                                }
-                                if let Some(code) = map_key(key) {
-                                    self.pressed_keys.insert(key, code);
-                                    self.send(InputEvent::Key {
-                                        code,
-                                        pressed: true,
-                                        mode: self.keyboard_mode,
-                                    });
-                                }
-                            } else if let Some(code) = self.pressed_keys.remove(&key) {
-                                self.send(InputEvent::Key {
-                                    code,
-                                    pressed: false,
-                                    mode: self.keyboard_mode,
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                // 修饰键同步；焦点不在画面时释放全部按键，避免远端“卡键”
-                if has_focus {
-                    self.sync_modifiers(ui.ctx());
-                } else {
-                    self.release_all();
-                }
-
-                if has_focus {
-                    let hint = if self.read_only {
-                        "只读模式：仅观看画面，不发送键鼠输入 · F11 全屏".to_string()
-                    } else {
-                        format!(
-                            "已接管键鼠 · 键盘模式: {} · Win 键: {} · F11 全屏",
-                            self.keyboard_mode.zh_name(),
-                            if self.meta_sticky { "粘滞" } else { "关" }
-                        )
-                    };
-                    painter.text(
-                        Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 12.0),
-                        egui::Align2::CENTER_BOTTOM,
-                        hint,
-                        egui::FontId::proportional(12.0),
-                        Color32::from_rgba_unmultiplied(148, 163, 184, 150),
-                    );
-                }
+                });
             });
 
         // 独立远程文件管理器窗口（打开时显示在远程画面之上）
@@ -782,7 +628,263 @@ impl SessionView {
                 });
         }
 
+        // 独立显示器窗口（在主窗口之后绘制，各自裁剪显示对应显示器画面）
+        self.show_detached_windows(ui.ctx());
+
         action
+    }
+
+    /// 绘制远程画面画布并处理鼠标、滚轮、键盘与文本输入。
+    ///
+    /// `window_key` 区分主窗口与各独立显示器窗口（0 为主窗口）；`view` 为 `None` 时
+    /// 表示被控端画面尚未切换就绪，仅显示空白等待；`detached_display` 用于让 F11/Esc
+    /// 只切换所属独立窗口的全屏状态。
+    pub(super) fn show_remote_canvas_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        window_key: u64,
+        view: Option<super::RemoteCanvasView>,
+        detached_display: Option<u32>,
+        waiting_text: Option<&str>,
+    ) {
+        let avail = ui.available_size();
+        let (response, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
+        let canvas_rect = response.rect;
+        painter.rect_filled(canvas_rect, 0.0, colors::CANVAS);
+
+        let tex_id = view.and_then(|_| self.texture.as_ref().map(|t| t.id()));
+        let (Some(view), Some(tex_id)) = (view, tex_id) else {
+            if let Some(text) = waiting_text {
+                painter.text(
+                    canvas_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(18.0),
+                    colors::MUTED,
+                );
+            }
+            return;
+        };
+
+        let img_rect = fit_rect(canvas_rect, view.view_w, view.view_h);
+        painter.image(tex_id, img_rect, view.uv, Color32::WHITE);
+
+        // 点击画面后获取键盘焦点（有焦点才转发键盘事件）
+        if response.clicked() || response.is_pointer_button_down_on() {
+            response.request_focus();
+        }
+        let has_focus = response.has_focus();
+        // 多窗口共享同一远端会话：焦点切换到另一个窗口前先释放旧窗口按下的键鼠
+        if has_focus {
+            if self.input_owner != Some(window_key) {
+                self.release_all();
+                self.input_owner = Some(window_key);
+            }
+        } else if self.input_owner == Some(window_key) {
+            self.release_all();
+            self.input_owner = None;
+        }
+        let is_fullscreen =
+            detached_display.map_or(self.fullscreen, |d| self.detached_fullscreen.contains(&d));
+        let toggle_fullscreen_here = |this: &mut Self, ctx: &egui::Context| {
+            if let Some(display_index) = detached_display {
+                this.toggle_detached_fullscreen(ctx, display_index);
+            } else {
+                this.toggle_fullscreen(ctx);
+            }
+        };
+
+        // 鼠标移动
+        let hover = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = hover {
+            if let Some((rx, ry)) = map_pos_to_view(
+                pos,
+                img_rect,
+                view.view_w,
+                view.view_h,
+                view.offset_x,
+                view.offset_y,
+            ) {
+                if self.last_mouse.get(&window_key).copied() != Some((rx, ry)) {
+                    self.last_mouse.insert(window_key, (rx, ry));
+                    self.send(InputEvent::MouseMove { x: rx, y: ry });
+                }
+            }
+        }
+
+        // 鼠标按键 / 滚轮 / 键盘 / 文本事件
+        let (events, mods) = ui.ctx().input(|i| (i.events.clone(), i.modifiers));
+        let text_passthrough = self.keyboard_mode == KeyboardMode::Translate
+            && !mods.ctrl
+            && !mods.alt
+            && !self.meta_sticky;
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let Some(mb) = map_pointer_button(button) else {
+                        continue;
+                    };
+                    if pressed {
+                        if let Some((rx, ry)) = map_pos_to_view(
+                            pos,
+                            img_rect,
+                            view.view_w,
+                            view.view_h,
+                            view.offset_x,
+                            view.offset_y,
+                        ) {
+                            self.held_buttons.entry(window_key).or_default().insert(mb);
+                            self.last_mouse.insert(window_key, (rx, ry));
+                            self.send(InputEvent::MouseButton {
+                                button: mb,
+                                pressed: true,
+                                x: rx,
+                                y: ry,
+                            });
+                        }
+                    } else {
+                        let was_held = self
+                            .held_buttons
+                            .get_mut(&window_key)
+                            .is_some_and(|set| set.remove(&mb));
+                        if was_held {
+                            // 抬起：即使指针已移出画面也必须在远端释放按键，坐标夹紧到画面边缘
+                            let (rx, ry) = clamp_pos_to_view(
+                                pos,
+                                img_rect,
+                                view.view_w,
+                                view.view_h,
+                                view.offset_x,
+                                view.offset_y,
+                            );
+                            self.last_mouse.insert(window_key, (rx, ry));
+                            self.send(InputEvent::MouseButton {
+                                button: mb,
+                                pressed: false,
+                                x: rx,
+                                y: ry,
+                            });
+                        }
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    if response.hovered() || has_focus {
+                        let d = wheel_to_delta(unit, delta.y);
+                        if d != 0 {
+                            let pos = self.last_mouse.get(&window_key).copied().or_else(|| {
+                                response.hover_pos().and_then(|p| {
+                                    map_pos_to_view(
+                                        p,
+                                        img_rect,
+                                        view.view_w,
+                                        view.view_h,
+                                        view.offset_x,
+                                        view.offset_y,
+                                    )
+                                })
+                            });
+                            if let Some((rx, ry)) = pos {
+                                self.send(InputEvent::MouseWheel {
+                                    delta: d,
+                                    x: rx,
+                                    y: ry,
+                                });
+                            }
+                        }
+                    }
+                }
+                egui::Event::Text(text) => {
+                    // Unicode / 输入法文本直传：绕开主控端键盘布局与输入法，直接注入字符
+                    if has_focus
+                        && self.keyboard_mode == KeyboardMode::Translate
+                        && !text.is_empty()
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !self.meta_sticky
+                    {
+                        self.send(InputEvent::Text { text });
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    ..
+                } => {
+                    // F11 由主控端本地处理（切换所属窗口全屏），不转发到远端
+                    if key == egui::Key::F11 && pressed && !repeat {
+                        toggle_fullscreen_here(self, ui.ctx());
+                        continue;
+                    }
+                    // 全屏时 Esc 退出全屏，不转发到远端
+                    if key == egui::Key::Escape && pressed && is_fullscreen && !repeat {
+                        toggle_fullscreen_here(self, ui.ctx());
+                        continue;
+                    }
+                    if !has_focus || repeat {
+                        continue;
+                    }
+                    if pressed {
+                        // 文本直传开启且未按 Ctrl/Alt 时，可打印字符交给 Event::Text，避免重复输入
+                        if text_passthrough && is_text_input_key(key) {
+                            continue;
+                        }
+                        if let Some(code) = map_key(key) {
+                            self.pressed_keys.insert(key, code);
+                            self.send(InputEvent::Key {
+                                code,
+                                pressed: true,
+                                mode: self.keyboard_mode,
+                            });
+                        }
+                    } else if let Some(code) = self.pressed_keys.remove(&key) {
+                        self.send(InputEvent::Key {
+                            code,
+                            pressed: false,
+                            mode: self.keyboard_mode,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 修饰键同步；焦点不在画面时释放全部按键，避免远端“卡键”
+        if has_focus {
+            self.sync_modifiers(ui.ctx());
+        } else if self.input_owner == Some(window_key) || self.input_owner.is_none() {
+            self.release_all();
+            if self.input_owner == Some(window_key) {
+                self.input_owner = None;
+            }
+        }
+
+        // 仅在主窗口画面底部显示简短状态提示
+        if detached_display.is_none() && has_focus {
+            let hint = if self.read_only {
+                "只读模式：仅观看画面，不发送键鼠输入 · F11 全屏".to_string()
+            } else {
+                format!(
+                    "已接管键鼠 · 键盘模式: {} · Win 键: {} · F11 全屏",
+                    self.keyboard_mode.zh_name(),
+                    if self.meta_sticky { "粘滞" } else { "关" }
+                )
+            };
+            painter.text(
+                Pos2::new(canvas_rect.center().x, canvas_rect.max.y - 12.0),
+                egui::Align2::CENTER_BOTTOM,
+                hint,
+                egui::FontId::proportional(12.0),
+                Color32::from_rgba_unmultiplied(148, 163, 184, 150),
+            );
+        }
     }
 
     /// 查看摄像头会话界面（参照 RustDesk View Camera）：仅显示画面、摄像头切换、录制与截图。

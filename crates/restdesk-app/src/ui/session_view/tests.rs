@@ -98,6 +98,104 @@ fn 画质预设匹配与回退() {
 }
 
 #[test]
+fn 合并画面裁剪区域按虚拟桌面原点计算() {
+    let d0 = DisplayInfo {
+        index: 0,
+        name: "左屏".into(),
+        width: 1920,
+        height: 1080,
+        origin_x: -1920,
+        origin_y: 0,
+        primary: false,
+    };
+    let d1 = DisplayInfo {
+        index: 1,
+        name: "右屏".into(),
+        width: 2560,
+        height: 1440,
+        origin_x: 0,
+        origin_y: 0,
+        primary: true,
+    };
+    let mut merged = restdesk_protocol::merged_display_info(&[d0.clone(), d1.clone()]).unwrap();
+    let mut displays = vec![d0, d1, merged.clone()];
+    assert_eq!(
+        display_crop_in_merged(&displays, 0),
+        Some(DisplayCrop {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        })
+    );
+    assert_eq!(
+        display_crop_in_merged(&displays, 1),
+        Some(DisplayCrop {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        })
+    );
+    assert_eq!(display_crop_in_merged(&displays, 9), None);
+    // 合并信息缺失或裁剪区域越界时返回 None
+    assert_eq!(display_crop_in_merged(&displays[..2], 0), None);
+    merged.width = 3000;
+    displays[2] = merged;
+    assert_eq!(
+        display_crop_in_merged(&displays, 1),
+        Some(DisplayCrop {
+            x: 1920,
+            y: 0,
+            width: 1080,
+            height: 1440,
+        })
+    );
+    displays[2].width = 0;
+    assert_eq!(display_crop_in_merged(&displays, 0), None);
+}
+
+#[test]
+fn 带偏移坐标映射用于独立显示器窗口输入() {
+    let view_w = 2560;
+    let view_h = 1440;
+    let img = fit_rect(canvas(), view_w, view_h);
+    assert!((img.width() - 800.0).abs() < 0.01);
+    assert!((img.height() - 450.0).abs() < 0.01);
+    assert_eq!(
+        map_pos_to_view(pos2(img.min.x, img.min.y), img, view_w, view_h, 1920, 0),
+        Some((1920, 0))
+    );
+    assert_eq!(
+        map_pos_to_view(
+            pos2(img.max.x - 0.01, img.max.y - 0.01),
+            img,
+            view_w,
+            view_h,
+            1920,
+            0
+        ),
+        Some((1920 + 2559, 1439))
+    );
+    assert_eq!(
+        map_pos_to_view(img.center(), img, view_w, view_h, 1920, 0),
+        Some((1920 + 1280, 720))
+    );
+    assert_eq!(
+        map_pos_to_view(pos2(10.0, 10.0), img, view_w, view_h, 1920, 0),
+        None
+    );
+    assert_eq!(
+        clamp_pos_to_view(pos2(-500.0, 9999.0), img, view_w, view_h, 1920, 0),
+        (1920, 1439)
+    );
+    assert_eq!(
+        clamp_pos_to_view(img.center(), img, 0, 0, 1920, 30),
+        (1920, 30)
+    );
+}
+
+#[test]
 fn 显示器标签包含尺寸与主屏标记() {
     let mut d = DisplayInfo {
         index: 0,
