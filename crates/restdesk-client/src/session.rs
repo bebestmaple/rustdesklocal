@@ -17,9 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use restdesk_platform::audio_codec::VoiceCaptureHandle;
 use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
+use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
-use restdesk_protocol::filename::{sanitize_file_name, unique_path};
+use restdesk_protocol::filename::{sanitize_file_name, sanitize_relative_path, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 
 use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
@@ -35,7 +36,7 @@ use restdesk_protocol::message::{
     decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
     is_valid_switch_uuid,
 };
-use restdesk_transport::Conn;
+use restdesk_transport::{Conn, write_clipboard_payload};
 
 use crate::port_forward::PortForwardClient;
 
@@ -326,6 +327,8 @@ enum DownloadEvent {
         name: String,
         size: u64,
         offset: u64,
+        relative_path: String,
+        is_dir: bool,
         reason: Option<String>,
     },
     Chunk(Vec<u8>),
@@ -342,6 +345,8 @@ struct FileJob {
     size: u64,
     relative_path: String,
     is_dir: bool,
+    /// 是否为本次发送的顶层条目（顶层目录/文件才进入被控端剪贴板）
+    top_level: bool,
     fingerprint: String,
     /// 上传目标目录（空串表示被控端默认接收目录）
     dest_dir: String,
@@ -792,7 +797,16 @@ impl ClientSession {
             text: text.to_string(),
         };
         let payload = encode_json(&msg).map_err(|e| e.to_string())?;
-        write_locked(&self.writer, FrameKind::Clipboard, &payload).map_err(|e| e.to_string())
+        let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_clipboard_payload(
+            &mut writer,
+            FrameKind::Clipboard,
+            &payload,
+            ClipboardChunkKind::Text,
+            id,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// 发送剪贴板富文本（HTML / RTF / 纯文本回退 / SVG / Excel XML）到被控端。
@@ -818,7 +832,16 @@ impl ClientSession {
             return Err("富文本内容为空".to_string());
         }
         let payload = encode_json(&msg).map_err(|e| e.to_string())?;
-        write_locked(&self.writer, FrameKind::ClipboardRich, &payload).map_err(|e| e.to_string())
+        let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_clipboard_payload(
+            &mut writer,
+            FrameKind::ClipboardRich,
+            &payload,
+            ClipboardChunkKind::Rich,
+            id,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// 发送剪贴板图片（PNG）到被控端。
@@ -975,6 +998,21 @@ impl ClientSession {
         save_dir: &Path,
         to_clipboard: bool,
     ) -> Result<u32, String> {
+        self.pull_remote_file_with_local_path(batch, index, path, save_dir, to_clipboard, None)
+    }
+
+    /// 与 [`Self::pull_remote_file`] 相同，但可指定保存目录下的相对目标路径（用于保留目录结构
+    /// 以及桌面端对顶层重名条目的统一避让映射）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn pull_remote_file_with_local_path(
+        &self,
+        batch: u32,
+        index: u32,
+        path: Option<String>,
+        save_dir: &Path,
+        to_clipboard: bool,
+        local_relative: Option<&Path>,
+    ) -> Result<u32, String> {
         if batch == 0 && path.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
             return Err("缺少远端文件路径".to_string());
         }
@@ -1001,11 +1039,21 @@ impl ClientSession {
         let waiters = Arc::clone(&self.download_waiters);
         let cancelled = Arc::clone(&self.cancelled);
         let save_dir = save_dir.to_path_buf();
+        let local_relative = local_relative.map(Path::to_path_buf);
         let spawned = thread::Builder::new()
             .name(format!("restdesk-client-download-{id}"))
             .spawn(move || {
                 download_loop(
-                    writer, tx, waiters, stop, cancelled, id, req, ev_rx, save_dir,
+                    writer,
+                    tx,
+                    waiters,
+                    stop,
+                    cancelled,
+                    id,
+                    req,
+                    ev_rx,
+                    save_dir,
+                    local_relative,
                 );
             });
         if let Err(e) = spawned {
@@ -1352,6 +1400,7 @@ fn expand_send_path(
             size: 0,
             relative_path: relative_path.to_string(),
             is_dir: true,
+            top_level: depth == 0,
             fingerprint: String::new(),
             dest_dir: String::new(),
         });
@@ -1379,6 +1428,7 @@ fn expand_send_path(
             size: meta.len(),
             relative_path: relative_path.to_string(),
             is_dir: false,
+            top_level: depth == 0,
             fingerprint: file_fingerprint(path, meta.len()),
             dest_dir: String::new(),
         });
@@ -1475,7 +1525,7 @@ fn send_one_file(
         id: job.id,
         name: job.name.clone(),
         size: job.size,
-        to_clipboard: to_clipboard && !job.is_dir,
+        to_clipboard: to_clipboard && job.top_level,
         relative_path: job.relative_path.clone(),
         is_dir: job.is_dir,
         fingerprint: job.fingerprint.clone(),
@@ -1639,6 +1689,7 @@ fn download_loop(
     mut req: FilePullRequest,
     rx: Receiver<DownloadEvent>,
     save_dir: PathBuf,
+    local_relative: Option<PathBuf>,
 ) {
     let mut display_name = req
         .path
@@ -1648,12 +1699,22 @@ fn download_loop(
         .unwrap_or_else(|| format!("文件-{id}"));
     let mut transferred = 0u64;
     let mut total = 0u64;
+    let mut part_for_cleanup: Option<PathBuf> = None;
     let result: Result<(PathBuf, u64), (u64, String)> = (|| {
-        // 1. 若保存目录已有同名的 .part，按已有长度请求续传
+        // 1. 解析本地映射目标（若调用方指定了保存目录下的相对路径）
+        // 映射由调用方统一规划（如桌面端对同批顶层名称做冲突避让），这里直接采用，
+        // 不再因目录条目并发创建父目录而二次改名。
+        let mapped_target: Option<PathBuf> = local_relative
+            .as_ref()
+            .and_then(|p| sanitize_relative_path(&p.to_string_lossy()))
+            .map(|rel| save_dir.join(rel));
+        // 若保存目录已有同名的 .part，按已有长度请求续传
         let clean_guess =
             sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
-        let final_guess = unique_path(&save_dir, &clean_guess);
-        let mut guess_part = final_guess.as_os_str().to_os_string();
+        let probe_target = mapped_target
+            .clone()
+            .unwrap_or_else(|| unique_path(&save_dir, &clean_guess));
+        let mut guess_part = probe_target.into_os_string();
         guess_part.push(".part");
         let guess_part = PathBuf::from(guess_part);
         req.offset = fs::metadata(&guess_part).map(|m| m.len()).unwrap_or(0);
@@ -1662,14 +1723,17 @@ fn download_loop(
             .map_err(|e| (0, format!("发送下载请求失败: {e}")))?;
 
         // 2. 等待 DownloadStart
-        let (name, size, offset) = match rx.recv_timeout(FILE_ACCEPT_TIMEOUT) {
+        let (name, size, offset, relative_path, is_dir) = match rx.recv_timeout(FILE_ACCEPT_TIMEOUT)
+        {
             Ok(DownloadEvent::Start {
                 ok: true,
                 name,
                 size,
                 offset,
+                relative_path,
+                is_dir,
                 ..
-            }) => (name, size, offset),
+            }) => (name, size, offset, relative_path, is_dir),
             Ok(DownloadEvent::Start {
                 ok: false, reason, ..
             }) => {
@@ -1692,13 +1756,62 @@ fn download_loop(
         if !name.is_empty() {
             display_name = name.clone();
         }
+
+        // 2.1 目录条目：在本地重建目录即可，无需接收数据块
+        if is_dir {
+            fs::create_dir_all(&save_dir).map_err(|e| (0, format!("创建保存目录失败: {e}")))?;
+            let desired_rel = local_relative
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(relative_path).filter(|s| !s.trim().is_empty()))
+                .and_then(|s| sanitize_relative_path(&s))
+                .or_else(|| sanitize_file_name(&display_name).map(PathBuf::from));
+            let target = if let Some(mapped) = mapped_target {
+                mapped
+            } else if let Some(rel) = desired_rel {
+                save_dir.join(rel)
+            } else {
+                save_dir.join(format!("dir-{id}"))
+            };
+            fs::create_dir_all(&target).map_err(|e| (0, format!("创建本地目录失败: {e}")))?;
+            let shown = target
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| display_name.clone());
+            let _ = tx.send(ClientEvent::FileTransfer(
+                FileTransferUpdate::download_success(id, shown, 0, target.clone()),
+            ));
+            return Ok((target, 0));
+        }
+
         total = size;
-        fs::create_dir_all(&save_dir).map_err(|e| (0, format!("创建保存目录失败: {e}")))?;
-        let clean = sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
-        let final_path = unique_path(&save_dir, &clean);
+        let final_path = if let Some(mapped) = mapped_target {
+            mapped
+        } else if let Some(rel) = sanitize_relative_path(&relative_path) {
+            let desired = save_dir.join(rel);
+            if desired.exists() {
+                match (
+                    desired.parent(),
+                    desired.file_name().and_then(|s| s.to_str()),
+                ) {
+                    (Some(parent), Some(name)) => unique_path(parent, name),
+                    _ => desired,
+                }
+            } else {
+                desired
+            }
+        } else {
+            let clean =
+                sanitize_file_name(&display_name).unwrap_or_else(|| format!("file-{id}.bin"));
+            unique_path(&save_dir, &clean)
+        };
+        fs::create_dir_all(final_path.parent().unwrap_or(&save_dir))
+            .map_err(|e| (0, format!("创建保存目录失败: {e}")))?;
         let mut part_os = final_path.as_os_str().to_os_string();
         part_os.push(".part");
         let part_path = PathBuf::from(part_os);
+        part_for_cleanup = Some(part_path.clone());
 
         // 3. 打开（或续写）本地 .part 文件
         let local_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
@@ -1815,15 +1928,10 @@ fn download_loop(
             ));
         }
         Err((done, err)) => {
-            // 删除未完成的 .part（取消/失败均清理，避免残留）
-            if let Some(clean) = sanitize_file_name(&display_name) {
-                // 可能因唯一命名避让过，这里只清理本次对应的 guess/final 临时文件无法完全确定，
-                // 因此保留 .part 仅在失败原因不是取消时由下次续传复用；取消时按约定清理。
-                if err == "已取消" {
-                    let guess = unique_path(&save_dir, &clean);
-                    let mut p = guess.into_os_string();
-                    p.push(".part");
-                    let _ = fs::remove_file(PathBuf::from(p));
+            // 取消时清理本次写入的 .part 临时文件；其他失败保留 .part 供下次续传
+            if err == "已取消" {
+                if let Some(part) = part_for_cleanup {
+                    let _ = fs::remove_file(part);
                 }
             }
             let _ = tx.send(ClientEvent::FileTransfer(
@@ -1860,6 +1968,7 @@ fn reader_loop(
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
+    let mut clipboard_chunks = ClipboardChunkReassembler::new();
     while !stop.load(Ordering::Relaxed) {
         match conn.read_frame() {
             Ok((kind, payload)) => {
@@ -2024,6 +2133,28 @@ fn reader_loop(
                             }
                         }
                     }
+                    FrameKind::ClipboardChunk => match clipboard_chunks.accept(&payload) {
+                        Ok(Some((ClipboardChunkKind::Text, data))) => {
+                            if let Ok(msg) = decode_json::<ClipboardMsg>(&data) {
+                                let _ = tx.send(ClientEvent::Clipboard(msg.text));
+                            }
+                        }
+                        Ok(Some((ClipboardChunkKind::Rich, data))) => {
+                            if let Ok(msg) = decode_json::<ClipboardRichMsg>(&data) {
+                                if !msg.is_empty() {
+                                    let _ = tx.send(ClientEvent::ClipboardRich {
+                                        html: msg.html,
+                                        rtf: msg.rtf,
+                                        text: msg.text,
+                                        svg: msg.svg,
+                                        excel_xml: msg.excel_xml,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => log::debug!("丢弃非法剪贴板分块: {e}"),
+                    },
                     FrameKind::ClipboardRemoteFiles => {
                         if let Ok(msg) = decode_json::<RemoteClipboardFiles>(&payload) {
                             let _ = tx.send(ClientEvent::RemoteClipboardFiles {
@@ -2133,6 +2264,8 @@ fn reader_loop(
                                     name: msg.name,
                                     size: msg.size,
                                     offset: msg.offset,
+                                    relative_path: msg.relative_path,
+                                    is_dir: msg.is_dir,
                                     reason: msg.reason,
                                 },
                             );

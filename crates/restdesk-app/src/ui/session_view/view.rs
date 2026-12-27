@@ -471,7 +471,7 @@ impl SessionView {
                                 .small(),
                         );
                         for (i, f) in rc.files.iter().take(20).enumerate() {
-                            if f.name.ends_with('/') || f.name.ends_with('\\') {
+                            if f.is_dir {
                                 ui.label(theme::muted(format!("{}（目录）", f.name)).small());
                             } else {
                                 ui.label(

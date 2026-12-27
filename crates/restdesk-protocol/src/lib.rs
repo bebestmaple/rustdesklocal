@@ -5,6 +5,7 @@
 //! 避免在多个 crate 中重复实现。
 
 pub mod auth;
+pub mod clipboard;
 pub mod crypto;
 pub mod device;
 pub mod filename;
@@ -15,6 +16,12 @@ pub mod netaddr;
 pub mod netfilter;
 pub mod totp;
 
+pub use clipboard::{
+    CLIPBOARD_CHUNK_HEADER_LEN, CLIPBOARD_SINGLE_FRAME_THRESHOLD, ClipboardChunk,
+    ClipboardChunkKind, ClipboardChunkReassembler, ClipboardTransfer, MAX_CLIPBOARD_CHUNK_DATA,
+    MAX_CLIPBOARD_CHUNKS, MAX_CLIPBOARD_TOTAL_BYTES, decode_clipboard_chunk,
+    encode_clipboard_chunks, encode_clipboard_transfer,
+};
 pub use crypto::{
     EncryptionMismatch, EncryptionMode, SESSION_KEY_LEN, SESSION_KEYS_LEN, derive_session_keys,
     negotiate_encryption,

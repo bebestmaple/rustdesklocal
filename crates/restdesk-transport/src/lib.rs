@@ -8,7 +8,7 @@ pub mod conn;
 pub mod discovery;
 
 pub use cipher::FrameCipher;
-pub use conn::{Conn, read_frame_from, write_frame_to};
+pub use conn::{Conn, read_frame_from, write_clipboard_payload, write_frame_to};
 pub use discovery::{
     Announce, DeviceBook, DeviceEntry, DiscoveryConfig, DiscoveryHandle, DiscoveryPacket,
     broadcast_addrs, local_ipv4_addresses, start_discovery,

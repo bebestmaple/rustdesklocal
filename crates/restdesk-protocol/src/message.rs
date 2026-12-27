@@ -1412,9 +1412,12 @@ pub struct FileCancel {
 /// 被控端剪贴板文件列表中的一项。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteFileEntry {
-    /// 相对名称（目录内文件使用 `/` 分隔）
+    /// 相对名称（目录内条目使用 `/` 分隔，不带末尾斜杠）
     pub name: String,
     pub size: u64,
+    /// 是否为目录条目（用于保留空目录与目录级剪贴板结构）
+    #[serde(default)]
+    pub is_dir: bool,
 }
 
 /// 服务端 -> 客户端：被控端剪贴板中出现文件列表（主控端可拉取同步）。
@@ -1460,6 +1463,12 @@ pub struct DownloadStart {
     /// 被控端实际采用的起始偏移（断点续传位置）
     #[serde(default)]
     pub offset: u64,
+    /// 远端剪贴板批次中的相对路径（用于在主控端保留目录结构）；按路径下载时为空
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relative_path: String,
+    /// 本次下载条目是否为目录（目录条目只创建本地目录，没有数据块）
+    #[serde(default)]
+    pub is_dir: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -2146,10 +2155,17 @@ mod tests {
                 RemoteFileEntry {
                     name: "a.txt".into(),
                     size: 10,
+                    is_dir: false,
+                },
+                RemoteFileEntry {
+                    name: "dir".into(),
+                    size: 0,
+                    is_dir: true,
                 },
                 RemoteFileEntry {
                     name: "dir/b.bin".into(),
                     size: 20,
+                    is_dir: false,
                 },
             ],
         };
@@ -2159,6 +2175,8 @@ mod tests {
         );
         let legacy: RemoteClipboardFiles = decode_json(br#"{"files":[]}"#).unwrap();
         assert_eq!(legacy.batch, 0);
+        let legacy_entry: RemoteFileEntry = decode_json(br#"{"name":"a.txt","size":1}"#).unwrap();
+        assert!(!legacy_entry.is_dir, "旧格式条目默认不是目录");
 
         let pull = FilePullRequest {
             id: 11,
@@ -2184,24 +2202,50 @@ mod tests {
             name: "dir/b.bin".into(),
             size: 2048,
             offset: 512,
+            relative_path: "folder/dir/b.bin".into(),
+            is_dir: false,
             reason: None,
         };
         let json = String::from_utf8(encode_json(&start).unwrap()).unwrap();
         assert!(!json.contains("reason"));
+        assert!(json.contains("\"relative_path\":\"folder/dir/b.bin\""));
         assert_eq!(
             decode_json::<DownloadStart>(json.as_bytes()).unwrap(),
             start
         );
+        let dir_start = DownloadStart {
+            id: 12,
+            ok: true,
+            name: "empty".into(),
+            size: 0,
+            offset: 0,
+            relative_path: "folder/empty".into(),
+            is_dir: true,
+            reason: None,
+        };
+        assert_eq!(
+            decode_json::<DownloadStart>(&encode_json(&dir_start).unwrap()).unwrap(),
+            dir_start
+        );
+        // 旧格式缺少相对路径与目录标记时按普通文件、无相对路径处理
+        let legacy_start: DownloadStart =
+            decode_json(br#"{"id":1,"ok":true,"name":"a.txt"}"#).unwrap();
+        assert!(legacy_start.relative_path.is_empty());
+        assert!(!legacy_start.is_dir);
         let failed = DownloadStart {
             id: 11,
             ok: false,
             name: String::new(),
             size: 0,
             offset: 0,
+            relative_path: String::new(),
+            is_dir: false,
             reason: Some("文件不存在".into()),
         };
+        let failed_json = String::from_utf8(encode_json(&failed).unwrap()).unwrap();
+        assert!(!failed_json.contains("relative_path"));
         assert_eq!(
-            decode_json::<DownloadStart>(&encode_json(&failed).unwrap()).unwrap(),
+            decode_json::<DownloadStart>(failed_json.as_bytes()).unwrap(),
             failed
         );
     }

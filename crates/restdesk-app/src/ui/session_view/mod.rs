@@ -776,8 +776,12 @@ pub struct SessionView {
     remote_clipboard: Option<RemoteClipboardState>,
     /// 正在下载并准备写入本机剪贴板的传输编号
     pending_clipboard_dl: HashSet<u32>,
-    /// 已完成等待写入本机剪贴板的本地路径
+    /// 正在下载的传输编号对应的顶层根路径（用于完成后只把顶层条目写入本机剪贴板）
+    pending_clipboard_roots: HashMap<u32, PathBuf>,
+    /// 已完成等待写入本机剪贴板的顶层路径
     pending_clipboard_paths: Vec<PathBuf>,
+    /// 本次批量下载中任一子项失败的顶层路径
+    pending_clipboard_failed: HashSet<PathBuf>,
     /// 是否展开“下载远端文件”面板
     download_panel: bool,
     /// “下载远端文件”输入的远端绝对路径
@@ -938,7 +942,9 @@ impl SessionView {
             quality_panel: false,
             remote_clipboard: None,
             pending_clipboard_dl: HashSet::new(),
+            pending_clipboard_roots: HashMap::new(),
             pending_clipboard_paths: Vec::new(),
+            pending_clipboard_failed: HashSet::new(),
             download_panel: false,
             download_path: String::new(),
             transfers: Vec::new(),
@@ -1426,26 +1432,40 @@ impl SessionView {
                         && update.direction == TransferDirection::Download
                         && self.pending_clipboard_dl.remove(&update.id)
                     {
-                        if update.ok {
-                            if let Some(p) = &update.local_path {
-                                self.pending_clipboard_paths.push(p.clone());
+                        let root = self
+                            .pending_clipboard_roots
+                            .remove(&update.id)
+                            .or_else(|| update.local_path.clone());
+                        if let Some(root) = root {
+                            if update.ok {
+                                if !self.pending_clipboard_paths.contains(&root) {
+                                    self.pending_clipboard_paths.push(root);
+                                }
+                            } else {
+                                self.pending_clipboard_failed.insert(root);
                             }
                         }
-                        if self.pending_clipboard_dl.is_empty()
-                            && !self.pending_clipboard_paths.is_empty()
-                        {
-                            let paths = std::mem::take(&mut self.pending_clipboard_paths);
-                            if self.local_clipboard.set_files(&paths) {
-                                self.record_clipboard_seq();
-                                self.last_synced_files = Some(files_signature(&paths));
-                                self.last_synced_clip = None;
-                                self.last_synced_image = None;
-                                self.last_synced_rich = None;
+                        if self.pending_clipboard_dl.is_empty() {
+                            let failed_roots = std::mem::take(&mut self.pending_clipboard_failed);
+                            let mut paths = std::mem::take(&mut self.pending_clipboard_paths);
+                            let total = paths.len();
+                            paths.retain(|p| !failed_roots.contains(p) && p.exists());
+                            if !paths.is_empty() {
+                                if self.local_clipboard.set_files(&paths) {
+                                    self.record_clipboard_seq();
+                                    self.last_synced_files = Some(files_signature(&paths));
+                                    self.last_synced_clip = None;
+                                    self.last_synced_image = None;
+                                    self.last_synced_rich = None;
+                                }
+                                self.set_notice(format!(
+                                    "已从远端剪贴板保存并写入本机剪贴板 {} 个条目（共下载 {} 项）",
+                                    paths.len(),
+                                    total
+                                ));
+                            } else {
+                                self.set_notice("远端剪贴板下载完成，但没有可写入本机剪贴板的条目");
                             }
-                            self.set_notice(format!(
-                                "已从远端剪贴板保存 {} 个文件到本机并写入剪贴板",
-                                paths.len()
-                            ));
                         }
                     }
                     let now_row = Instant::now();

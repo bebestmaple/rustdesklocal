@@ -114,6 +114,8 @@ pub enum FrameKind {
     CursorPosition = 42,
     /// 服务端 -> 客户端：远端鼠标光标形状（按 id 缓存，参照 RustDesk CursorData）
     CursorData = 43,
+    /// 双向：大剪贴板文本/富文本分块（二进制：id+seq+total+kind+数据块）
+    ClipboardChunk = 44,
 }
 
 impl FrameKind {
@@ -163,6 +165,7 @@ impl FrameKind {
             41 => Some(Self::VoiceCallResponse),
             42 => Some(Self::CursorPosition),
             43 => Some(Self::CursorData),
+            44 => Some(Self::ClipboardChunk),
             _ => None,
         }
     }
@@ -354,11 +357,12 @@ mod tests {
             FrameKind::VoiceCallResponse,
             FrameKind::CursorPosition,
             FrameKind::CursorData,
+            FrameKind::ClipboardChunk,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(44), None);
+        assert_eq!(FrameKind::from_u8(45), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

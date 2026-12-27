@@ -27,6 +27,7 @@ use restdesk_platform::{
     ScreenSource,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex};
+use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
@@ -43,7 +44,7 @@ use restdesk_protocol::message::{
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
-use restdesk_transport::Conn;
+use restdesk_transport::{Conn, write_clipboard_payload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -158,22 +159,30 @@ struct ScreenSlot {
     magnifier: bool,
 }
 
+/// 远端剪贴板批次中的单个条目（保留相对路径与目录标记，用于主控端还原目录结构）。
+#[derive(Debug, Clone)]
+struct RemoteBatchEntry {
+    path: PathBuf,
+    relative_name: String,
+    is_dir: bool,
+}
+
 /// 远端剪贴板文件批次表（按批次号保存可供下载的本地绝对路径）。
 #[derive(Default)]
 struct RemoteBatches {
     next_batch: u32,
-    batches: HashMap<u32, Vec<PathBuf>>,
+    batches: HashMap<u32, Vec<RemoteBatchEntry>>,
 }
 
 impl RemoteBatches {
     /// 登记一批远端剪贴板文件，返回新批次号。
-    fn register(&mut self, paths: Vec<PathBuf>) -> u32 {
+    fn register(&mut self, entries: Vec<RemoteBatchEntry>) -> u32 {
         self.next_batch = self.next_batch.wrapping_add(1);
         if self.next_batch == 0 {
             self.next_batch = 1;
         }
         let batch = self.next_batch;
-        self.batches.insert(batch, paths);
+        self.batches.insert(batch, entries);
         while self.batches.len() > MAX_REMOTE_BATCHES {
             if let Some(oldest) = self.batches.keys().min().copied() {
                 self.batches.remove(&oldest);
@@ -981,6 +990,8 @@ pub fn handle_connection(
     let mut port_forward: HashMap<u32, TcpStream> = HashMap::new();
     // 主控端下发的“会话结束后锁定”选项（参照 RustDesk lock-after-session-end）
     let mut lock_after_session_end = false;
+    // 主控端分块发送的大剪贴板文本/富文本重组状态
+    let mut clipboard_chunks = ClipboardChunkReassembler::new();
 
     loop {
         match conn.read_frame() {
@@ -1057,48 +1068,69 @@ pub fn handle_connection(
                 FrameKind::Clipboard => {
                     if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
                         log::debug!("剪贴板权限未开启，忽略文本同步");
+                        clipboard_chunks.reset();
                     } else if let Ok(msg) = decode_json::<ClipboardMsg>(&payload) {
-                        // 写入本机剪贴板，并记录为“最近同步内容”，防止剪贴板线程再回发给主控端
-                        let ok = lock_clip(&clipboard).set_text(&msg.text);
-                        if ok {
-                            *lock_mutex(&last_clip) = Some(msg.text);
-                            *lock_mutex(&last_rich) = None;
-                            *lock_mutex(&last_image) = None;
-                            *lock_mutex(&last_files_sig) = None;
-                            lock_mutex(&remote_batches).clear();
-                        }
+                        apply_remote_clipboard_text(
+                            &clipboard,
+                            msg.text,
+                            &last_clip,
+                            &last_rich,
+                            &last_image,
+                            &last_files_sig,
+                            &remote_batches,
+                        );
                     }
                 }
                 FrameKind::ClipboardRich => {
                     if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
                         log::debug!("剪贴板权限未开启，忽略富文本同步");
+                        clipboard_chunks.reset();
                     } else if let Ok(msg) = decode_json::<ClipboardRichMsg>(&payload) {
-                        if msg.is_empty() {
-                            continue;
-                        }
-                        let ok = lock_clip(&clipboard).set_rich_ext(
-                            msg.html.as_deref(),
-                            msg.rtf.as_deref(),
-                            msg.text.as_deref(),
-                            msg.svg.as_deref(),
-                            msg.excel_xml.as_deref(),
+                        apply_remote_clipboard_rich(
+                            &clipboard,
+                            msg,
+                            &last_clip,
+                            &last_rich,
+                            &last_image,
+                            &last_files_sig,
+                            &remote_batches,
                         );
-                        if ok {
-                            *lock_mutex(&last_rich) =
-                                rich_hash(&msg.html, &msg.rtf, &msg.text, &msg.svg, &msg.excel_xml);
-                            *lock_mutex(&last_clip) = msg.text.clone();
-                            *lock_mutex(&last_image) = None;
-                            *lock_mutex(&last_files_sig) = None;
-                            lock_mutex(&remote_batches).clear();
-                            log::debug!(
-                                "已写入主控端同步的富文本剪贴板（HTML={} RTF={} SVG={} Excel={}）",
-                                msg.html.is_some(),
-                                msg.rtf.is_some(),
-                                msg.svg.is_some(),
-                                msg.excel_xml.is_some()
-                            );
-                        } else {
-                            log::warn!("写入富文本剪贴板失败");
+                    }
+                }
+                FrameKind::ClipboardChunk => {
+                    if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
+                        log::debug!("剪贴板权限未开启，忽略分块剪贴板同步");
+                        clipboard_chunks.reset();
+                    } else {
+                        match clipboard_chunks.accept(&payload) {
+                            Ok(Some((ClipboardChunkKind::Text, data))) => {
+                                if let Ok(msg) = decode_json::<ClipboardMsg>(&data) {
+                                    apply_remote_clipboard_text(
+                                        &clipboard,
+                                        msg.text,
+                                        &last_clip,
+                                        &last_rich,
+                                        &last_image,
+                                        &last_files_sig,
+                                        &remote_batches,
+                                    );
+                                }
+                            }
+                            Ok(Some((ClipboardChunkKind::Rich, data))) => {
+                                if let Ok(msg) = decode_json::<ClipboardRichMsg>(&data) {
+                                    apply_remote_clipboard_rich(
+                                        &clipboard,
+                                        msg,
+                                        &last_clip,
+                                        &last_rich,
+                                        &last_image,
+                                        &last_files_sig,
+                                        &remote_batches,
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => log::debug!("丢弃非法剪贴板分块: {e}"),
                         }
                     }
                 }
@@ -1831,7 +1863,8 @@ pub fn handle_connection(
     );
 }
 
-/// 响应主控端的远端文件下载请求：校验后发 `DownloadStart` 并派生下载线程。
+/// 响应主控端的远端文件/目录（剪贴板批次）下载请求：校验后发 `DownloadStart`，
+/// 普通文件再派生下载线程；目录条目直接由主控端在本地创建空目录，不发送数据块。
 fn handle_file_pull(
     req: FilePullRequest,
     remote_batches: &Mutex<RemoteBatches>,
@@ -1839,7 +1872,7 @@ fn handle_file_pull(
     stop: &Arc<AtomicBool>,
     cancelled_downloads: &Arc<Mutex<HashSet<u32>>>,
 ) {
-    let resolved: Result<PathBuf, String> = if req.batch > 0 {
+    let resolved: Result<RemoteBatchEntry, String> = if req.batch > 0 {
         let batches = lock_mutex(remote_batches);
         batches
             .batches
@@ -1848,40 +1881,75 @@ fn handle_file_pull(
             .cloned()
             .ok_or_else(|| "远端剪贴板文件批次已失效".to_string())
     } else if let Some(p) = req.path.as_ref().filter(|p| !p.trim().is_empty()) {
-        Ok(PathBuf::from(p))
+        Ok(RemoteBatchEntry {
+            path: PathBuf::from(p),
+            relative_name: String::new(),
+            is_dir: false,
+        })
     } else {
         Err("缺少下载路径".to_string())
     };
 
-    let (path, meta) = match resolved {
-        Ok(path) => match fs::metadata(&path) {
-            Ok(m) if m.is_file() => (path, m),
-            Ok(_) => {
-                send_download_fail(writer, req.id, "目标不是普通文件");
-                return;
-            }
-            Err(e) => {
-                send_download_fail(writer, req.id, &format!("无法读取远端文件: {e}"));
-                return;
-            }
-        },
+    let entry = match resolved {
+        Ok(entry) => entry,
         Err(reason) => {
             send_download_fail(writer, req.id, &reason);
             return;
         }
     };
-    let size = meta.len();
-    let offset = req.offset.min(size);
-    let name = path
+    let meta = match fs::metadata(&entry.path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            send_download_fail(writer, req.id, &format!("无法读取远端文件: {e}"));
+            return;
+        }
+    };
+    let name = entry
+        .path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "download.bin".to_string());
+    if entry.is_dir {
+        // 仅剪贴板批次中的目录条目允许按目录创建；按路径下载仍要求普通文件
+        if req.batch == 0 {
+            send_download_fail(writer, req.id, "目标不是普通文件");
+            return;
+        }
+        if !meta.is_dir() {
+            send_download_fail(writer, req.id, "目标不是目录");
+            return;
+        }
+        let start = DownloadStart {
+            id: req.id,
+            ok: true,
+            name,
+            size: 0,
+            offset: 0,
+            relative_path: entry.relative_name,
+            is_dir: true,
+            reason: None,
+        };
+        if let Ok(bytes) = encode_json(&start) {
+            if let Err(e) = write_locked(writer, FrameKind::DownloadStart, &bytes) {
+                log::debug!("发送目录 DownloadStart 失败: {e}");
+            }
+        }
+        return;
+    }
+    if !meta.is_file() {
+        send_download_fail(writer, req.id, "目标不是普通文件");
+        return;
+    }
+    let size = meta.len();
+    let offset = req.offset.min(size);
     let start = DownloadStart {
         id: req.id,
         ok: true,
         name,
         size,
         offset,
+        relative_path: entry.relative_name,
+        is_dir: false,
         reason: None,
     };
     match encode_json(&start) {
@@ -1894,6 +1962,7 @@ fn handle_file_pull(
         Err(_) => return,
     }
     let id = req.id;
+    let path = entry.path;
     let thread_writer = Arc::clone(writer);
     let stop = Arc::clone(stop);
     let cancelled = Arc::clone(cancelled_downloads);
@@ -1916,6 +1985,8 @@ fn send_download_fail(writer: &Mutex<Conn>, id: u32, reason: &str) {
         name: String::new(),
         size: 0,
         offset: 0,
+        relative_path: String::new(),
+        is_dir: false,
         reason: Some(reason.to_string()),
     };
     if let Ok(bytes) = encode_json(&msg) {
@@ -2122,6 +2193,18 @@ fn write_locked(writer: &Mutex<Conn>, kind: FrameKind, payload: &[u8]) -> io::Re
     w.write_frame(kind, payload)
 }
 
+/// 写入一次剪贴板负载：小负载单帧，大负载在同一个写锁内连续写出分块。
+fn write_clipboard_locked(
+    writer: &Mutex<Conn>,
+    single_kind: FrameKind,
+    payload: &[u8],
+    chunk_kind: ClipboardChunkKind,
+    id: u32,
+) -> io::Result<()> {
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    write_clipboard_payload(&mut w, single_kind, payload, chunk_kind, id)
+}
+
 fn lock_clip(c: &Mutex<Box<dyn ClipboardAccess>>) -> MutexGuard<'_, Box<dyn ClipboardAccess>> {
     c.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2197,9 +2280,18 @@ fn png_dimensions(png: &[u8]) -> (u32, u32) {
     }
 }
 
-/// 递归收集被控端剪贴板文件：返回 `(相对路径名, 绝对路径, 大小)` 列表。
-fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
-    fn walk(dir: &Path, rel: &Path, out: &mut Vec<(String, PathBuf, u64)>) {
+/// 递归收集剪贴板文件/目录条目（保留目录结构与空目录）。
+#[derive(Debug, Clone)]
+struct CollectedRemoteEntry {
+    name: String,
+    path: PathBuf,
+    size: u64,
+    is_dir: bool,
+}
+
+/// 递归收集被控端剪贴板文件与目录（目录条目排在子项之前，名称使用 `/` 分隔）。
+fn collect_remote_files(paths: &[PathBuf]) -> Vec<CollectedRemoteEntry> {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<CollectedRemoteEntry>) {
         if out.len() >= MAX_REMOTE_FILES {
             return;
         }
@@ -2215,11 +2307,24 @@ fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
+            let rel_str = rel_child.to_string_lossy().replace('\\', "/");
             if meta.is_dir() {
-                walk(&path, &rel_child, out);
+                out.push(CollectedRemoteEntry {
+                    name: rel_str,
+                    path: path.clone(),
+                    size: 0,
+                    is_dir: true,
+                });
+                if out.len() < MAX_REMOTE_FILES {
+                    walk(&path, &rel_child, out);
+                }
             } else if meta.is_file() {
-                let rel_str = rel_child.to_string_lossy().replace('\\', "/");
-                out.push((rel_str, path, meta.len()));
+                out.push(CollectedRemoteEntry {
+                    name: rel_str,
+                    path,
+                    size: meta.len(),
+                    is_dir: false,
+                });
             }
         }
     }
@@ -2235,9 +2340,22 @@ fn collect_remote_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
         if meta.is_dir() {
-            walk(p, Path::new(&name), &mut out);
+            out.push(CollectedRemoteEntry {
+                name: name.clone(),
+                path: p.clone(),
+                size: 0,
+                is_dir: true,
+            });
+            if out.len() < MAX_REMOTE_FILES {
+                walk(p, Path::new(&name), &mut out);
+            }
         } else if meta.is_file() {
-            out.push((name.replace('\\', "/"), p.clone(), meta.len()));
+            out.push(CollectedRemoteEntry {
+                name: name.replace('\\', "/"),
+                path: p.clone(),
+                size: meta.len(),
+                is_dir: false,
+            });
         }
     }
     out
@@ -2598,6 +2716,65 @@ fn stream_loop(
 
 /// 剪贴板同步线程：轮询本机剪贴板，按“文件 > 图片 > 文本”优先推送变化。
 #[allow(clippy::too_many_arguments)]
+/// 把主控端同步来的纯文本写入本机剪贴板，并登记防回环状态。
+fn apply_remote_clipboard_text(
+    clipboard: &Mutex<Box<dyn ClipboardAccess>>,
+    text: String,
+    last_clip: &Mutex<Option<String>>,
+    last_rich: &Mutex<Option<u64>>,
+    last_image: &Mutex<Option<u64>>,
+    last_files_sig: &Mutex<Option<u64>>,
+    remote_batches: &Mutex<RemoteBatches>,
+) {
+    let ok = lock_clip(clipboard).set_text(&text);
+    if ok {
+        *lock_mutex(last_clip) = Some(text);
+        *lock_mutex(last_rich) = None;
+        *lock_mutex(last_image) = None;
+        *lock_mutex(last_files_sig) = None;
+        lock_mutex(remote_batches).clear();
+    }
+}
+
+/// 把主控端同步来的富文本写入本机剪贴板，并登记防回环状态。
+fn apply_remote_clipboard_rich(
+    clipboard: &Mutex<Box<dyn ClipboardAccess>>,
+    msg: ClipboardRichMsg,
+    last_clip: &Mutex<Option<String>>,
+    last_rich: &Mutex<Option<u64>>,
+    last_image: &Mutex<Option<u64>>,
+    last_files_sig: &Mutex<Option<u64>>,
+    remote_batches: &Mutex<RemoteBatches>,
+) {
+    if msg.is_empty() {
+        return;
+    }
+    let ok = lock_clip(clipboard).set_rich_ext(
+        msg.html.as_deref(),
+        msg.rtf.as_deref(),
+        msg.text.as_deref(),
+        msg.svg.as_deref(),
+        msg.excel_xml.as_deref(),
+    );
+    if ok {
+        *lock_mutex(last_rich) =
+            rich_hash(&msg.html, &msg.rtf, &msg.text, &msg.svg, &msg.excel_xml);
+        *lock_mutex(last_clip) = msg.text.clone();
+        *lock_mutex(last_image) = None;
+        *lock_mutex(last_files_sig) = None;
+        lock_mutex(remote_batches).clear();
+        log::debug!(
+            "已写入主控端同步的富文本剪贴板（HTML={} RTF={} SVG={} Excel={}）",
+            msg.html.is_some(),
+            msg.rtf.is_some(),
+            msg.svg.is_some(),
+            msg.excel_xml.is_some()
+        );
+    } else {
+        log::warn!("写入富文本剪贴板失败");
+    }
+}
+
 fn clipboard_loop(
     clipboard: &Mutex<Box<dyn ClipboardAccess>>,
     writer: &Mutex<Conn>,
@@ -2611,6 +2788,7 @@ fn clipboard_loop(
     stop: &AtomicBool,
 ) {
     let mut last_seq = initial_seq;
+    let mut next_clipboard_id = 0u32;
     while !stop.load(Ordering::Relaxed) {
         sleep_interruptible(CLIPBOARD_POLL, stop);
         if stop.load(Ordering::Relaxed) {
@@ -2649,12 +2827,20 @@ fn clipboard_loop(
                 continue;
             }
             let mut entries = Vec::with_capacity(collected.len());
-            let mut paths = Vec::with_capacity(collected.len());
-            for (name, path, size) in collected {
-                entries.push(RemoteFileEntry { name, size });
-                paths.push(path);
+            let mut batch_entries = Vec::with_capacity(collected.len());
+            for item in collected {
+                entries.push(RemoteFileEntry {
+                    name: item.name.clone(),
+                    size: item.size,
+                    is_dir: item.is_dir,
+                });
+                batch_entries.push(RemoteBatchEntry {
+                    path: item.path,
+                    relative_name: item.name,
+                    is_dir: item.is_dir,
+                });
             }
-            let batch = lock_mutex(remote_batches).register(paths);
+            let batch = lock_mutex(remote_batches).register(batch_entries);
             let msg = RemoteClipboardFiles {
                 batch,
                 files: entries,
@@ -2728,7 +2914,17 @@ fn clipboard_loop(
             let Ok(payload) = encode_json(&rich) else {
                 continue;
             };
-            match write_locked(writer, FrameKind::ClipboardRich, &payload) {
+            next_clipboard_id = next_clipboard_id.wrapping_add(1);
+            if next_clipboard_id == 0 {
+                next_clipboard_id = 1;
+            }
+            match write_clipboard_locked(
+                writer,
+                FrameKind::ClipboardRich,
+                &payload,
+                ClipboardChunkKind::Rich,
+                next_clipboard_id,
+            ) {
                 Ok(()) => {
                     *lock_mutex(last_rich) = sig;
                     *lock_mutex(last_clip) = rich.text.clone();
@@ -2756,7 +2952,17 @@ fn clipboard_loop(
         let Ok(payload) = encode_json(&ClipboardMsg { text: text.clone() }) else {
             continue;
         };
-        match write_locked(writer, FrameKind::Clipboard, &payload) {
+        next_clipboard_id = next_clipboard_id.wrapping_add(1);
+        if next_clipboard_id == 0 {
+            next_clipboard_id = 1;
+        }
+        match write_clipboard_locked(
+            writer,
+            FrameKind::Clipboard,
+            &payload,
+            ClipboardChunkKind::Text,
+            next_clipboard_id,
+        ) {
             Ok(()) => {
                 *lock_mutex(last_clip) = Some(text);
                 *lock_mutex(last_rich) = None;
@@ -2931,14 +3137,19 @@ mod tests {
     fn 远端剪贴板批次登记与清理() {
         let mut b = RemoteBatches::default();
         assert_eq!(b.next_batch, 0);
-        let b1 = b.register(vec![PathBuf::from("a.txt")]);
+        let entry = |name: &str| RemoteBatchEntry {
+            path: PathBuf::from(name),
+            relative_name: name.to_string(),
+            is_dir: false,
+        };
+        let b1 = b.register(vec![entry("a.txt")]);
         assert_eq!(b1, 1);
-        let b2 = b.register(vec![PathBuf::from("b.txt")]);
+        let b2 = b.register(vec![entry("b.txt")]);
         assert_eq!(b2, 2);
         assert!(b.batches.contains_key(&1));
         assert!(b.batches.contains_key(&2));
         for _ in 0..MAX_REMOTE_BATCHES + 3 {
-            b.register(vec![PathBuf::from("c.txt")]);
+            b.register(vec![entry("c.txt")]);
         }
         assert!(b.batches.len() <= MAX_REMOTE_BATCHES);
         assert!(!b.batches.contains_key(&1), "旧批次应被淘汰");
@@ -2968,7 +3179,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("restdesk-collect-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let sub = dir.join("folder").join("sub");
+        let empty = dir.join("folder").join("empty");
         fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&empty).unwrap();
         fs::write(dir.join("folder").join("a.txt"), b"1").unwrap();
         fs::write(sub.join("b.txt"), b"22").unwrap();
         fs::write(dir.join("top.bin"), b"333").unwrap();
@@ -2978,11 +3191,24 @@ mod tests {
             dir.join("top.bin"),
             dir.join("missing.txt"),
         ]);
-        let names: Vec<_> = list.iter().map(|(n, _, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["folder/a.txt", "folder/sub/b.txt", "top.bin"]);
-        let sizes: Vec<u64> = list.iter().map(|(_, _, s)| *s).collect();
-        assert_eq!(sizes, vec![1, 2, 3]);
-        assert_eq!(list[0].1, dir.join("folder").join("a.txt"));
+        let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "folder",
+                "folder/a.txt",
+                "folder/empty",
+                "folder/sub",
+                "folder/sub/b.txt",
+                "top.bin"
+            ]
+        );
+        let sizes: Vec<u64> = list.iter().map(|e| e.size).collect();
+        assert_eq!(sizes, vec![0, 1, 0, 0, 2, 3]);
+        let is_dir: Vec<bool> = list.iter().map(|e| e.is_dir).collect();
+        assert_eq!(is_dir, vec![true, false, true, true, false, false]);
+        assert_eq!(list[1].path, dir.join("folder").join("a.txt"));
+        assert_eq!(list[3].path, dir.join("folder").join("sub"));
         let _ = fs::remove_dir_all(&dir);
     }
 

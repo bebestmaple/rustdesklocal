@@ -1060,6 +1060,7 @@ fn 被控端剪贴板文件可拉取下载且支持按路径下载() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, "远端文件.bin");
     assert_eq!(files[0].size, data.len() as u64);
+    assert!(!files[0].is_dir);
 
     // 按批次下载
     let save = TempDir::new("dl-batch");
@@ -1156,6 +1157,221 @@ fn 递归发送目录保留目录结构与空目录() {
     assert!(
         recv.path().join("资料夹").join("empty").is_dir(),
         "空目录应被创建"
+    );
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 发送目录到被控端剪贴板仅包含顶层目录条目() {
+    let recv = TempDir::new("recv-dir-clip");
+    let src = TempDir::new("src-dir-clip");
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) =
+        start_test_host_with_dir(&backend, "880012", recv.path().to_path_buf());
+
+    let bundle = src.path().join("资料夹");
+    std::fs::create_dir_all(bundle.join("sub")).unwrap();
+    std::fs::create_dir_all(bundle.join("empty")).unwrap();
+    std::fs::write(bundle.join("a.txt"), b"AAA").unwrap();
+    std::fs::write(bundle.join("sub").join("b.txt"), b"BBBB").unwrap();
+
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let ids = session.send_files(&[bundle.clone()], true).unwrap();
+    assert_eq!(ids.len(), 5, "ids={ids:?}");
+    let finished = collect_finished_transfers(&session, ids.len(), Duration::from_secs(10));
+    assert_eq!(finished.len(), ids.len());
+    assert!(finished.values().all(|u| u.ok), "{finished:?}");
+
+    // 被控端剪贴板只应包含顶层目录本身，不应混入嵌套文件或子目录
+    assert!(
+        wait_until(Duration::from_secs(3), || backend
+            .clipboard()
+            .lock()
+            .unwrap()
+            .get_files()
+            .len()
+            == 1),
+        "被控端剪贴板应包含 1 个顶层目录"
+    );
+    let files = backend.clipboard().lock().unwrap().get_files();
+    assert_eq!(files, vec![recv.path().join("资料夹")]);
+    assert!(files[0].is_dir());
+    assert_eq!(
+        std::fs::read(recv.path().join("资料夹").join("sub").join("b.txt")).unwrap(),
+        b"BBBB"
+    );
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 被控端剪贴板目录可递归拉取并保留目录结构() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let src = TempDir::new("remote-dir-clip");
+    let bundle = src.path().join("资料夹");
+    std::fs::create_dir_all(bundle.join("sub")).unwrap();
+    std::fs::create_dir_all(bundle.join("empty")).unwrap();
+    std::fs::write(bundle.join("a.txt"), b"AAA").unwrap();
+    std::fs::write(bundle.join("sub").join("b.txt"), b"BBBB").unwrap();
+
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    backend
+        .clipboard()
+        .lock()
+        .unwrap()
+        .set_files(&[bundle.clone()]);
+    let ev = wait_for(&session, Duration::from_secs(4), |e| {
+        matches!(e, ClientEvent::RemoteClipboardFiles { .. })
+    });
+    let (batch, files) = match ev {
+        Some(ClientEvent::RemoteClipboardFiles { batch, files }) => (batch, files),
+        other => panic!("应收到远端剪贴板目录列表: {other:?}"),
+    };
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "资料夹",
+            "资料夹/a.txt",
+            "资料夹/empty",
+            "资料夹/sub",
+            "资料夹/sub/b.txt"
+        ]
+    );
+    let flags: Vec<bool> = files.iter().map(|f| f.is_dir).collect();
+    assert_eq!(flags, vec![true, false, true, true, false]);
+    let sizes: Vec<u64> = files.iter().map(|f| f.size).collect();
+    assert_eq!(sizes, vec![0, 3, 0, 0, 4]);
+
+    // 模拟桌面端的顶层冲突映射：本机存在同名目录时整批映射到 "资料夹 (1)"
+    let save = TempDir::new("dl-dir-clip");
+    std::fs::create_dir_all(save.path().join("资料夹")).unwrap();
+    let mut ids = Vec::new();
+    for (idx, entry) in files.iter().enumerate() {
+        let mapped = entry.name.replacen("资料夹", "资料夹 (1)", 1);
+        let id = session
+            .pull_remote_file_with_local_path(
+                batch,
+                idx as u32,
+                None,
+                save.path(),
+                true,
+                Some(Path::new(&mapped)),
+            )
+            .unwrap();
+        ids.push((id, mapped));
+    }
+    let all = collect_finished_transfers(&session, ids.len(), Duration::from_secs(15));
+    assert_eq!(all.len(), ids.len(), "所有目录/文件条目都应完成: {all:?}");
+    let mut mapped_roots = Vec::new();
+    for (id, mapped) in &ids {
+        let u = all.get(id).expect("应收到条目完成事件");
+        assert!(u.finished && u.ok, "条目 {mapped} 失败: {u:?}");
+        assert_eq!(u.direction, TransferDirection::Download);
+        if mapped == "资料夹 (1)" {
+            mapped_roots.push(u.local_path.clone().expect("目录条目应带本地路径"));
+        }
+    }
+    assert_eq!(mapped_roots, vec![save.path().join("资料夹 (1)")]);
+    assert!(save.path().join("资料夹 (1)").join("empty").is_dir());
+    assert_eq!(
+        std::fs::read(save.path().join("资料夹 (1)").join("a.txt")).unwrap(),
+        b"AAA"
+    );
+    assert_eq!(
+        std::fs::read(save.path().join("资料夹 (1)").join("sub").join("b.txt")).unwrap(),
+        b"BBBB"
+    );
+    assert!(
+        !save.path().join("资料夹 (1)").join("a.txt").is_dir(),
+        "嵌套文件应按目录结构落盘"
+    );
+
+    // 按路径直接下载目录仍应拒绝（仅剪贴板批次允许目录条目）
+    let id = session
+        .pull_remote_file(
+            0,
+            0,
+            Some(bundle.to_string_lossy().to_string()),
+            save.path(),
+            false,
+        )
+        .unwrap();
+    let got = collect_finished_transfers(&session, 1, Duration::from_secs(5));
+    let u = got.get(&id).expect("应收到按路径下载失败事件");
+    assert!(u.finished && !u.ok, "{u:?}");
+    assert!(
+        u.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("目标不是普通文件")
+    );
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 大文本剪贴板分块双向同步() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 超过单帧阈值的纯文本：主控端 -> 被控端应拆分为多块并在被控端完整重组
+    let big_text = "大文本剪贴板测试-".repeat(900_000);
+    assert!(big_text.len() > restdesk_protocol::MAX_FRAME_LEN);
+    session.send_clipboard(&big_text).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || backend
+            .clipboard()
+            .lock()
+            .unwrap()
+            .get_text()
+            .as_deref()
+            == Some(big_text.as_str())),
+        "被控端应收到完整的大文本剪贴板"
+    );
+
+    // 被控端 -> 主控端：被控端复制大文本后应推送分块并经主控端重组为 Clipboard 事件
+    let host_text = "被控端大文本-".repeat(1_000_000);
+    assert!(host_text.len() > restdesk_protocol::MAX_FRAME_LEN);
+    assert!(backend.clipboard().lock().unwrap().set_text(&host_text));
+    let got = wait_for(&session, Duration::from_secs(15), |e| match e {
+        ClientEvent::Clipboard(t) => t == &host_text,
+        _ => false,
+    });
+    assert!(got.is_some(), "主控端应收到完整的大文本剪贴板事件");
+
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 大富文本剪贴板分块同步() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    let big_html = format!("<p>{}</p>", "富文本分块-".repeat(1_200_000));
+    assert!(big_html.len() > restdesk_protocol::MAX_FRAME_LEN);
+    session
+        .send_clipboard_rich(Some(&big_html), None, Some("回退文本"), None, None)
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let cb = backend.clipboard();
+            let mut cb = cb.lock().unwrap();
+            cb.get_html().as_deref() == Some(big_html.as_str())
+                && cb.get_text().as_deref() == Some("回退文本")
+        }),
+        "被控端应收到完整的大富文本剪贴板"
     );
     session.close();
     host.stop();

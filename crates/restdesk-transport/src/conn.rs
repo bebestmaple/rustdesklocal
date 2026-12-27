@@ -10,6 +10,9 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
+use restdesk_protocol::clipboard::{
+    ClipboardChunkKind, ClipboardTransfer, encode_clipboard_transfer,
+};
 use restdesk_protocol::frame::{FrameKind, MAX_FRAME_LEN};
 
 use crate::cipher::FrameCipher;
@@ -357,5 +360,27 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("解密失败"));
         server.join().unwrap();
+    }
+}
+
+/// 写入一次剪贴板负载：小负载走原有单帧，大负载自动拆分为多个 `ClipboardChunk` 帧。
+///
+/// 调用方需持有对连接的唯一写锁；所有分块在同一个 `&mut Conn` 上连续写出，避免与其他帧交错。
+pub fn write_clipboard_payload(
+    conn: &mut Conn,
+    single_kind: FrameKind,
+    payload: &[u8],
+    chunk_kind: ClipboardChunkKind,
+    id: u32,
+) -> io::Result<()> {
+    match encode_clipboard_transfer(payload, chunk_kind, id) {
+        Ok(ClipboardTransfer::Single(bytes)) => conn.write_frame(single_kind, &bytes),
+        Ok(ClipboardTransfer::Chunks(chunks)) => {
+            for chunk in chunks {
+                conn.write_frame(FrameKind::ClipboardChunk, &chunk)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidInput, e)),
     }
 }
