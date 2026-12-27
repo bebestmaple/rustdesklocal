@@ -1,10 +1,8 @@
 //! 本机敏感配置保护：使用纯 Rust ChaCha20-Poly1305 加密永久密码、TOTP 密钥与受信任设备令牌，
-//! 不再依赖 Windows DPAPI，可在 Windows / Linux / macOS 使用同一套落盘格式。
+//! 不依赖任何平台加密 API，可在 Windows / Linux / macOS 使用同一套落盘格式。
 //!
 //! 密钥保存在与配置文件同目录、同名的 `.key` 文件中（例如 `config.json` 对应
-//! `config.key`），新写入的密文格式为 `aeadv1:<nonce_hex>:<ciphertext_hex>`。
-//! 旧版 Windows 配置中的 `dpapi:` / `dpapim:` 密文仍可只读兼容解密，并在下次保存时自动
-//! 迁移为 `aeadv1:`；非 Windows 平台不再写入任何平台相关占位编码。
+//! `config.key`），密文格式为 `aeadv1:<nonce_hex>:<ciphertext_hex>`。
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -16,16 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PREFIX_AEAD: &str = "aeadv1:";
-const PREFIX_DPAPI: &str = "dpapi:";
-const PREFIX_DPAPI_MACHINE: &str = "dpapim:";
-const PREFIX_PLAIN: &str = "plain:";
 const AEAD_AAD: &[u8] = b"restdesk-local-secret-v1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
 /// 敏感配置作用域：当前用户或本机（后台服务与桌面端共享配置使用本机作用域）。
 ///
-/// 该枚举用于区分配置来源与共享范围；跨平台加密实现本身不再依赖平台作用域。
+/// 该枚举用于区分配置来源与共享范围；加密实现本身不依赖平台作用域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretScope {
     /// 普通模式的用户配置。
@@ -65,53 +60,36 @@ pub fn protect_secret(plain: &str, key_path: &Path) -> io::Result<String> {
     ))
 }
 
-/// 解密 [`protect_secret`] 的输出；同时只读兼容旧版 DPAPI / 明文编码。
+/// 解密 [`protect_secret`] 的输出；非 `aeadv1:` 格式一律返回 `None`。
 pub fn unprotect_secret(stored: &str, key_path: &Path) -> Option<String> {
     let stored = stored.trim();
     if stored.is_empty() {
         return Some(String::new());
     }
-    if let Some(body) = stored.strip_prefix(PREFIX_AEAD) {
-        let (nonce_hex, cipher_hex) = body.split_once(':')?;
-        let nonce_bytes = from_hex(nonce_hex)?;
-        if nonce_bytes.len() != NONCE_LEN {
-            return None;
-        }
-        let ciphertext = from_hex(cipher_hex)?;
-        let key = load_key(key_path).ok()?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        let plaintext = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: AEAD_AAD,
-                },
-            )
-            .ok()?;
-        return String::from_utf8(plaintext).ok();
+    let body = stored.strip_prefix(PREFIX_AEAD)?;
+    let (nonce_hex, cipher_hex) = body.split_once(':')?;
+    let nonce_bytes = from_hex(nonce_hex)?;
+    if nonce_bytes.len() != NONCE_LEN {
+        return None;
     }
-    if let Some(hex) = stored.strip_prefix(PREFIX_DPAPI_MACHINE) {
-        let blob = from_hex(hex)?;
-        return legacy_dpapi_unprotect(&blob);
-    }
-    if let Some(hex) = stored.strip_prefix(PREFIX_DPAPI) {
-        let blob = from_hex(hex)?;
-        return legacy_dpapi_unprotect(&blob);
-    }
-    if let Some(hex) = stored.strip_prefix(PREFIX_PLAIN) {
-        return from_hex(hex).and_then(|b| String::from_utf8(b).ok());
-    }
-    None
+    let ciphertext = from_hex(cipher_hex)?;
+    let key = load_key(key_path).ok()?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: AEAD_AAD,
+            },
+        )
+        .ok()?;
+    String::from_utf8(plaintext).ok()
 }
 
-/// 判断一段存储文本是否为受保护格式（用于兼容旧版明文配置迁移）。
+/// 判断一段存储文本是否为受保护的 `aeadv1:` 密文。
 pub fn is_protected(stored: &str) -> bool {
-    let s = stored.trim();
-    s.starts_with(PREFIX_AEAD)
-        || s.starts_with(PREFIX_DPAPI)
-        || s.starts_with(PREFIX_DPAPI_MACHINE)
-        || s.starts_with(PREFIX_PLAIN)
+    stored.trim().starts_with(PREFIX_AEAD)
 }
 
 fn load_key(key_path: &Path) -> io::Result<[u8; KEY_LEN]> {
@@ -184,64 +162,6 @@ fn set_private_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn set_private_permissions(_path: &Path) {}
 
-#[cfg(windows)]
-fn legacy_dpapi_unprotect(blob: &[u8]) -> Option<String> {
-    dpapi_unprotect(blob).and_then(|bytes| String::from_utf8(bytes).ok())
-}
-
-#[cfg(not(windows))]
-fn legacy_dpapi_unprotect(_blob: &[u8]) -> Option<String> {
-    None
-}
-
-/// 仅用于读取旧版 Windows 配置中的 DPAPI 密文，新写入不再调用。
-#[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
-    use std::ptr;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
-    };
-
-    let mut input = blob.to_vec();
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: input.len() as u32,
-        pbData: input.as_mut_ptr(),
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: ptr::null_mut(),
-    };
-    let mut descr = ptr::null_mut();
-    // SAFETY: 输入/输出 blob 均指向本函数内有效内存；descr 由系统分配并需要 LocalFree。
-    let ok = unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            &mut descr,
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    };
-    if !descr.is_null() {
-        unsafe {
-            LocalFree(descr as *mut core::ffi::c_void);
-        }
-    }
-    if ok == 0 || out_blob.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: out_blob 由 DPAPI 分配，长度由 cbData 给出。
-    let out =
-        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
-    unsafe {
-        LocalFree(out_blob.pbData as *mut core::ffi::c_void);
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,11 +186,12 @@ mod tests {
         assert_eq!(protect_secret("", &key).unwrap(), "");
         assert_eq!(unprotect_secret("", &key), Some(String::new()));
         assert!(is_protected("aeadv1:00:00"));
-        assert!(is_protected("dpapi:00"));
-        assert!(is_protected("dpapim:00"));
-        assert!(is_protected("plain:00"));
+        assert!(!is_protected("dpapi:00"));
+        assert!(!is_protected("plain:00"));
         assert!(!is_protected("abcd1234"));
         assert!(unprotect_secret("abcd1234", &key).is_none());
+        assert!(unprotect_secret("dpapi:00112233", &key).is_none());
+        assert!(unprotect_secret("plain:536563726574", &key).is_none());
         assert!(unprotect_secret("aeadv1:zz:00", &key).is_none());
         assert!(!key.exists(), "空串加密不应创建密钥文件");
     }
@@ -346,16 +267,5 @@ mod tests {
             "密文被篡改时认证应失败"
         );
         let _ = fs::remove_file(&key_path);
-    }
-
-    #[test]
-    fn 旧版本地格式仍可识别() {
-        let key_path = temp_key_path("legacy");
-        assert_eq!(
-            unprotect_secret("plain:536563726574", &key_path).as_deref(),
-            Some("Secret")
-        );
-        assert!(unprotect_secret("dpapi:00112233", &key_path).is_none());
-        assert!(unprotect_secret("dpapim:00112233", &key_path).is_none());
     }
 }

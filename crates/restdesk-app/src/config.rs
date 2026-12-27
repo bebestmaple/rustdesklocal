@@ -52,8 +52,8 @@ pub struct AppConfig {
     pub discovery_port: u16,
     /// 是否启用局域网自动发现（UDP 广播/查询）；关闭后仍可通过输入 IP 直接连接
     pub discovery_enabled: bool,
-    /// 永久访问密码（内存中保存明文，落盘时由 `fixed_password_protected` 经 ChaCha20-Poly1305 加密保存）
-    #[serde(skip_serializing)]
+    /// 永久访问密码（内存中保存明文，不直接落盘；落盘时由 `fixed_password_protected` 加密保存）
+    #[serde(skip)]
     pub fixed_password: String,
     /// 加密保护后的永久密码（仅用于落盘，加载时解密到 `fixed_password`）
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -111,8 +111,8 @@ pub struct AppConfig {
     /// 传入会话（本机被控）期间保持本机屏幕常亮（参照 RustDesk）
     #[serde(default = "default_true")]
     pub keep_awake_incoming: bool,
-    /// 双重认证（2FA）Base32 密钥（内存明文，落盘经跨平台 AEAD 加密）
-    #[serde(skip_serializing)]
+    /// 双重认证（2FA）Base32 密钥（内存明文，不直接落盘；落盘经跨平台 AEAD 加密）
+    #[serde(skip)]
     pub totp_secret: String,
     /// 加密保护后的双重认证密钥（仅用于落盘）
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -120,8 +120,8 @@ pub struct AppConfig {
     /// 本机作为被控端时已记住的受信任设备（仅保存令牌摘要）
     #[serde(default)]
     pub trusted_clients: Vec<TrustedClient>,
-    /// 本机作为主控端时按被控端设备码保存的受信任设备令牌（内存明文，落盘经跨平台 AEAD 加密）
-    #[serde(skip_serializing)]
+    /// 本机作为主控端时按被控端设备码保存的受信任设备令牌（内存明文，不直接落盘；落盘经跨平台 AEAD 加密）
+    #[serde(skip)]
     pub trust_tokens: HashMap<String, TrustGrant>,
     /// 加密保护后的受信任设备令牌表（仅用于落盘）
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -260,18 +260,18 @@ pub fn effective_service_recording_dir(value: &str) -> PathBuf {
 impl AppConfig {
     /// 从文件加载配置；文件不存在或内容损坏时返回默认配置。
     ///
-    /// 自动识别跨平台 `aeadv1:` 密文，并只读兼容旧版 `dpapi:` / `dpapim:` 密文。
+    /// 仅识别跨平台 `aeadv1:` 密文。
     pub fn load(path: &Path) -> Self {
         Self::load_scoped(path, SecretScope::User)
     }
 
-    /// 按指定作用域从文件加载配置（读取时自动识别密文格式与来源）。
+    /// 按指定作用域从文件加载配置。
     pub fn load_scoped(path: &Path, _scope: SecretScope) -> Self {
         let key_path = secret_key_path(path);
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
                 Ok(mut cfg) => {
-                    // 优先解密受保护字段；旧版明文 `fixed_password` 仍可读取并在下次保存时迁移为密文
+                    // 解密受保护字段；任何非法或非密文格式均清空对应字段
                     if !cfg.fixed_password_protected.is_empty() {
                         if is_protected(&cfg.fixed_password_protected) {
                             match unprotect_secret(&cfg.fixed_password_protected, &key_path) {
@@ -490,18 +490,9 @@ impl AppConfig {
     /// 按指定作用域加载并初始化配置。
     pub fn load_or_init_scoped(path: &Path, seed: &str, scope: SecretScope) -> Self {
         let existed = path.exists();
-        let raw = existed
-            .then(|| fs::read_to_string(path).ok())
-            .flatten()
-            .unwrap_or_default();
-        // 旧版明文 `fixed_password` 或旧版受保护编码在加载后强制重写为跨平台密文
-        let needs_secret_migration = raw.contains("\"fixed_password\"")
-            || raw.contains("\"dpapi:")
-            || raw.contains("\"dpapim:")
-            || raw.contains("\"plain:");
         let mut cfg = Self::load(path);
         let changed = cfg.sanitize(seed);
-        if changed || !existed || needs_secret_migration {
+        if changed || !existed {
             if let Err(e) = cfg.save_scoped(path, scope) {
                 log::warn!("保存配置 {} 失败: {e}", path.display());
             }
@@ -687,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn 旧版明文永久密码可加载并在初始化时迁移为密文() {
+    fn 旧版明文永久密码字段不再被读取() {
         let path = temp_path("legacy-password");
         fs::write(
             &path,
@@ -695,38 +686,18 @@ mod tests {
         )
         .unwrap();
         let loaded = AppConfig::load(&path);
-        assert_eq!(loaded.fixed_password, "legacy123");
-        // load_or_init 检测到旧明文字段后重写为密文
-        let _ = AppConfig::load_or_init(&path, "seed");
-        let disk = fs::read_to_string(&path).unwrap();
-        assert!(!disk.contains("legacy123"));
-        assert!(disk.contains("fixed_password_protected"));
-        assert!(disk.contains("aeadv1:"));
-        assert_eq!(AppConfig::load(&path).fixed_password, "legacy123");
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(secret_key_path(&path));
+        assert!(loaded.fixed_password.is_empty());
 
-        // 旧版 plain: 编码（legacy123 的十六进制）在下次加载初始化时迁移为跨平台密文
+        // 旧版受保护编码也不再接受
         let legacy_protected = temp_path("legacy-protected");
         fs::write(
             &legacy_protected,
             r#"{"device_id":"123456789","fixed_password_protected":"plain:6c6567616379313233","fps":15,"quality":70}"#,
         )
         .unwrap();
-        assert_eq!(
-            AppConfig::load(&legacy_protected).fixed_password,
-            "legacy123"
-        );
-        let _ = AppConfig::load_or_init(&legacy_protected, "seed");
-        let disk = fs::read_to_string(&legacy_protected).unwrap();
-        assert!(disk.contains("aeadv1:"));
-        assert!(!disk.contains("plain:"));
-        assert_eq!(
-            AppConfig::load(&legacy_protected).fixed_password,
-            "legacy123"
-        );
+        assert!(AppConfig::load(&legacy_protected).fixed_password.is_empty());
+        let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&legacy_protected);
-        let _ = fs::remove_file(secret_key_path(&legacy_protected));
     }
 
     #[test]

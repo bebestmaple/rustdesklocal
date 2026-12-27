@@ -186,14 +186,14 @@ RustDeskLocal --help / -h                  打印帮助
 | 文件接收目录 | 本地模式：`%USERPROFILE%\Downloads\RustDeskLocal`；服务模式：`%PUBLIC%\Downloads\RustDeskLocal`（不存在时自动创建；同名文件自动改名为 `名称 (1).扩展名`） |
 | 自检证据帧与报告 | `--selftest` 时由 `--out` 指定，默认 `selftest-output\` |
 
-配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（`aeadv1:<nonce_hex>:<ciphertext_hex>` 密文，密钥在同目录 `config.key`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`ip_whitelist`、`ip_blacklist`、`fps`、`quality`、`dxgi_capture`（默认 `true`，是否使用 DirectX 捕获屏幕）、`adaptive_bitrate`（默认 `true`，是否启用自适应码率）、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。永久密码不写明文；旧版明文 `fixed_password` 与旧版 Windows `dpapi:` / `dpapim:` 密文仍可读取，并在下次加载时自动迁移为跨平台密文。旧版配置缺少新增字段时自动使用兼容默认值（权限默认全部允许，`dxgi_capture` 与 `adaptive_bitrate` 默认开启）；非法字段加载时自动修正。
+配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（`aeadv1:<nonce_hex>:<ciphertext_hex>` 密文，密钥在同目录 `config.key`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`ip_whitelist`、`ip_blacklist`、`fps`、`quality`、`dxgi_capture`（默认 `true`，是否使用 DirectX 捕获屏幕）、`adaptive_bitrate`（默认 `true`，是否启用自适应码率）、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`。永久密码不写明文，仅接受跨平台 `aeadv1:` 密文；非法或无法解密的密文会被清空并告警。配置缺少新增字段时使用默认值（权限默认全部允许，`dxgi_capture` 与 `adaptive_bitrate` 默认开启）；非法字段加载时自动修正。
 
 ---
 
 ## 安全说明与已知限制
 
 - **仅限局域网**：被控端只允许私有网段来源（`10/8`、`172.16/12`、`192.168/16`、`127/8`、链路本地及 IPv6 ULA/链路本地）；不提供公网中转、打洞或中继。
-- **传输加密**：默认「优先加密」启用 ChaCha20-Poly1305 帧级 AEAD，握手与密码校验仍为挑战-响应；选择「关闭」时数据链路为明文，仅建议在完全可信的隔离网络使用。永久密码、TOTP 密钥与受信任设备令牌使用同目录 `config.key` 经 ChaCha20-Poly1305 加密后写入配置，不再依赖 Windows DPAPI；单独拷贝 `config.json` 无法解密，但同时拷贝 `config.key` 或在有权限读取该目录的同一账户下可解密，需依赖数据目录访问权限保护。该加密存储属于本项目额外的安全加固，并非照搬 RustDesk 的密码存储实现。
+- **传输加密**：默认「优先加密」启用 ChaCha20-Poly1305 帧级 AEAD，握手与密码校验仍为挑战-响应；选择「关闭」时数据链路为明文，仅建议在完全可信的隔离网络使用。永久密码、TOTP 密钥与受信任设备令牌使用同目录 `config.key` 经 ChaCha20-Poly1305 加密后写入配置，不依赖平台加密 API；单独拷贝 `config.json` 无法解密，但同时拷贝 `config.key` 或在有权限读取该目录的同一账户下可解密，需依赖数据目录访问权限保护。该加密存储属于本项目额外的安全加固，并非照搬 RustDesk 的密码存储实现。
 - **后台服务与安全桌面**：服务以 LocalSystem 运行，worker 以 SYSTEM 令牌运行在活动控制台会话；服务与 worker 通过仅允许 SYSTEM 与 Administrators 访问的命名管道握手，并用一次性令牌、客户端进程 PID、会话与可执行文件路径校验身份；桌面端控制管道还要求同会话、同一可执行文件。`Ctrl+Alt+Del` 由服务临时调整 `SoftwareSASGeneration` 后调用 `SendSAS`，调用结束恢复原值；该注册表策略的修改需要服务具备管理员权限。服务共享配置通过 ACL 授权给安装用户修改，其它普通用户仅可读。
 - **隐私屏实现**：按 RustDesk 顺序优先 `WDA_EXCLUDEFROMCAPTURE` 置顶遮罩，抓屏排除不可用时降级为 Windows 放大镜（Magnification API）采集并排除遮罩窗口；未实现虚拟显示驱动（IDD）降级方案；锁屏/安全桌面等系统限制场景可能无法完全遮蔽。
 - **键鼠锁定钩子**：依赖低级键鼠钩子；`Ctrl+Alt+Del` 等系统安全序列无法拦截（Windows 限制）。该功能不宜在本机自动化测试中开启。
@@ -247,7 +247,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 68 + 传输 24 + 平台 71 + 被控端 87 + 主控端 60（12 单测 + 48 集成）+ 录制 9 + 桌面端 87 = 406 项；另含 6 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
+# 全量单元/集成测试（协议 68 + 传输 24 + 平台 71 + 被控端 87 + 主控端 60（12 单测 + 48 集成）+ 录制 9 + 桌面端 86 = 405 项；另含 6 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
 cargo test --workspace
 
 # 构建发布版
