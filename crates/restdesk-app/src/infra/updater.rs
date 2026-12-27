@@ -1,24 +1,41 @@
 //! 自动更新：通过 GitHub Releases 检查并下载新版本 Windows 可执行文件。
 //!
-//! 参照 RustDesk 的自动更新机制：启动时或手动检查最新版本，下载后校验 SHA256，
-//! 替换当前程序并重新启动。仅 Windows 提供网络下载与自替换，其它平台为安全降级。
+//! 参照 RustDesk 的自动更新机制：Release 附带独立签名的更新元数据
+//! （`rustdesklocal-update.json` 与 `.sig`），客户端先用内嵌 Ed25519 公钥验签，
+//! 再依据元数据中的大小与 SHA256 校验下载内容，替换当前程序并重新启动。
+//! 仅 Windows 提供网络下载与自替换，其它平台为安全降级。
 
+use restdesk_update::{
+    RELEASE_BASE_URL, TRUSTED_UPDATE_PUBLIC_KEY, UPDATE_METADATA_FILE, UPDATE_SIGNATURE_FILE,
+    VerificationRequirements, WINDOWS_X64_EXE, validate_release_id,
+    verify_update_metadata_with_key,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// 最新版本发布信息（解析 GitHub Releases API 得到）。
+/// 已验证的新版本发布信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     /// 去掉前缀 `v` 的版本号，例如 `0.2.0`
     pub version: String,
     /// 原始标签名，例如 `v0.2.0`
     pub tag: String,
-    /// 新版可执行文件下载地址
-    pub exe_url: String,
-    /// 对应的 SHA256 校验文件下载地址（可选）
-    pub sha256_url: Option<String>,
+    /// 新版可执行文件下载地址（来自已验签的更新元数据）
+    pub artifact_url: String,
+    /// 新版可执行文件字节数
+    pub artifact_size: u64,
+    /// 新版可执行文件 SHA256（小写十六进制）
+    pub artifact_sha256: String,
     /// 版本说明
     pub notes: String,
+}
+
+/// 通过 GitHub Releases API 发现的候选版本（尚未获取签名元数据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleaseCandidate {
+    version: String,
+    tag: String,
+    notes: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +50,6 @@ struct Release {
 #[derive(Debug, Deserialize)]
 struct Asset {
     name: String,
-    browser_download_url: String,
 }
 
 /// 解析版本号（支持 `v1.2.3`、`1.2.3-beta.1`），返回 `(主, 次, 修订)`。
@@ -58,102 +74,139 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// 解析 GitHub `releases/latest` 响应；没有新版本返回 `Ok(None)`。
-pub fn parse_latest_release(
+/// 解析 GitHub `releases/latest` 响应并检查是否存在带签名元数据的新版本。
+fn parse_release_candidate(
     json: &str,
     current_version: &str,
-) -> Result<Option<UpdateInfo>, String> {
+) -> Result<Option<ReleaseCandidate>, String> {
     let release: Release =
         serde_json::from_str(json).map_err(|e| format!("解析版本信息失败：{e}"))?;
-    let version = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    let tag = release.tag_name.trim().to_string();
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
     if parse_version(&version).is_none() {
         return Err(format!("无法识别的版本号：{}", release.tag_name));
     }
     if !is_newer(&version, current_version) {
         return Ok(None);
     }
-    let exe_asset = release
+    validate_release_id(&tag, &version).map_err(|e| format!("发布标签无效：{e}"))?;
+    let has_metadata = release
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("RustDeskLocal.exe"))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        })
-        .ok_or_else(|| "最新版本未提供 Windows 可执行文件".to_string())?;
-    let sha_name = format!("{}.sha256", exe_asset.name);
-    let sha256_url = release
+        .any(|a| a.name == UPDATE_METADATA_FILE);
+    let has_signature = release
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(&sha_name))
-        .map(|a| a.browser_download_url.clone());
-    Ok(Some(UpdateInfo {
+        .any(|a| a.name == UPDATE_SIGNATURE_FILE);
+    if !has_metadata || !has_signature {
+        return Err("最新版本未提供签名更新元数据".to_string());
+    }
+    Ok(Some(ReleaseCandidate {
         version,
-        tag: release.tag_name,
-        exe_url: exe_asset.browser_download_url.clone(),
-        sha256_url,
+        tag,
         notes: release.body,
     }))
 }
 
-/// 计算数据的 SHA256 十六进制小写字符串。
-pub fn sha256_hex(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+/// 拼出某次 Release 的签名更新元数据与签名文件地址。
+fn metadata_sidecar_urls(tag: &str) -> (String, String) {
+    let prefix = format!("{RELEASE_BASE_URL}/{tag}/");
+    (
+        format!("{prefix}{UPDATE_METADATA_FILE}"),
+        format!("{prefix}{UPDATE_SIGNATURE_FILE}"),
+    )
 }
 
-/// 从 `sha256sum` 风格文本（`<hex>  <文件名>`）中提取摘要。
-pub fn parse_sha256_text(text: &str) -> Option<String> {
-    let token = text.split_whitespace().next()?;
-    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(token.to_ascii_lowercase())
-    } else {
-        None
-    }
+/// 使用指定公钥验证更新元数据并生成界面使用的更新信息。
+fn resolve_update_with_key(
+    candidate: &ReleaseCandidate,
+    metadata_bytes: &[u8],
+    signature_bytes: &[u8],
+    trusted_public_key: &[u8; 32],
+) -> Result<UpdateInfo, String> {
+    let prefix = format!("{RELEASE_BASE_URL}/{}/", candidate.tag);
+    let requirements = VerificationRequirements {
+        expected_version: &candidate.version,
+        expected_release_id: &candidate.tag,
+        expected_artifact_url_prefix: &prefix,
+        artifact: WINDOWS_X64_EXE,
+    };
+    let verified = verify_update_metadata_with_key(
+        metadata_bytes,
+        signature_bytes,
+        &requirements,
+        trusted_public_key,
+    )
+    .map_err(|e| format!("更新包验签失败：{e}"))?;
+    Ok(UpdateInfo {
+        version: verified.artifact.version,
+        tag: candidate.tag.clone(),
+        artifact_url: verified.artifact.url,
+        artifact_size: verified.artifact.size,
+        artifact_sha256: verified.artifact.sha256,
+        notes: candidate.notes.clone(),
+    })
 }
 
-/// 检查最新版本；有更新返回 `Ok(Some(info))`，已是最新返回 `Ok(None)`。
+/// 使用内嵌公钥验证更新元数据并生成更新信息。
+fn resolve_update(
+    candidate: &ReleaseCandidate,
+    metadata_bytes: &[u8],
+    signature_bytes: &[u8],
+) -> Result<UpdateInfo, String> {
+    resolve_update_with_key(
+        candidate,
+        metadata_bytes,
+        signature_bytes,
+        &TRUSTED_UPDATE_PUBLIC_KEY,
+    )
+}
+
+/// 检查最新版本；先读取 Release API，再下载并验证签名元数据。
+/// 有更新返回 `Ok(Some(info))`，已是最新返回 `Ok(None)`。
 pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
     let body = http::get(RELEASE_API_URL, 512 * 1024)?;
     let text = String::from_utf8(body).map_err(|_| "版本信息不是有效的 UTF-8".to_string())?;
-    parse_latest_release(&text, current_version)
+    let Some(candidate) = parse_release_candidate(&text, current_version)? else {
+        return Ok(None);
+    };
+    let (metadata_url, signature_url) = metadata_sidecar_urls(&candidate.tag);
+    let metadata_bytes = http::get(&metadata_url, 1024 * 1024)
+        .map_err(|e| format!("下载签名更新元数据失败：{e}"))?;
+    let signature_bytes =
+        http::get(&signature_url, 64 * 1024).map_err(|e| format!("下载更新签名失败：{e}"))?;
+    resolve_update(&candidate, &metadata_bytes, &signature_bytes).map(Some)
 }
 
-/// 下载新版可执行文件、校验 SHA256 并保存到临时目录。
-pub fn download_update(info: &UpdateInfo, current_version: &str) -> Result<PathBuf, String> {
-    let data = http::get(&info.exe_url, 200 * 1024 * 1024)?;
-    if let Some(sha_url) = &info.sha256_url {
-        let sha_text = http::get(sha_url, 4096)?;
-        let expected = String::from_utf8_lossy(&sha_text);
-        let expected =
-            parse_sha256_text(&expected).ok_or_else(|| "更新包的校验文件格式无效".to_string())?;
-        let actual = sha256_hex(&data);
-        if actual != expected {
-            return Err(format!(
-                "更新包校验失败（期望 {expected}，实际 {actual}），已丢弃下载内容"
-            ));
-        }
-    } else {
-        log::warn!("最新版本未提供 SHA256 校验文件，跳过校验");
+/// 校验下载内容的大小与 SHA256 是否与已验签元数据一致。
+fn validate_downloaded_artifact(info: &UpdateInfo, data: &[u8]) -> Result<(), String> {
+    if data.len() as u64 != info.artifact_size {
+        return Err(format!(
+            "更新包大小与签名元数据不一致（期望 {} 字节，实际 {} 字节），已丢弃下载内容",
+            info.artifact_size,
+            data.len()
+        ));
     }
+    let actual = restdesk_update::sha256_bytes(data);
+    if actual != info.artifact_sha256 {
+        return Err(format!(
+            "更新包校验失败（期望 {}，实际 {actual}），已丢弃下载内容",
+            info.artifact_sha256
+        ));
+    }
+    Ok(())
+}
+
+/// 下载新版可执行文件、按已验签元数据校验大小与 SHA256 并保存到临时目录。
+pub fn download_update(info: &UpdateInfo, current_version: &str) -> Result<PathBuf, String> {
+    let data = http::get(&info.artifact_url, 200 * 1024 * 1024)?;
+    validate_downloaded_artifact(info, &data)?;
     let dir = std::env::temp_dir().join("RustDeskLocal-update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败：{e}"))?;
     let path = dir.join(format!("RustDeskLocal-{}.exe", info.version));
     std::fs::write(&path, &data).map_err(|e| format!("写入更新文件失败：{e}"))?;
     log::info!(
-        "已下载新版本 {}（{} 字节，当前 {}）",
+        "已下载并验证新版本 {}（{} 字节，当前 {}）",
         info.version,
         data.len(),
         current_version
@@ -383,6 +436,52 @@ mod http {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
+    use restdesk_update::{
+        UpdateArtifact, artifact_from_path, build_metadata, encode_base64, release_artifact_url,
+        sha256_bytes, sign_metadata_bytes, stable_json,
+    };
+
+    const TEST_SEED: [u8; 32] = [7u8; 32];
+
+    fn test_key() -> (SigningKey, [u8; 32]) {
+        let key = SigningKey::from_bytes(&TEST_SEED);
+        let public = key.verifying_key().to_bytes();
+        (key, public)
+    }
+
+    fn candidate() -> ReleaseCandidate {
+        ReleaseCandidate {
+            version: "0.2.0".to_string(),
+            tag: "v0.2.0".to_string(),
+            notes: "更新说明".to_string(),
+        }
+    }
+
+    fn signed_update(artifact_bytes: &[u8]) -> (ReleaseCandidate, Vec<u8>, Vec<u8>, [u8; 32]) {
+        let (key, public) = test_key();
+        let file_name = "RustDeskLocal.exe";
+        let artifact = UpdateArtifact {
+            platform: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            format: "exe".to_string(),
+            url: release_artifact_url(RELEASE_BASE_URL, "v0.2.0", file_name),
+            file_name: file_name.to_string(),
+            size: artifact_bytes.len() as u64,
+            sha256: sha256_bytes(artifact_bytes),
+        };
+        let metadata = build_metadata(
+            RELEASE_BASE_URL,
+            "v0.2.0",
+            "0.2.0",
+            "2026-12-27T10:00:00Z",
+            vec![artifact],
+        )
+        .unwrap();
+        let metadata_bytes = stable_json(&metadata).unwrap();
+        let signature_bytes = stable_json(&sign_metadata_bytes(&metadata_bytes, &key)).unwrap();
+        (candidate(), metadata_bytes, signature_bytes, public)
+    }
 
     #[test]
     fn 版本号解析与比较() {
@@ -396,40 +495,119 @@ mod tests {
     }
 
     #[test]
-    fn 解析最新发布并挑选可执行文件与校验文件() {
+    fn 解析最新发布并检查签名元数据资产() {
         let json = r#"{
             "tag_name": "v0.2.0",
             "body": "更新说明",
             "assets": [
-                {"name": "RustDeskLocal-0.2.0-windows-x64.zip", "browser_download_url": "https://github.com/x/y/releases/download/v0.2.0/a.zip"},
-                {"name": "RustDeskLocal.exe", "browser_download_url": "https://github.com/x/y/releases/download/v0.2.0/RustDeskLocal.exe"},
-                {"name": "RustDeskLocal.exe.sha256", "browser_download_url": "https://github.com/x/y/releases/download/v0.2.0/RustDeskLocal.exe.sha256"}
+                {"name": "RustDeskLocal.exe"},
+                {"name": "rustdesklocal-update.json"},
+                {"name": "rustdesklocal-update.json.sig"}
             ]
         }"#;
-        let info = parse_latest_release(json, "0.1.0").unwrap().unwrap();
-        assert_eq!(info.version, "0.2.0");
-        assert_eq!(info.tag, "v0.2.0");
-        assert!(info.exe_url.ends_with("RustDeskLocal.exe"));
-        assert!(info.sha256_url.as_deref().unwrap().ends_with(".sha256"));
-        assert_eq!(info.notes, "更新说明");
+        let candidate = parse_release_candidate(json, "0.1.0").unwrap().unwrap();
+        assert_eq!(candidate.version, "0.2.0");
+        assert_eq!(candidate.tag, "v0.2.0");
+        assert_eq!(candidate.notes, "更新说明");
         // 已是最新版本
-        assert!(parse_latest_release(json, "0.2.0").unwrap().is_none());
-        // 缺少可执行文件
-        let bad = r#"{"tag_name":"v0.3.0","assets":[]}"#;
-        assert!(parse_latest_release(bad, "0.1.0").is_err());
+        assert!(parse_release_candidate(json, "0.2.0").unwrap().is_none());
+        // 缺少签名更新元数据
+        let missing = r#"{"tag_name":"v0.3.0","assets":[{"name":"RustDeskLocal.exe"}]}"#;
+        let err = parse_release_candidate(missing, "0.1.0").unwrap_err();
+        assert!(err.contains("签名更新元数据"), "{err}");
+        // 缺少签名文件
+        let missing_sig =
+            r#"{"tag_name":"v0.3.0","assets":[{"name":"rustdesklocal-update.json"}]}"#;
+        let err = parse_release_candidate(missing_sig, "0.1.0").unwrap_err();
+        assert!(err.contains("签名更新元数据"), "{err}");
         // 非法版本号
-        assert!(parse_latest_release(r#"{"tag_name":"nightly"}"#, "0.1.0").is_err());
+        assert!(parse_release_candidate(r#"{"tag_name":"nightly"}"#, "0.1.0").is_err());
+        // 非法标签
+        assert!(parse_release_candidate(r#"{"tag_name":"../v0.2.0"}"#, "0.1.0").is_err());
     }
 
     #[test]
-    fn 校验和解析与摘要计算() {
-        let data = b"hello rustdesk local";
-        let hex = sha256_hex(data);
-        assert_eq!(hex.len(), 64);
+    fn 验签元数据后生成更新信息() {
+        let payload = b"new exe bytes";
+        let (candidate, metadata_bytes, signature_bytes, public) = signed_update(payload);
+        let info = resolve_update_with_key(&candidate, &metadata_bytes, &signature_bytes, &public)
+            .unwrap();
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.tag, "v0.2.0");
         assert_eq!(
-            parse_sha256_text(&format!("{hex}  RustDeskLocal.exe\n")),
-            Some(hex)
+            info.artifact_url,
+            format!("{RELEASE_BASE_URL}/v0.2.0/RustDeskLocal.exe")
         );
-        assert!(parse_sha256_text("not-a-hash").is_none());
+        assert_eq!(info.artifact_size, payload.len() as u64);
+        assert_eq!(info.artifact_sha256, sha256_bytes(payload));
+        assert_eq!(info.notes, "更新说明");
+
+        // 篡改元数据后应拒绝
+        let mut tampered = metadata_bytes.clone();
+        let pos = tampered.iter().position(|b| *b == b'2').unwrap();
+        tampered[pos] = b'3';
+        let err =
+            resolve_update_with_key(&candidate, &tampered, &signature_bytes, &public).unwrap_err();
+        assert!(err.contains("验签失败"), "{err}");
+        // 使用其它公钥应拒绝
+        let other_public = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let err =
+            resolve_update_with_key(&candidate, &metadata_bytes, &signature_bytes, &other_public)
+                .unwrap_err();
+        assert!(err.contains("验签失败"), "{err}");
+    }
+
+    #[test]
+    fn 下载内容大小与摘要校验() {
+        let payload = b"new exe bytes";
+        let (candidate, metadata_bytes, signature_bytes, public) = signed_update(payload);
+        let info = resolve_update_with_key(&candidate, &metadata_bytes, &signature_bytes, &public)
+            .unwrap();
+        assert!(validate_downloaded_artifact(&info, payload).is_ok());
+
+        let err = validate_downloaded_artifact(&info, b"short").unwrap_err();
+        assert!(err.contains("大小"), "{err}");
+        let mut modified = payload.to_vec();
+        modified[0] ^= 0xff;
+        let err = validate_downloaded_artifact(&info, &modified).unwrap_err();
+        assert!(err.contains("校验失败"), "{err}");
+    }
+
+    #[test]
+    fn 从本地文件生成制品并校验签名工具流程() {
+        let dir = std::env::temp_dir().join(format!(
+            "restdesk-updater-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("RustDeskLocal.exe");
+        std::fs::write(&exe, b"exe-payload").unwrap();
+        let artifact =
+            artifact_from_path("windows", "x86_64", "exe", &exe, RELEASE_BASE_URL, "v0.2.0")
+                .unwrap();
+        let metadata = build_metadata(
+            RELEASE_BASE_URL,
+            "v0.2.0",
+            "0.2.0",
+            "2026-12-27T10:00:00Z",
+            vec![artifact],
+        )
+        .unwrap();
+        let (key, public) = test_key();
+        let metadata_bytes = stable_json(&metadata).unwrap();
+        let signature_bytes = stable_json(&sign_metadata_bytes(&metadata_bytes, &key)).unwrap();
+        let info =
+            resolve_update_with_key(&candidate(), &metadata_bytes, &signature_bytes, &public)
+                .unwrap();
+        assert_eq!(info.artifact_size, b"exe-payload".len() as u64);
+        // 签名种子规范 Base64 校验工具可正常编码公钥
+        assert!(!encode_base64(&public).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

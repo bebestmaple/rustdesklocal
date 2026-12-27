@@ -42,6 +42,10 @@ lcov.info
 *.local.toml
 .cargo/config.local.toml
 .local-ci/credentials*
+# 更新签名种子等本地发布密钥，严禁提交
+.update-key/
+*.seed
+*.seed.b64
 
 # IDE 与编辑器
 .idea/

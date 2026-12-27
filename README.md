@@ -70,7 +70,7 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **会话期间保持屏幕常亮**：参照 RustDesk，可分别设置传出会话（本机控制其它电脑）与传入会话（本机被控）期间保持系统与屏幕常亮，默认开启。
 - **双重认证（2FA）与受信任设备**：参照 RustDesk，可启用 TOTP 动态验证码校验（RFC 6238，Base32 密钥经本机密钥加密保存），主控端连接时需额外输入身份验证器中的 6 位验证码；通过验证时可勾选「记住此设备（30 天）」，被控端仅保存令牌摘要，设置页可查看并移除受信任设备，期间该主控端免验证码连接。
 - **端口转发**：参照 RustDesk 的本地端口转发，会话内可把本机 `127.0.0.1` 端口经被控端转发到其可达的局域网目标地址（如 `127.0.0.1:3389`），支持多连接与随时停止；被控端只允许连接私有/回环地址。
-- **自动更新**：设置页可手动检查更新，也可开启启动时自动检查；从 GitHub Releases 下载新版 `RustDeskLocal.exe` 并校验 SHA256，替换当前程序后自动重启（仅 Windows）。
+- **自动更新**：设置页可手动检查更新，也可开启启动时自动检查；从 GitHub Releases 读取签名更新元数据（`rustdesklocal-update.json` 与 `.sig`），验证 Ed25519 签名后下载新版 `RustDeskLocal.exe`，按签名元数据校验大小与 SHA256，替换当前程序后自动重启（仅 Windows）。
 - **防火墙放行与 UAC 提权**：设置页提供「以管理员身份重启（UAC 提权）」按钮（参照 RustDesk Elevate 通过 `ShellExecuteW(runas)` 重新启动自身，成功后退出当前实例）；防火墙规则块默认折叠，展开后可「一键放行（需管理员权限）」调用 `netsh` 添加 UDP 发现与 TCP 控制入站规则，并展示可复制的命令。
 - **命令行**：`--selftest`（真实截屏 + 本机回环连接自检）、`--version`、`--help`。
 
@@ -227,6 +227,7 @@ RustDeskLocal --help / -h                  打印帮助
 │   ├── restdesk-recording/    会话录制公共实现：MJPEG AVI 写入器、后台录制线程与会话级录制开关（主控端 outgoing / 被控端 incoming 共用）
 │   ├── restdesk-host/         被控端：并发连接管理、挑战响应认证、会话推流/输入/剪贴板/隐私屏/双向文件/音频采集编码（支持按配置热切换输入设备与语音通话切换默认麦克风）、视频 QoS（video_qos.rs）、传入会话自动录制
 │   ├── restdesk-client/       主控端：连接认证、加密协商、帧接收、上传/下载/取消/目录/续传、音频解码播放、语音通话（麦克风采集与接听状态）、会话录制（复用 restdesk-recording）、事件分发
+│   ├── restdesk-update/       更新元数据 Ed25519 验签校验、制品摘要校验与发布签发工具（restdesk-update-signer）
 │   └── restdesk-app/          桌面 GUI（eframe/egui）
 │       └── src/
 │           ├── main.rs        程序入口与命令行解析
@@ -238,7 +239,7 @@ RustDeskLocal --help / -h                  打印帮助
 │           ├── session/       会话帧解码管线与端口转发
 │           └── ui/            主题与会话视图（session_view/ 按渲染、文件管理、文件传输、剪贴板与控制窗口拆分）
 ├── docs/architecture.md       架构设计文档
-├── scripts/                   本地/CI 打包与 Release 发布脚本
+├── scripts/                   本地/CI 打包、更新元数据签名校验与 Release 发布脚本
 ├── .editorconfig              编辑器编码与缩进规范
 ├── .gitignore
 ├── Cargo.toml                 Cargo workspace 配置
@@ -253,7 +254,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 70 + 传输 24 + 平台 75 + 被控端 87 + 主控端 66（12 单测 + 54 集成）+ 录制 9 + 桌面端 99 = 430 项；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
+# 全量单元/集成测试（协议 70 + 传输 24 + 平台 75 + 被控端 87 + 主控端 66（12 单测 + 54 集成）+ 录制 9 + 更新验签 10 + 桌面端 101 = 442 项；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
 cargo test --workspace
 
 # 构建发布版
@@ -262,6 +263,23 @@ cargo build --release -p restdesk-app
 # 程序自检（真实截屏 + 加密回环连接，需要已解锁的可见桌面会话）
 Start-Process .\target\release\RustDeskLocal.exe -ArgumentList '--selftest','--out','selftest-output' -Wait
 ```
+
+## 发布与更新签名
+
+```powershell
+# 1. 打包发行产物（正式版本使用 vX.Y.Z 标签格式）
+pwsh -NoProfile -File ./scripts/package.ps1 -Version v0.1.0
+
+# 2. 配置更新签名种子环境变量后，生成并校验 Ed25519 签名更新元数据
+$env:RUSTDESK_UPDATE_ED25519_SEED = '<32 字节种子的规范 Base64>'
+pwsh -NoProfile -File ./scripts/sign-update.ps1 -Tag v0.1.0
+
+# 3. 推送 v* 标签后由 GitHub Actions 自动打包、签名、校验并发布 Release
+```
+
+- 签名种子只存放在本地被忽略目录或 GitHub Actions Secret，不得提交仓库；CI 发布 tag 前需在仓库 Actions Secrets 中配置 `RUSTDESK_UPDATE_ED25519_SEED`，未配置时发布会失败，避免发布无签名的更新元数据。
+- 验签公钥内嵌在 `crates/restdesk-update/src/lib.rs` 的 `TRUSTED_UPDATE_PUBLIC_KEY`；`restdesk-update-signer check-key` 会校验新种子派生的公钥与内嵌公钥一致。
+- Release 先上传 zip/exe 及 `.sha256`，随后上传 `.json.sig`，最后上传 `rustdesklocal-update.json`；已发布签名更新元数据的 Release 不允许覆盖，修正产物需使用新 tag。
 
 ## 许可
 

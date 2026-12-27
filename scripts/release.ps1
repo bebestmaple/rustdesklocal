@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-  将 dist/ 中已打包的产物发布到 GitHub Release。
+  将 dist/ 中已打包并签名的产物发布到 GitHub Release。
 .DESCRIPTION
   需要已安装 gh CLI，并通过 GH_TOKEN/GITHUB_TOKEN 提供仓库写权限。
-  若对应 tag 的 Release 已存在，则覆盖上传产物；否则新建 Release。
+  先上传制品与校验文件，再上传签名与更新元数据；更新元数据最后发布，
+  已发布签名更新元数据的 Release 不允许覆盖，修正产物必须使用新的 tag。
 .PARAMETER Tag
   Git tag，例如 v0.1.0。
 .PARAMETER Dist
@@ -35,15 +36,20 @@ try {
     if ($null -eq $zip) {
         throw "未找到发行包 $distPath/RustDeskLocal-$Tag-windows-x64.zip，请先运行 scripts/package.ps1"
     }
-    $assets = @(
+    $metadataName = "rustdesklocal-update.json"
+    $signatureName = "rustdesklocal-update.json.sig"
+    $rawExe = Join-Path $distPath "RustDeskLocal.exe"
+    $metadata = Join-Path $distPath $metadataName
+    $signature = Join-Path $distPath $signatureName
+    $artifacts = @(
         $zip.FullName,
         "$($zip.FullName).sha256",
-        (Join-Path $distPath "RustDeskLocal.exe"),
-        (Join-Path $distPath "RustDeskLocal.exe.sha256")
+        $rawExe,
+        "$rawExe.sha256"
     )
-    foreach ($asset in $assets) {
+    foreach ($asset in ($artifacts + @($signature, $metadata))) {
         if (-not (Test-Path -LiteralPath $asset)) {
-            throw "缺少发布资产：$asset"
+            throw "缺少发布资产：$asset（tag 发布前需运行 scripts/sign-update.ps1）"
         }
     }
 
@@ -55,29 +61,47 @@ RustDeskLocal $Tag（Windows x64，仅局域网使用，MIT License）
 - 随机/永久/混合密码验证、点击审批、会话权限与 IP 黑白名单
 - 隐私屏、剪贴板文本/富文本/图片/文件双向同步
 - 文件传输（目录递归、断点续传）与独立远程文件管理器
-- 文字聊天（双向）与只读模式
+- 文字聊天（双向）、只读模式与会话键盘快捷键
 - 帧级加密、禁止本机连本机、系统托盘/开机自启/防火墙放行
+- Ed25519 签名的更新元数据与 SHA256 校验，支持应用内自动更新
 
 校验文件：请下载后核对 SHA256；开源许可见发行包内 LICENSE。
 "@
 
     # 先探测 Release 是否已存在；查询失败不应中断后续创建流程
     $ErrorActionPreference = "Continue"
-    & gh release view $Tag --json tagName *> $null
+    $existingJson = & gh release view $Tag --json assets 2>$null
     $releaseExists = ($LASTEXITCODE -eq 0)
     $ErrorActionPreference = "Stop"
 
     if ($releaseExists) {
-        & gh release upload $Tag @assets --clobber
-        if ($LASTEXITCODE -ne 0) {
-            throw "上传现有 Release 资产失败"
+        $existingAssets = @()
+        if (-not [string]::IsNullOrWhiteSpace(($existingJson -join ""))) {
+            $existingAssets = @((($existingJson -join "") | ConvertFrom-Json).assets | ForEach-Object { $_.name })
+        }
+        if ($existingAssets -contains $metadataName) {
+            throw "Release $Tag 已发布签名更新元数据，不允许覆盖；请使用新的 tag 重新发布"
         }
     }
     else {
-        & gh release create $Tag @assets --title "RustDeskLocal $Tag" --notes $notes --verify-tag
+        & gh release create $Tag --title "RustDeskLocal $Tag" --notes $notes --verify-tag
         if ($LASTEXITCODE -ne 0) {
             throw "创建 GitHub Release 失败"
         }
+    }
+
+    # 制品先上传，随后上传签名，最后上传元数据供客户端发现更新
+    & gh release upload $Tag @artifacts --clobber
+    if ($LASTEXITCODE -ne 0) {
+        throw "上传 Release 制品失败"
+    }
+    & gh release upload $Tag $signature --clobber
+    if ($LASTEXITCODE -ne 0) {
+        throw "上传更新签名失败"
+    }
+    & gh release upload $Tag $metadata
+    if ($LASTEXITCODE -ne 0) {
+        throw "上传签名更新元数据失败"
     }
     Write-Output "已发布 GitHub Release：$Tag"
 }

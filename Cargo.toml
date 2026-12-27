@@ -7,6 +7,7 @@ members = [
     "crates/restdesk-recording",
     "crates/restdesk-host",
     "crates/restdesk-client",
+    "crates/restdesk-update",
     "crates/restdesk-app",
 ]
 
@@ -25,6 +26,7 @@ restdesk-platform = { path = "crates/restdesk-platform" }
 restdesk-recording = { path = "crates/restdesk-recording" }
 restdesk-host = { path = "crates/restdesk-host" }
 restdesk-client = { path = "crates/restdesk-client" }
+restdesk-update = { path = "crates/restdesk-update" }
 
 # 通用依赖
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +35,9 @@ log = "0.4"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
+base64 = "0.22"
+# 更新元数据签名校验（纯 Rust 实现，避免引入系统加密库与额外构建依赖）
+ed25519-dalek = "2"
 rand = "0.8"
 jpeg-encoder = "0.7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }

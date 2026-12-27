@@ -266,7 +266,7 @@ impl RustDeskLocalApp {
                     ui.label(RichText::new("更新").strong().size(15.0));
                     theme::help_icon(
                         ui,
-                        "从 GitHub Releases 检查最新版本，下载后校验 SHA256 再替换当前程序并重新启动。",
+                        "从 GitHub Releases 检查最新版本，验证签名与 SHA256 后替换当前程序并重新启动。",
                     );
                 });
                 ui.add_space(6.0);
