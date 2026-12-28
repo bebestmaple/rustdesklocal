@@ -17,6 +17,6 @@ pub use recording::{
 };
 pub use session::{
     ClientEvent, ClientSession, ConnectError, ConnectOptions, DEFAULT_CONNECT_TIMEOUT,
-    FILE_CHUNK_SIZE, FileTransferUpdate, HEARTBEAT_TIMEOUT, PING_INTERVAL, TransferDirection,
-    file_fingerprint,
+    FILE_CHUNK_SIZE, FileTransferUpdate, HEARTBEAT_TIMEOUT, MultiClipboardsContent, PING_INTERVAL,
+    TransferDirection, file_fingerprint,
 };

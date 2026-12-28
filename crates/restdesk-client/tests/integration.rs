@@ -19,9 +19,10 @@ use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState, SystemBackend};
 use restdesk_platform::{ClipboardAccess, CursorShape, CursorSnapshot, PrivacyShield};
 use restdesk_protocol::{
-    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, ConnType, CursorDataMsg, EncryptionMode, FrameKind,
-    InputEvent, KeyCode, MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode,
-    SystemActionKind, VerificationMethod,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, CLIPBOARD_FORMAT_EXCEL_XML, ClipboardEntry,
+    ClipboardFormat, ConnType, CursorDataMsg, EncryptionMode, FrameKind, InputEvent, KeyCode,
+    MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, SystemActionKind,
+    VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -265,7 +266,7 @@ fn 正确密码连接并完成完整会话流程() {
     let got = wait_for(
         &session,
         Duration::from_secs(3),
-        |e| matches!(e, ClientEvent::Clipboard(t) if t == "来自被控端的剪贴板"),
+        |e| matches!(e, ClientEvent::Clipboards(c) if c.text.as_deref() == Some("来自被控端的剪贴板")),
     );
     assert!(got.is_some(), "主控端应收到被控端剪贴板变化");
 
@@ -273,12 +274,15 @@ fn 正确密码连接并完成完整会话流程() {
     let deadline = Instant::now() + Duration::from_millis(800);
     let mut looped_back = false;
     while Instant::now() < deadline {
-        if let Ok(ClientEvent::Clipboard(t)) = session.events().try_recv() {
-            if t == "来自主控端的剪贴板" {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Clipboards(c)) if c.text.as_deref() == Some("来自主控端的剪贴板") =>
+            {
                 looped_back = true;
             }
-        } else {
-            sleep(Duration::from_millis(5));
+            Ok(ClientEvent::Clipboard(t)) if t == "来自主控端的剪贴板" => {
+                looped_back = true;
+            }
+            _ => sleep(Duration::from_millis(5)),
         }
     }
     assert!(!looped_back, "被控端不应回发主控端刚写入的剪贴板内容");
@@ -1052,15 +1056,17 @@ fn 剪贴板图片支持双向同步() {
     // 被控端 -> 主控端
     let host_png = sample_png(12, 8, b"host-image");
     backend.clipboard().lock().unwrap().set_image_png(&host_png);
-    let ev = wait_for(&session, Duration::from_secs(4), |e| {
-        matches!(e, ClientEvent::ClipboardImage { .. })
-    });
+    let ev = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |e| matches!(e, ClientEvent::Clipboards(c) if c.has_image()),
+    );
     match ev {
-        Some(ClientEvent::ClipboardImage { width, height, png }) => {
-            assert_eq!((width, height), (12, 8));
-            assert_eq!(png, host_png);
+        Some(ClientEvent::Clipboards(content)) => {
+            assert_eq!((content.image_width, content.image_height), (12, 8));
+            assert_eq!(content.image_png.as_deref(), Some(host_png.as_slice()));
         }
-        other => panic!("应收到剪贴板图片事件: {other:?}"),
+        other => panic!("应收到多格式剪贴板图片事件: {other:?}"),
     }
 
     // 主控端 -> 被控端
@@ -1393,7 +1399,7 @@ fn 大文本剪贴板分块双向同步() {
     assert!(host_text.len() > restdesk_protocol::MAX_FRAME_LEN);
     assert!(backend.clipboard().lock().unwrap().set_text(&host_text));
     let got = wait_for(&session, Duration::from_secs(15), |e| match e {
-        ClientEvent::Clipboard(t) => t == &host_text,
+        ClientEvent::Clipboards(c) => c.text.as_deref() == Some(host_text.as_str()),
         _ => false,
     });
     assert!(got.is_some(), "主控端应收到完整的大文本剪贴板事件");
@@ -1860,12 +1866,12 @@ fn 富文本剪贴板可双向同步html与rtf() {
     let got = wait_for(&session, Duration::from_secs(3), |e| {
         matches!(
             e,
-            ClientEvent::ClipboardRich { html: Some(h), rtf: Some(r), text: Some(t), svg: Some(s), excel_xml: Some(x) }
-                if h == "<i>被控端</i>"
-                    && r == r"{\rtf1\i 被控端}"
-                    && t == "被控端"
-                    && s == r#"<svg><circle r="2"/></svg>"#
-                    && x == "<Workbook><Worksheet/></Workbook>"
+            ClientEvent::Clipboards(c)
+                if c.html.as_deref() == Some("<i>被控端</i>")
+                    && c.rtf.as_deref() == Some(r"{\rtf1\i 被控端}")
+                    && c.text.as_deref() == Some("被控端")
+                    && c.svg.as_deref() == Some(r#"<svg><circle r="2"/></svg>"#)
+                    && c.excel_xml.as_deref() == Some("<Workbook><Worksheet/></Workbook>")
         )
     });
     assert!(
@@ -1889,6 +1895,96 @@ fn 富文本剪贴板可双向同步html与rtf() {
     );
     session.close();
     assert!(wait_until(Duration::from_secs(4), || !_state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 多格式剪贴板在一次同步中同时保留文本富文本与图片() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+
+    // 被控端 -> 主控端：一次写入并推送文本 + HTML + RTF + SVG + Excel XML + PNG
+    let host_png = sample_png(4, 3, b"multi-host-image");
+    {
+        let cb = backend.clipboard();
+        let mut cb = cb.lock().unwrap();
+        assert!(cb.set_multi(
+            Some("被控端文本"),
+            Some("<b>被控端 HTML</b>"),
+            Some(r"{\rtf1\b 被控端 RTF}"),
+            Some("<svg><rect width=\"1\" height=\"1\"/></svg>"),
+            Some("<Workbook><Worksheet/></Workbook>"),
+            Some(&host_png),
+        ));
+    }
+    let got = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |e| matches!(e, ClientEvent::Clipboards(c) if c.has_image()),
+    );
+    match got {
+        Some(ClientEvent::Clipboards(content)) => {
+            assert_eq!(content.text.as_deref(), Some("被控端文本"));
+            assert_eq!(content.html.as_deref(), Some("<b>被控端 HTML</b>"));
+            assert_eq!(content.rtf.as_deref(), Some(r"{\rtf1\b 被控端 RTF}"));
+            assert_eq!(
+                content.svg.as_deref(),
+                Some("<svg><rect width=\"1\" height=\"1\"/></svg>")
+            );
+            assert_eq!(
+                content.excel_xml.as_deref(),
+                Some("<Workbook><Worksheet/></Workbook>")
+            );
+            assert_eq!(content.image_png.as_deref(), Some(host_png.as_slice()));
+            assert_eq!((content.image_width, content.image_height), (4, 3));
+            assert_eq!(content.format_count(), 6);
+        }
+        other => panic!("应收到包含全部格式的 MultiClipboards 事件: {other:?}"),
+    }
+
+    // 主控端 -> 被控端：一次发送同样 6 种格式，被控端应全部原子写入
+    let client_png = sample_png(5, 2, b"multi-client-image");
+    session
+        .send_multi_clipboards(vec![
+            ClipboardEntry::text(ClipboardFormat::Text, "主控端文本"),
+            ClipboardEntry::text(ClipboardFormat::Rtf, r"{\rtf1 主控端 RTF}"),
+            ClipboardEntry::text(ClipboardFormat::Html, "<i>主控端 HTML</i>"),
+            ClipboardEntry::png(client_png.clone(), 5, 2),
+            ClipboardEntry::text(ClipboardFormat::ImageSvg, "<svg/>"),
+            ClipboardEntry::bytes(
+                ClipboardFormat::Special,
+                b"<Workbook/>".to_vec(),
+                CLIPBOARD_FORMAT_EXCEL_XML,
+            ),
+        ])
+        .unwrap();
+    let ok = wait_until(Duration::from_secs(4), || {
+        let cb = backend.clipboard();
+        let mut cb = cb.lock().unwrap();
+        cb.get_text().as_deref() == Some("主控端文本")
+            && cb.get_html().as_deref() == Some("<i>主控端 HTML</i>")
+            && cb.get_rtf().as_deref() == Some(r"{\rtf1 主控端 RTF}")
+            && cb.get_svg().as_deref() == Some("<svg/>")
+            && cb.get_excel_xml().as_deref() == Some("<Workbook/>")
+            && cb.get_image_png().as_deref() == Some(client_png.as_slice())
+    });
+    if !ok {
+        let cb = backend.clipboard();
+        let mut cb = cb.lock().unwrap();
+        panic!(
+            "被控端剪贴板应同时保留主控端发来的全部格式，实际 text={:?} html={:?} rtf={:?} svg={:?} excel={:?} png={:?}",
+            cb.get_text(),
+            cb.get_html(),
+            cb.get_rtf(),
+            cb.get_svg(),
+            cb.get_excel_xml(),
+            cb.get_image_png()
+        );
+    }
+
+    session.close();
     host.stop();
 }
 

@@ -945,6 +945,229 @@ impl ClipboardRichMsg {
     }
 }
 
+/// 剪贴板中可同时携带的格式（参照 RustDesk 的 `ClipboardFormat`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardFormat {
+    /// 纯文本（UTF-8）
+    #[default]
+    Text,
+    /// RTF 富文本（UTF-8）
+    Rtf,
+    /// HTML 片段（UTF-8，不含 CF_HTML 头）
+    Html,
+    /// 原始 RGBA 像素（`width * height * 4` 字节）
+    ImageRgba,
+    /// PNG 图片字节
+    ImagePng,
+    /// SVG 矢量图文本（UTF-8）
+    ImageSvg,
+    /// 平台专有格式，名称见 `ClipboardEntry::special_name`
+    Special,
+}
+
+/// Excel 专用 `XML Spreadsheet` 剪贴板格式名（参照 RustDesk 的 `CLIPBOARD_FORMAT_EXCEL_XML_SPREADSHEET`）。
+pub const CLIPBOARD_FORMAT_EXCEL_XML: &str = "XML Spreadsheet";
+/// 一次 MultiClipboards 最多携带的格式条目数。
+pub const MAX_MULTI_CLIPBOARD_ENTRIES: usize = 32;
+/// 单条剪贴板格式解压后允许的最大字节数。
+pub const MAX_MULTI_CLIPBOARD_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+/// 一次 MultiClipboards 全部格式解压后的总字节上限。
+pub const MAX_MULTI_CLIPBOARD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// 单条剪贴板格式内容（参照 RustDesk 的 `Clipboard` 消息）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub format: ClipboardFormat,
+    /// 线上内容；`compress=true` 时为 zlib 压缩后的数据，解压后才是原始内容
+    pub content: Vec<u8>,
+    /// 内容是否经过压缩（仅在压缩后严格更小时启用，与 RustDesk 一致）
+    pub compress: bool,
+    /// 图片宽度（仅 ImageRgba/ImagePng）
+    pub width: u32,
+    /// 图片高度（仅 ImageRgba/ImagePng）
+    pub height: u32,
+    /// 平台专有格式名（仅 Special，例如 `XML Spreadsheet`）
+    pub special_name: String,
+}
+
+impl ClipboardEntry {
+    /// 构造文本类条目；内容压缩后更小时自动启用压缩。
+    pub fn text(format: ClipboardFormat, text: &str) -> Self {
+        let (content, compress) = compress_if_smaller(text.as_bytes().to_vec());
+        Self {
+            format,
+            content,
+            compress,
+            width: 0,
+            height: 0,
+            special_name: String::new(),
+        }
+    }
+
+    /// 构造自定义字节条目（Special / ImageSvg / RTF 等）；自动尝试压缩。
+    pub fn bytes(format: ClipboardFormat, data: Vec<u8>, special_name: impl Into<String>) -> Self {
+        let (content, compress) = compress_if_smaller(data);
+        Self {
+            format,
+            content,
+            compress,
+            width: 0,
+            height: 0,
+            special_name: special_name.into(),
+        }
+    }
+
+    /// 构造 PNG 图片条目（PNG 已压缩，不再二次压缩，与 RustDesk 一致）。
+    pub fn png(png: Vec<u8>, width: u32, height: u32) -> Self {
+        Self {
+            format: ClipboardFormat::ImagePng,
+            content: png,
+            compress: false,
+            width,
+            height,
+            special_name: String::new(),
+        }
+    }
+
+    /// 构造原始 RGBA 像素条目（自动尝试压缩，与 RustDesk 一致）。
+    pub fn rgba(rgba: Vec<u8>, width: u32, height: u32) -> Self {
+        let (content, compress) = compress_if_smaller(rgba);
+        Self {
+            format: ClipboardFormat::ImageRgba,
+            content,
+            compress,
+            width,
+            height,
+            special_name: String::new(),
+        }
+    }
+
+    /// 结构是否合法（不含解压校验）。
+    pub fn is_valid(&self) -> bool {
+        if self.content.is_empty() || self.content.len() > MAX_MULTI_CLIPBOARD_ENTRY_BYTES {
+            return false;
+        }
+        match self.format {
+            ClipboardFormat::Special => !self.special_name.is_empty(),
+            ClipboardFormat::ImageRgba => {
+                let Some(pixels) = (self.width as usize)
+                    .checked_mul(self.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                else {
+                    return false;
+                };
+                if self.compress {
+                    self.width > 0 && self.height > 0 && pixels <= MAX_MULTI_CLIPBOARD_ENTRY_BYTES
+                } else {
+                    pixels == self.content.len() && pixels > 0
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// 解码出未压缩的原始内容，并限制解压后的单条大小。
+    pub fn decoded_content(&self) -> Result<Vec<u8>, ProtocolError> {
+        if self.content.is_empty() || self.content.len() > MAX_MULTI_CLIPBOARD_ENTRY_BYTES {
+            return Err(ProtocolError::Protobuf(
+                "剪贴板条目内容长度非法".to_string(),
+            ));
+        }
+        if !self.compress {
+            return Ok(self.content.clone());
+        }
+        use std::io::Read;
+        let mut decoder = flate2::read::ZlibDecoder::new(self.content.as_slice());
+        let mut out = Vec::new();
+        decoder
+            .by_ref()
+            .take(MAX_MULTI_CLIPBOARD_ENTRY_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| ProtocolError::Protobuf("剪贴板条目压缩数据损坏".to_string()))?;
+        if out.is_empty() || out.len() > MAX_MULTI_CLIPBOARD_ENTRY_BYTES {
+            return Err(ProtocolError::Protobuf(
+                "剪贴板条目解压后大小非法".to_string(),
+            ));
+        }
+        if self.format == ClipboardFormat::ImageRgba
+            && out.len()
+                != (self.width as usize)
+                    .saturating_mul(self.height as usize)
+                    .saturating_mul(4)
+        {
+            return Err(ProtocolError::Protobuf(
+                "RGBA 剪贴板图片尺寸不匹配".to_string(),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn compress_if_smaller(data: Vec<u8>) -> (Vec<u8>, bool) {
+    if data.is_empty() {
+        return (data, false);
+    }
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    if encoder.write_all(&data).is_ok()
+        && let Ok(compressed) = encoder.finish()
+        && compressed.len() < data.len()
+    {
+        return (compressed, true);
+    }
+    (data, false)
+}
+
+/// 双向：一次同步剪贴板中同时存在的全部格式（参照 RustDesk 的 `MultiClipboards`）。
+///
+/// 一次复制可能同时提供纯文本、HTML、RTF、SVG、Excel XML 与图片等多种格式，
+/// 接收端按自身支持能力一次性写入本机剪贴板，避免只保留其中一种格式。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultiClipboardsMsg {
+    pub clipboards: Vec<ClipboardEntry>,
+}
+
+impl MultiClipboardsMsg {
+    /// 结构是否合法：至少一条、条目数不超过上限、每条格式合法。
+    pub fn is_valid(&self) -> bool {
+        !self.clipboards.is_empty()
+            && self.clipboards.len() <= MAX_MULTI_CLIPBOARD_ENTRIES
+            && self.clipboards.iter().all(ClipboardEntry::is_valid)
+            && self
+                .clipboards
+                .iter()
+                .map(|c| c.content.len())
+                .sum::<usize>()
+                <= MAX_MULTI_CLIPBOARD_TOTAL_BYTES
+    }
+
+    /// 解压全部条目并校验累计大小不超过总上限；返回 `compress=false` 的解压后条目。
+    pub fn decoded(&self) -> Result<Vec<ClipboardEntry>, ProtocolError> {
+        if !self.is_valid() {
+            return Err(ProtocolError::Protobuf(
+                "MultiClipboards 内容非法".to_string(),
+            ));
+        }
+        let mut out = Vec::with_capacity(self.clipboards.len());
+        let mut total = 0usize;
+        for entry in &self.clipboards {
+            let content = entry.decoded_content()?;
+            total = total.saturating_add(content.len());
+            if total > MAX_MULTI_CLIPBOARD_TOTAL_BYTES {
+                return Err(ProtocolError::Protobuf(
+                    "MultiClipboards 解压后总大小超过上限".to_string(),
+                ));
+            }
+            out.push(ClipboardEntry {
+                content,
+                compress: false,
+                ..entry.clone()
+            });
+        }
+        Ok(out)
+    }
+}
+
 /// 客户端 -> 服务端：心跳探测。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PingMsg {

@@ -26,16 +26,16 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
-    AuthResult, ByeMsg, Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType,
-    CursorDataMsg, CursorPositionMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg,
-    DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
-    FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, OwnedVideoFrame,
+    AuthResult, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
+    ClipboardFormat, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
+    DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart,
+    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
+    MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OwnedVideoFrame,
     PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
     SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
     VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload, decode_msg,
-    decode_video_payload, encode_file_chunk, encode_image_payload, encode_msg,
-    is_valid_switch_uuid,
+    decode_video_payload, encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -354,11 +354,58 @@ struct FileJob {
     dest_dir: String,
 }
 
+/// 被控端一次 MultiClipboards 推送中解码出的全部可用格式。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultiClipboardsContent {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub svg: Option<String>,
+    pub excel_xml: Option<String>,
+    pub image_png: Option<Vec<u8>>,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
+impl MultiClipboardsContent {
+    /// 是否没有任何可用格式。
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.html.is_none()
+            && self.rtf.is_none()
+            && self.svg.is_none()
+            && self.excel_xml.is_none()
+            && self.image_png.is_none()
+    }
+
+    /// 携带的格式数量（用于界面提示“同时同步 N 种格式”）。
+    pub fn format_count(&self) -> usize {
+        [
+            self.text.is_some(),
+            self.html.is_some(),
+            self.rtf.is_some(),
+            self.svg.is_some(),
+            self.excel_xml.is_some(),
+            self.image_png.is_some(),
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+    }
+
+    /// 是否包含图片格式。
+    pub fn has_image(&self) -> bool {
+        self.image_png.is_some()
+    }
+}
+
 /// 主控端收到的事件。
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     /// 收到一帧屏幕画面（JPEG 原始数据）
     Frame(OwnedVideoFrame),
+    /// 被控端一次剪贴板同步携带的全部格式（参照 RustDesk 的 MultiClipboards）
+    Clipboards(MultiClipboardsContent),
     /// 被控端剪贴板文本变化
     Clipboard(String),
     /// 被控端剪贴板图片变化（PNG 数据及宽高）
@@ -793,31 +840,50 @@ impl ClientSession {
         write_locked(&self.writer, FrameKind::Input, &payload).map_err(|e| e.to_string())
     }
 
-    /// 发送剪贴板文本到被控端（写入被控端系统剪贴板）。
-    pub fn send_clipboard(&self, text: &str) -> Result<(), String> {
+    /// 检查当前会话是否允许同步剪贴板（摄像头与独立文件传输会话不允许）。
+    fn ensure_clipboard_allowed(&self) -> Result<(), String> {
         if self.is_view_camera() {
             return Err("查看摄像头会话不支持剪贴板同步".to_string());
         }
         if self.is_file_transfer() {
             return Err("文件传输会话不支持剪贴板同步".to_string());
         }
-        let msg = ClipboardMsg {
-            text: text.to_string(),
+        Ok(())
+    }
+
+    /// 一次发送多种剪贴板格式（参照 RustDesk 的 MultiClipboards）。
+    ///
+    /// 同一份剪贴板中同时存在的文本、HTML、RTF、SVG、Excel XML 与 PNG 图片
+    /// 会打包为一条消息发出；超过单帧阈值时自动走 `ClipboardChunk` 分块。
+    pub fn send_multi_clipboards(&self, entries: Vec<ClipboardEntry>) -> Result<(), String> {
+        self.ensure_clipboard_allowed()?;
+        let msg = MultiClipboardsMsg {
+            clipboards: entries,
         };
+        if !msg.is_valid() {
+            return Err("多格式剪贴板内容为空、条目过多或单条超过上限".to_string());
+        }
         let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         write_clipboard_payload(
             &mut writer,
-            FrameKind::Clipboard,
+            FrameKind::MultiClipboards,
             &payload,
-            ClipboardChunkKind::Text,
+            ClipboardChunkKind::Multi,
             id,
         )
         .map_err(|e| e.to_string())
     }
 
+    /// 发送剪贴板文本到被控端（以单一 Text 条目走 MultiClipboards）。
+    pub fn send_clipboard(&self, text: &str) -> Result<(), String> {
+        self.send_multi_clipboards(vec![ClipboardEntry::text(ClipboardFormat::Text, text)])
+    }
+
     /// 发送剪贴板富文本（HTML / RTF / 纯文本回退 / SVG / Excel XML）到被控端。
+    ///
+    /// 全部非空格式打包在同一条 MultiClipboards 中同时送达。
     pub fn send_clipboard_rich(
         &self,
         html: Option<&str>,
@@ -826,42 +892,19 @@ impl ClientSession {
         svg: Option<&str>,
         excel_xml: Option<&str>,
     ) -> Result<(), String> {
-        if self.is_file_transfer() {
-            return Err("文件传输会话不支持剪贴板同步".to_string());
-        }
-        let msg = ClipboardRichMsg {
-            html: html.map(str::to_string),
-            rtf: rtf.map(str::to_string),
-            text: text.map(str::to_string),
-            svg: svg.map(str::to_string),
-            excel_xml: excel_xml.map(str::to_string),
-        };
-        if msg.is_empty() {
+        let entries = build_clipboard_entries(text, html, rtf, svg, excel_xml, None);
+        if entries.is_empty() {
             return Err("富文本内容为空".to_string());
         }
-        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
-        let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        write_clipboard_payload(
-            &mut writer,
-            FrameKind::ClipboardRich,
-            &payload,
-            ClipboardChunkKind::Rich,
-            id,
-        )
-        .map_err(|e| e.to_string())
+        self.send_multi_clipboards(entries)
     }
 
-    /// 发送剪贴板图片（PNG）到被控端。
+    /// 发送剪贴板图片（PNG）到被控端（以单一 ImagePng 条目走 MultiClipboards）。
     pub fn send_clipboard_image(&self, width: u32, height: u32, png: &[u8]) -> Result<(), String> {
-        if self.is_file_transfer() {
-            return Err("文件传输会话不支持剪贴板同步".to_string());
-        }
         if png.is_empty() {
             return Err("图片数据为空".to_string());
         }
-        let payload = encode_image_payload(width, height, png);
-        write_locked(&self.writer, FrameKind::ClipboardImage, &payload).map_err(|e| e.to_string())
+        self.send_multi_clipboards(vec![ClipboardEntry::png(png.to_vec(), width, height)])
     }
 
     /// 请求被控端调整推流参数（帧率 1..=60，JPEG 质量 10..=95，缩放 25..=100%）。
@@ -1962,6 +2005,98 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 按统一顺序构造多格式剪贴板条目（文本、RTF、HTML、SVG、Excel XML 与可选 PNG 图片）。
+fn build_clipboard_entries(
+    text: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&str>,
+    svg: Option<&str>,
+    excel_xml: Option<&str>,
+    image_png: Option<&[u8]>,
+) -> Vec<ClipboardEntry> {
+    let mut entries = Vec::new();
+    if let Some(text) = text.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Text, text));
+    }
+    if let Some(rtf) = rtf.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Rtf, rtf));
+    }
+    if let Some(html) = html.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Html, html));
+    }
+    if let Some(png) = image_png.filter(|p| !p.is_empty()) {
+        let (w, h) = restdesk_client_image_dimensions(png);
+        entries.push(ClipboardEntry::png(png.to_vec(), w, h));
+    }
+    if let Some(svg) = svg.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::ImageSvg, svg));
+    }
+    if let Some(xml) = excel_xml.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::bytes(
+            ClipboardFormat::Special,
+            xml.as_bytes().to_vec(),
+            CLIPBOARD_FORMAT_EXCEL_XML,
+        ));
+    }
+    entries
+}
+
+/// 从 PNG 头部读取宽高，非法 PNG 返回 `(0, 0)`。
+fn restdesk_client_image_dimensions(png: &[u8]) -> (u32, u32) {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() >= 24 && &png[0..8] == SIG && &png[12..16] == b"IHDR" {
+        (
+            u32::from_be_bytes([png[16], png[17], png[18], png[19]]),
+            u32::from_be_bytes([png[20], png[21], png[22], png[23]]),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+/// 解码 MultiClipboards 消息为界面可直接使用的多格式内容。
+fn decode_multi_clipboards(msg: MultiClipboardsMsg) -> Option<MultiClipboardsContent> {
+    let decoded = match msg.decoded() {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("忽略非法或损坏的多格式剪贴板消息: {e}");
+            return None;
+        }
+    };
+    let mut content = MultiClipboardsContent::default();
+    for entry in decoded {
+        match entry.format {
+            ClipboardFormat::Text => content.text = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::Html => content.html = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::Rtf => content.rtf = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::ImageSvg => content.svg = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::ImagePng => {
+                content.image_width = entry.width;
+                content.image_height = entry.height;
+                content.image_png = Some(entry.content);
+            }
+            ClipboardFormat::ImageRgba => {
+                if content.image_png.is_none() {
+                    content.image_png =
+                        restdesk_platform::rgba_to_png(&entry.content, entry.width, entry.height);
+                    content.image_width = entry.width;
+                    content.image_height = entry.height;
+                }
+            }
+            ClipboardFormat::Special => {
+                if entry.special_name == CLIPBOARD_FORMAT_EXCEL_XML {
+                    content.excel_xml = String::from_utf8(entry.content).ok();
+                }
+            }
+        }
+    }
+    if content.is_empty() {
+        None
+    } else {
+        Some(content)
+    }
+}
+
 /// 后台读线程：收帧、收剪贴板（文本/图片/文件列表）、收显示器/隐私屏/下载事件与心跳应答，
 /// 并每隔 [`PING_INTERVAL`] 发送一次 Ping。
 fn reader_loop(
@@ -2153,6 +2288,13 @@ fn reader_loop(
                             let _ = tx.send(ClientEvent::Clipboard(msg.text));
                         }
                     }
+                    FrameKind::MultiClipboards => {
+                        if let Ok(msg) = decode_msg::<MultiClipboardsMsg>(&payload) {
+                            if let Some(content) = decode_multi_clipboards(msg) {
+                                let _ = tx.send(ClientEvent::Clipboards(content));
+                            }
+                        }
+                    }
                     FrameKind::ClipboardImage => match decode_image_payload(&payload) {
                         Ok(img) => {
                             let _ = tx.send(ClientEvent::ClipboardImage {
@@ -2177,6 +2319,13 @@ fn reader_loop(
                         }
                     }
                     FrameKind::ClipboardChunk => match clipboard_chunks.accept(&payload) {
+                        Ok(Some((ClipboardChunkKind::Multi, data))) => {
+                            if let Ok(msg) = decode_msg::<MultiClipboardsMsg>(&data) {
+                                if let Some(content) = decode_multi_clipboards(msg) {
+                                    let _ = tx.send(ClientEvent::Clipboards(content));
+                                }
+                            }
+                        }
                         Ok(Some((ClipboardChunkKind::Text, data))) => {
                             if let Ok(msg) = decode_msg::<ClipboardMsg>(&data) {
                                 let _ = tx.send(ClientEvent::Clipboard(msg.text));

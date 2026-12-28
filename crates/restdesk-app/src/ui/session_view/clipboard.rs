@@ -1,7 +1,8 @@
 use super::*;
 
 impl SessionView {
-    /// 本机剪贴板发生变化：优先按文件列表处理（复制文件/目录 → 远程粘贴），其次图片，最后文本。
+    /// 本机剪贴板发生变化：把当前剪贴板中同时存在的文本、HTML、RTF、SVG、Excel XML 与图片
+    /// 打包为一条 MultiClipboards 同时发往被控端；文件列表优先单独走远程文件剪贴板通道。
     pub(super) fn sync_local_clipboard(&mut self) {
         let files = self.local_clipboard.get_files();
         if !files.is_empty() {
@@ -20,6 +21,7 @@ impl SessionView {
                     self.last_synced_clip = None;
                     self.last_synced_image = None;
                     self.last_synced_rich = None;
+                    self.last_synced_multi = None;
                     self.set_notice(format!(
                         "检测到复制的 {} 个文件，正在发送到被控端剪贴板（Ctrl+V 可粘贴）…",
                         files.len()
@@ -32,88 +34,104 @@ impl SessionView {
             }
             return;
         }
-        if let Some(png) = self.local_clipboard.get_image_png() {
-            let sig = image_signature(&png);
-            if self.last_synced_image == Some(sig) {
-                return;
-            }
-            match image::load_from_memory(&png) {
-                Ok(img) => {
-                    let (w, h) = (img.width(), img.height());
-                    match self.session.send_clipboard_image(w, h, &png) {
-                        Ok(()) => {
-                            self.last_synced_image = Some(sig);
-                            self.last_synced_clip = None;
-                            self.last_synced_files = None;
-                            self.last_synced_rich = None;
-                            self.set_notice(format!("已同步本机剪贴板图片（{w}×{h}）"));
-                        }
-                        Err(e) => {
-                            log::warn!("发送剪贴板图片失败: {e}");
-                            self.set_notice(format!("发送剪贴板图片失败：{e}"));
-                        }
-                    }
-                }
-                Err(e) => log::debug!("本机剪贴板图片无法解码，跳过同步: {e}"),
-            }
+
+        // 一次读取当前剪贴板的全部可用格式，避免只同步优先级最高的一种。
+        let text = self.local_clipboard.get_text().filter(|s| !s.is_empty());
+        let html = self.local_clipboard.get_html().filter(|s| !s.is_empty());
+        let rtf = self.local_clipboard.get_rtf().filter(|s| !s.is_empty());
+        let svg = self.local_clipboard.get_svg().filter(|s| !s.is_empty());
+        let excel_xml = self
+            .local_clipboard
+            .get_excel_xml()
+            .filter(|s| !s.is_empty());
+        let mut png = self
+            .local_clipboard
+            .get_image_png()
+            .filter(|p| !p.is_empty());
+        let mut image_dims = png
+            .as_deref()
+            .and_then(|p| image::load_from_memory(p).ok())
+            .map(|img| (img.width(), img.height()));
+        // 无法解码的图片不阻塞其他文本/富文本格式同步。
+        if png.is_some() && image_dims.is_none() {
+            log::debug!("本机剪贴板图片无法解码，本次仅同步其他格式");
+            png = None;
+            image_dims = None;
+        }
+        let has_content = text.is_some()
+            || html.is_some()
+            || rtf.is_some()
+            || svg.is_some()
+            || excel_xml.is_some()
+            || png.is_some();
+        if !has_content {
             return;
         }
-        // 富文本（HTML / RTF / SVG / Excel XML）优先于纯文本，保留字体、颜色、链接、矢量图与表格格式
-        let html = self.local_clipboard.get_html();
-        let rtf = self.local_clipboard.get_rtf();
-        let svg = self.local_clipboard.get_svg();
-        let excel_xml = self.local_clipboard.get_excel_xml();
-        let fallback_text = self.local_clipboard.get_text();
-        if html.is_some() || rtf.is_some() || svg.is_some() || excel_xml.is_some() {
-            let sig = rich_signature(
-                html.as_deref(),
-                rtf.as_deref(),
-                fallback_text.as_deref(),
-                svg.as_deref(),
-                excel_xml.as_deref(),
-            );
-            if self.last_synced_rich == Some(sig) {
-                return;
-            }
-            match self.session.send_clipboard_rich(
-                html.as_deref(),
-                rtf.as_deref(),
-                fallback_text.as_deref(),
-                svg.as_deref(),
-                excel_xml.as_deref(),
-            ) {
-                Ok(()) => {
-                    self.last_synced_rich = Some(sig);
-                    self.last_synced_clip = fallback_text;
-                    self.last_synced_files = None;
-                    self.last_synced_image = None;
-                    self.clipboard_flash = Some(Instant::now());
-                    self.set_notice(if svg.is_some() {
-                        "已同步本机剪贴板矢量图（SVG）"
-                    } else if excel_xml.is_some() {
-                        "已同步本机剪贴板表格（Excel XML）"
-                    } else if html.is_some() {
-                        "已同步本机剪贴板富文本（HTML）"
-                    } else {
-                        "已同步本机剪贴板富文本（RTF）"
-                    });
-                }
-                Err(e) => log::debug!("发送富文本剪贴板失败: {e}"),
-            }
+
+        let sig = multi_clipboard_signature(
+            text.as_deref(),
+            html.as_deref(),
+            rtf.as_deref(),
+            svg.as_deref(),
+            excel_xml.as_deref(),
+            png.as_deref(),
+        );
+        if self.last_synced_multi == Some(sig) {
             return;
         }
-        if let Some(text) = fallback_text {
-            let is_echo = self.last_synced_clip.as_deref() == Some(text.as_str());
-            if !text.is_empty() && !is_echo {
-                if let Err(e) = self.session.send_clipboard(&text) {
-                    log::debug!("发送剪贴板失败: {e}");
-                } else {
-                    self.last_synced_clip = Some(text);
-                    self.last_synced_files = None;
-                    self.last_synced_image = None;
-                    self.last_synced_rich = None;
-                    self.clipboard_flash = Some(Instant::now());
-                }
+
+        // 条目顺序与协议/被控端保持一致：文本、RTF、HTML、图片、SVG、Excel XML。
+        let mut entries = Vec::new();
+        if let Some(text) = text.as_deref() {
+            entries.push(ClipboardEntry::text(ClipboardFormat::Text, text));
+        }
+        if let Some(rtf) = rtf.as_deref() {
+            entries.push(ClipboardEntry::text(ClipboardFormat::Rtf, rtf));
+        }
+        if let Some(html) = html.as_deref() {
+            entries.push(ClipboardEntry::text(ClipboardFormat::Html, html));
+        }
+        if let (Some(png), Some((w, h))) = (png.as_deref(), image_dims) {
+            entries.push(ClipboardEntry::png(png.to_vec(), w, h));
+        }
+        if let Some(svg) = svg.as_deref() {
+            entries.push(ClipboardEntry::text(ClipboardFormat::ImageSvg, svg));
+        }
+        if let Some(xml) = excel_xml.as_deref() {
+            entries.push(ClipboardEntry::bytes(
+                ClipboardFormat::Special,
+                xml.as_bytes().to_vec(),
+                restdesk_protocol::CLIPBOARD_FORMAT_EXCEL_XML,
+            ));
+        }
+        match self.session.send_multi_clipboards(entries) {
+            Ok(()) => {
+                let content = MultiClipboardsContent {
+                    text: text.clone(),
+                    html: html.clone(),
+                    rtf: rtf.clone(),
+                    svg: svg.clone(),
+                    excel_xml: excel_xml.clone(),
+                    image_png: png.clone(),
+                    image_width: image_dims.map(|(w, _)| w).unwrap_or(0),
+                    image_height: image_dims.map(|(_, h)| h).unwrap_or(0),
+                };
+                self.last_synced_multi = Some(sig);
+                self.last_synced_clip = text;
+                self.last_synced_image = png.as_deref().map(image_signature);
+                self.last_synced_rich = Some(rich_signature(
+                    html.as_deref(),
+                    rtf.as_deref(),
+                    self.last_synced_clip.as_deref(),
+                    svg.as_deref(),
+                    excel_xml.as_deref(),
+                ));
+                self.last_synced_files = None;
+                self.clipboard_flash = Some(Instant::now());
+                self.set_notice(clipboard_sync_notice("本机", &content));
+            }
+            Err(e) => {
+                log::debug!("发送多格式剪贴板失败: {e}");
             }
         }
     }

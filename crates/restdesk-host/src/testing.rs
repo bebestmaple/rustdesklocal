@@ -298,6 +298,21 @@ impl ClipboardAccess for SharedClipboard {
             .set_rich_ext(html, rtf, text, svg, excel_xml)
     }
 
+    fn set_multi(
+        &mut self,
+        text: Option<&str>,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
+        image_png: Option<&[u8]>,
+    ) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_multi(text, html, rtf, svg, excel_xml, image_png)
+    }
+
     fn get_svg(&mut self) -> Option<String> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).get_svg()
     }

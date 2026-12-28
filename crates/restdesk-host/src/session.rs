@@ -24,24 +24,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
     AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
-    ScreenSource,
+    ScreenSource, rgba_to_png,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex};
 use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
 use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg, Challenge,
-    ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
-    DirRequest, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel,
-    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_PORT_FORWARD_CHUNK,
+    ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
+    CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ClipboardMsg,
+    ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg, DirRequest, DisplayInfo,
+    DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
+    FilePullRequest, FileResult, InputEvent, MAX_PORT_FORWARD_CHUNK, MultiClipboardsMsg,
     PermissionInfoMsg, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
     SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
     decode_file_chunk, decode_image_payload, decode_msg, decode_port_forward_data,
-    encode_file_chunk, encode_image_payload, encode_msg, encode_port_forward_data,
-    encode_video_payload,
+    encode_file_chunk, encode_msg, encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -703,6 +703,7 @@ pub fn handle_connection(
         } else {
             Some(files_signature(&initial_files))
         }));
+    let last_multi: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let remote_batches: Arc<Mutex<RemoteBatches>> = Arc::new(Mutex::new(RemoteBatches::default()));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -787,6 +788,7 @@ pub fn handle_connection(
         let last_rich = Arc::clone(&last_rich);
         let last_image = Arc::clone(&last_image);
         let last_files_sig = Arc::clone(&last_files_sig);
+        let last_multi = Arc::clone(&last_multi);
         let remote_batches = Arc::clone(&remote_batches);
         let permissions = Arc::clone(&permissions_handle);
         thread::Builder::new()
@@ -800,6 +802,7 @@ pub fn handle_connection(
                     &last_rich,
                     &last_image,
                     &last_files_sig,
+                    &last_multi,
                     &remote_batches,
                     &permissions,
                     &stop,
@@ -1144,12 +1147,43 @@ pub fn handle_connection(
                         );
                     }
                 }
+                FrameKind::MultiClipboards => {
+                    if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
+                        log::debug!("剪贴板权限未开启，忽略多格式剪贴板同步");
+                        clipboard_chunks.reset();
+                    } else if let Ok(msg) = decode_msg::<MultiClipboardsMsg>(&payload) {
+                        apply_remote_clipboard_multi(
+                            &clipboard,
+                            msg,
+                            &last_clip,
+                            &last_rich,
+                            &last_image,
+                            &last_files_sig,
+                            &last_multi,
+                            &remote_batches,
+                        );
+                    }
+                }
                 FrameKind::ClipboardChunk => {
                     if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
                         log::debug!("剪贴板权限未开启，忽略分块剪贴板同步");
                         clipboard_chunks.reset();
                     } else {
                         match clipboard_chunks.accept(&payload) {
+                            Ok(Some((ClipboardChunkKind::Multi, data))) => {
+                                if let Ok(msg) = decode_msg::<MultiClipboardsMsg>(&data) {
+                                    apply_remote_clipboard_multi(
+                                        &clipboard,
+                                        msg,
+                                        &last_clip,
+                                        &last_rich,
+                                        &last_image,
+                                        &last_files_sig,
+                                        &last_multi,
+                                        &remote_batches,
+                                    );
+                                }
+                            }
                             Ok(Some((ClipboardChunkKind::Text, data))) => {
                                 if let Ok(msg) = decode_msg::<ClipboardMsg>(&data) {
                                     apply_remote_clipboard_text(
@@ -2975,6 +3009,146 @@ fn apply_remote_clipboard_rich(
     }
 }
 
+/// 根据剪贴板快照构造 MultiClipboards 条目（文本/RTF/HTML/图片/SVG/Excel XML 同时携带）。
+fn build_multi_entries(
+    text: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&str>,
+    svg: Option<&str>,
+    excel_xml: Option<&str>,
+    image_png: Option<&[u8]>,
+) -> Vec<ClipboardEntry> {
+    let mut entries = Vec::new();
+    if let Some(text) = text.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Text, text));
+    }
+    if let Some(rtf) = rtf.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Rtf, rtf));
+    }
+    if let Some(html) = html.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Html, html));
+    }
+    if let Some(png) = image_png.filter(|p| !p.is_empty()) {
+        let (w, h) = png_dimensions(png);
+        entries.push(ClipboardEntry::png(png.to_vec(), w, h));
+    }
+    if let Some(svg) = svg.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::ImageSvg, svg));
+    }
+    if let Some(xml) = excel_xml.filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::bytes(
+            ClipboardFormat::Special,
+            xml.as_bytes().to_vec(),
+            CLIPBOARD_FORMAT_EXCEL_XML,
+        ));
+    }
+    entries
+}
+
+/// 计算整组多格式剪贴板条目的指纹，用于避免重复推送与防回环。
+fn multi_signature(entries: &[ClipboardEntry]) -> u64 {
+    let mut data = Vec::new();
+    for entry in entries {
+        let tag: u8 = match entry.format {
+            ClipboardFormat::Text => 0,
+            ClipboardFormat::Rtf => 1,
+            ClipboardFormat::Html => 2,
+            ClipboardFormat::ImageRgba => 3,
+            ClipboardFormat::ImagePng => 4,
+            ClipboardFormat::ImageSvg => 5,
+            ClipboardFormat::Special => 6,
+        };
+        data.push(tag);
+        data.extend_from_slice(&(entry.width as u64).to_be_bytes());
+        data.extend_from_slice(&(entry.height as u64).to_be_bytes());
+        data.extend_from_slice(&(entry.special_name.len() as u64).to_be_bytes());
+        data.extend_from_slice(entry.special_name.as_bytes());
+        data.extend_from_slice(&(entry.content.len() as u64).to_be_bytes());
+        data.extend_from_slice(&entry.content);
+    }
+    content_hash(&data)
+}
+
+/// 把主控端同步来的多格式剪贴板一次性写入本机剪贴板，并登记防回环状态。
+fn apply_remote_clipboard_multi(
+    clipboard: &Mutex<Box<dyn ClipboardAccess>>,
+    msg: MultiClipboardsMsg,
+    last_clip: &Mutex<Option<String>>,
+    last_rich: &Mutex<Option<u64>>,
+    last_image: &Mutex<Option<u64>>,
+    last_files_sig: &Mutex<Option<u64>>,
+    last_multi: &Mutex<Option<u64>>,
+    remote_batches: &Mutex<RemoteBatches>,
+) {
+    let decoded = match msg.decoded() {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("忽略非法或损坏的多格式剪贴板消息: {e}");
+            return;
+        }
+    };
+    let mut text: Option<String> = None;
+    let mut html: Option<String> = None;
+    let mut rtf: Option<String> = None;
+    let mut svg: Option<String> = None;
+    let mut excel_xml: Option<String> = None;
+    let mut png: Option<Vec<u8>> = None;
+    for entry in decoded {
+        match entry.format {
+            ClipboardFormat::Text => text = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::Html => html = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::Rtf => rtf = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::ImageSvg => svg = String::from_utf8(entry.content).ok(),
+            ClipboardFormat::ImagePng => png = Some(entry.content),
+            ClipboardFormat::ImageRgba => {
+                // 同时携带 PNG 时优先无损 PNG，RGBA 仅作兜底
+                if png.is_none() {
+                    png = rgba_to_png(&entry.content, entry.width, entry.height);
+                }
+            }
+            ClipboardFormat::Special => {
+                if entry.special_name == CLIPBOARD_FORMAT_EXCEL_XML {
+                    excel_xml = String::from_utf8(entry.content).ok();
+                }
+            }
+        }
+    }
+    let entries = build_multi_entries(
+        text.as_deref(),
+        html.as_deref(),
+        rtf.as_deref(),
+        svg.as_deref(),
+        excel_xml.as_deref(),
+        png.as_deref(),
+    );
+    if entries.is_empty() {
+        log::warn!("多格式剪贴板消息不含可识别的格式，已忽略");
+        return;
+    }
+    let ok = lock_clip(clipboard).set_multi(
+        text.as_deref(),
+        html.as_deref(),
+        rtf.as_deref(),
+        svg.as_deref(),
+        excel_xml.as_deref(),
+        png.as_deref(),
+    );
+    if ok {
+        let rich = rich_hash(&html, &rtf, &text, &svg, &excel_xml);
+        let image_hash = png.as_deref().map(content_hash);
+        let sig = multi_signature(&entries);
+        *lock_mutex(last_multi) = Some(sig);
+        *lock_mutex(last_clip) = text;
+        *lock_mutex(last_rich) = rich;
+        *lock_mutex(last_image) = image_hash;
+        *lock_mutex(last_files_sig) = None;
+        lock_mutex(remote_batches).clear();
+        log::debug!("已写入远端多格式剪贴板（{} 种格式）", entries.len());
+    } else {
+        log::warn!("写入多格式剪贴板失败");
+    }
+}
+
 fn clipboard_loop(
     clipboard: &Mutex<Box<dyn ClipboardAccess>>,
     writer: &Mutex<Conn>,
@@ -2983,6 +3157,7 @@ fn clipboard_loop(
     last_rich: &Mutex<Option<u64>>,
     last_image: &Mutex<Option<u64>>,
     last_files_sig: &Mutex<Option<u64>>,
+    last_multi: &Mutex<Option<u64>>,
     remote_batches: &Mutex<RemoteBatches>,
     permissions: &Arc<RwLock<Permissions>>,
     stop: &AtomicBool,
@@ -3054,6 +3229,7 @@ fn clipboard_loop(
                     *lock_mutex(last_clip) = None;
                     *lock_mutex(last_rich) = None;
                     *lock_mutex(last_image) = None;
+                    *lock_mutex(last_multi) = None;
                 }
                 Err(e) => {
                     log::debug!("推送远端剪贴板文件列表失败（连接已断开）: {e}");
@@ -3063,93 +3239,26 @@ fn clipboard_loop(
             continue;
         }
 
-        // 2. 图片其次
-        if let Some(png) = image_png.filter(|p| !p.is_empty()) {
-            let hash = content_hash(&png);
-            if lock_mutex(last_image).as_ref() == Some(&hash) {
-                continue;
-            }
-            let (w, h) = png_dimensions(&png);
-            let payload = encode_image_payload(w, h, &png);
-            match write_locked(writer, FrameKind::ClipboardImage, &payload) {
-                Ok(()) => {
-                    *lock_mutex(last_image) = Some(hash);
-                    *lock_mutex(last_clip) = None;
-                    *lock_mutex(last_rich) = None;
-                    *lock_mutex(last_files_sig) = None;
-                    lock_mutex(remote_batches).clear();
-                }
-                Err(e) => {
-                    log::debug!("推送剪贴板图片失败（连接已断开）: {e}");
-                    break;
-                }
-            }
+        // 2. 其余全部格式打包为一条 MultiClipboards 同时同步（文本/RTF/HTML/图片/SVG/Excel XML）
+        let multi_entries = build_multi_entries(
+            text.as_deref(),
+            html.as_deref(),
+            rtf.as_deref(),
+            svg.as_deref(),
+            excel_xml.as_deref(),
+            image_png.as_deref(),
+        );
+        if multi_entries.is_empty() {
             continue;
         }
-
-        // 3. 富文本（HTML / RTF / SVG / Excel XML），优先于纯文本以保留格式
-        let rich = ClipboardRichMsg {
-            html: html.filter(|s| !s.is_empty()),
-            rtf: rtf.filter(|s| !s.is_empty()),
-            text: text.clone().filter(|s| !s.is_empty()),
-            svg: svg.filter(|s| !s.is_empty()),
-            excel_xml: excel_xml.filter(|s| !s.is_empty()),
+        let sig = multi_signature(&multi_entries);
+        if *lock_mutex(last_multi) == Some(sig) {
+            continue;
+        }
+        let multi = MultiClipboardsMsg {
+            clipboards: multi_entries,
         };
-        // 仅当确实带有扩展富文本格式时才走富文本帧；只有纯文本仍走 Clipboard 帧保持兼容
-        if rich.html.is_some()
-            || rich.rtf.is_some()
-            || rich.svg.is_some()
-            || rich.excel_xml.is_some()
-        {
-            let sig = rich_hash(
-                &rich.html,
-                &rich.rtf,
-                &rich.text,
-                &rich.svg,
-                &rich.excel_xml,
-            );
-            if *lock_mutex(last_rich) == sig {
-                continue;
-            }
-            let Ok(payload) = encode_msg(&rich) else {
-                continue;
-            };
-            next_clipboard_id = next_clipboard_id.wrapping_add(1);
-            if next_clipboard_id == 0 {
-                next_clipboard_id = 1;
-            }
-            match write_clipboard_locked(
-                writer,
-                FrameKind::ClipboardRich,
-                &payload,
-                ClipboardChunkKind::Rich,
-                next_clipboard_id,
-            ) {
-                Ok(()) => {
-                    *lock_mutex(last_rich) = sig;
-                    *lock_mutex(last_clip) = rich.text.clone();
-                    *lock_mutex(last_image) = None;
-                    *lock_mutex(last_files_sig) = None;
-                    lock_mutex(remote_batches).clear();
-                }
-                Err(e) => {
-                    log::debug!("推送剪贴板富文本失败（连接已断开）: {e}");
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // 4. 纯文本最后
-        let Some(text) = text else { continue };
-        if text.is_empty() {
-            continue;
-        }
-        // 与最近一次已同步的内容相同（例如由主控端写入），不回发形成环路
-        if lock_mutex(last_clip).as_deref() == Some(text.as_str()) {
-            continue;
-        }
-        let Ok(payload) = encode_msg(&ClipboardMsg { text: text.clone() }) else {
+        let Ok(payload) = encode_msg(&multi) else {
             continue;
         };
         next_clipboard_id = next_clipboard_id.wrapping_add(1);
@@ -3158,20 +3267,21 @@ fn clipboard_loop(
         }
         match write_clipboard_locked(
             writer,
-            FrameKind::Clipboard,
+            FrameKind::MultiClipboards,
             &payload,
-            ClipboardChunkKind::Text,
+            ClipboardChunkKind::Multi,
             next_clipboard_id,
         ) {
             Ok(()) => {
-                *lock_mutex(last_clip) = Some(text);
-                *lock_mutex(last_rich) = None;
-                *lock_mutex(last_image) = None;
+                *lock_mutex(last_multi) = Some(sig);
+                *lock_mutex(last_rich) = rich_hash(&html, &rtf, &text, &svg, &excel_xml);
+                *lock_mutex(last_image) = image_png.as_deref().map(content_hash);
                 *lock_mutex(last_files_sig) = None;
+                *lock_mutex(last_clip) = text;
                 lock_mutex(remote_batches).clear();
             }
             Err(e) => {
-                log::debug!("推送剪贴板失败（连接已断开）: {e}");
+                log::debug!("推送多格式剪贴板失败（连接已断开）: {e}");
                 break;
             }
         }

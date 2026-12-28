@@ -120,6 +120,8 @@ pub enum FrameKind {
     DisplayList = 45,
     /// 服务端 -> 客户端：会话权限实时变更推送（参照 RustDesk 的 PermissionInfo）
     PermissionInfo = 46,
+    /// 双向：一次同步剪贴板中同时存在的全部格式（参照 RustDesk 的 MultiClipboards）
+    MultiClipboards = 47,
 }
 
 impl FrameKind {
@@ -172,6 +174,7 @@ impl FrameKind {
             44 => Some(Self::ClipboardChunk),
             45 => Some(Self::DisplayList),
             46 => Some(Self::PermissionInfo),
+            47 => Some(Self::MultiClipboards),
             _ => None,
         }
     }
@@ -360,11 +363,12 @@ mod tests {
             FrameKind::ClipboardChunk,
             FrameKind::DisplayList,
             FrameKind::PermissionInfo,
+            FrameKind::MultiClipboards,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(47), None);
+        assert_eq!(FrameKind::from_u8(48), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

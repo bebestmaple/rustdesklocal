@@ -1320,31 +1320,7 @@ impl ClipboardAccess for WindowsClipboard {
     }
 
     fn set_image_png(&mut self, png: &[u8]) -> bool {
-        let Some(dib) = png_to_dib(png) else {
-            return false;
-        };
-        let png_fmt = png_format();
-        unsafe {
-            if !open_clipboard_with_retry() {
-                return false;
-            }
-            let ok = (|| {
-                if EmptyClipboard() == 0 {
-                    return false;
-                }
-                // 主格式用 CF_DIB，保证资源管理器/画图/Office 可直接粘贴
-                if !set_clipboard_bytes(CF_DIB, &dib) {
-                    return false;
-                }
-                // 同时写入 PNG 格式，供浏览器等优先读取无损图片
-                if png_fmt != 0 {
-                    let _ = set_clipboard_bytes(png_fmt, png);
-                }
-                true
-            })();
-            CloseClipboard();
-            ok
-        }
+        self.set_multi(None, None, None, None, None, Some(png))
     }
 
     fn get_html(&mut self) -> Option<String> {
@@ -1403,15 +1379,41 @@ impl ClipboardAccess for WindowsClipboard {
         svg: Option<&str>,
         excel_xml: Option<&str>,
     ) -> bool {
+        self.set_multi(text, html, rtf, svg, excel_xml, None)
+    }
+
+    fn set_multi(
+        &mut self,
+        text: Option<&str>,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
+        image_png: Option<&[u8]>,
+    ) -> bool {
         let html = html.filter(|s| !s.is_empty());
         let rtf = rtf.filter(|s| !s.is_empty());
         let text = text.filter(|s| !s.is_empty());
         let svg = svg.filter(|s| !s.is_empty());
         let excel_xml = excel_xml.filter(|s| !s.is_empty());
-        if html.is_none() && rtf.is_none() && text.is_none() && svg.is_none() && excel_xml.is_none()
+        let image_png = image_png.filter(|p| !p.is_empty());
+        if html.is_none()
+            && rtf.is_none()
+            && text.is_none()
+            && svg.is_none()
+            && excel_xml.is_none()
+            && image_png.is_none()
         {
             return false;
         }
+        // 图片先完成解码，避免打开剪贴板后再失败导致清空现有内容
+        let dib = match image_png {
+            Some(png) => match png_to_dib(png) {
+                Some(dib) => Some(dib),
+                None => return false,
+            },
+            None => None,
+        };
         unsafe {
             if !open_clipboard_with_retry() {
                 return false;
@@ -1465,6 +1467,17 @@ impl ClipboardAccess for WindowsClipboard {
                     let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
                     if !set_clipboard_bytes(CF_UNICODETEXT, &bytes) {
                         return false;
+                    }
+                }
+                if let (Some(png), Some(dib)) = (image_png, dib.as_deref()) {
+                    // 主格式用 CF_DIB，保证资源管理器/画图/Office 可直接粘贴
+                    if !set_clipboard_bytes(CF_DIB, dib) {
+                        return false;
+                    }
+                    // 同时写入 PNG 格式，供浏览器等优先读取无损图片
+                    let png_fmt = png_format();
+                    if png_fmt != 0 {
+                        let _ = set_clipboard_bytes(png_fmt, png);
                     }
                 }
                 true

@@ -1334,3 +1334,98 @@ fn 权限实时推送消息_protobuf_往返与缺省语义() {
     );
     assert_eq!(crate::FrameKind::PermissionInfo.as_u8(), 46);
 }
+
+#[test]
+fn 多格式剪贴板_protobuf_往返与压缩解压() {
+    use crate::message::{
+        CLIPBOARD_FORMAT_EXCEL_XML, ClipboardEntry, ClipboardFormat, MAX_MULTI_CLIPBOARD_ENTRIES,
+        MultiClipboardsMsg,
+    };
+
+    let long_text = "多格式剪贴板同步测试 ".repeat(200);
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+    let msg = MultiClipboardsMsg {
+        clipboards: vec![
+            ClipboardEntry::text(ClipboardFormat::Text, &long_text),
+            ClipboardEntry::text(ClipboardFormat::Html, "<b>你好</b>"),
+            ClipboardEntry::text(ClipboardFormat::Rtf, r"{\rtf1\ansi 你好}"),
+            ClipboardEntry::text(ClipboardFormat::ImageSvg, "<svg/>"),
+            ClipboardEntry::bytes(
+                ClipboardFormat::Special,
+                br#"<?mso-application progid="Excel.Sheet"?>"#.to_vec(),
+                CLIPBOARD_FORMAT_EXCEL_XML,
+            ),
+            ClipboardEntry::png(png.clone(), 4, 3),
+        ],
+    };
+    assert!(msg.is_valid());
+    // 重复文本压缩后严格更小，应启用压缩；PNG 不再二次压缩
+    assert!(msg.clipboards[0].compress);
+    assert!(!msg.clipboards[5].compress);
+
+    let encoded = encode_msg(&msg).unwrap();
+    let decoded: MultiClipboardsMsg = decode_msg(&encoded).unwrap();
+    assert_eq!(decoded, msg);
+    let plain = decoded.decoded().unwrap();
+    assert_eq!(plain[0].content, long_text.as_bytes());
+    assert_eq!(plain[1].content, "<b>你好</b>".as_bytes());
+    assert_eq!(plain[4].special_name, CLIPBOARD_FORMAT_EXCEL_XML);
+    assert_eq!(plain[5].content, png);
+    assert!(plain.iter().all(|entry| !entry.compress));
+
+    // 空条目、无效专有格式名、超过条目上限均被拒绝
+    let empty = MultiClipboardsMsg { clipboards: vec![] };
+    assert!(!empty.is_valid());
+    assert!(encode_msg(&empty).is_err());
+    let bad_special = MultiClipboardsMsg {
+        clipboards: vec![ClipboardEntry {
+            format: ClipboardFormat::Special,
+            content: b"x".to_vec(),
+            ..Default::default()
+        }],
+    };
+    assert!(!bad_special.is_valid());
+    assert!(encode_msg(&bad_special).is_err());
+    let too_many = MultiClipboardsMsg {
+        clipboards: vec![
+            ClipboardEntry::text(ClipboardFormat::Text, "x");
+            MAX_MULTI_CLIPBOARD_ENTRIES + 1
+        ],
+    };
+    assert!(!too_many.is_valid());
+
+    // 损坏的压缩数据必须被拒绝，不能无限解压
+    let corrupt = MultiClipboardsMsg {
+        clipboards: vec![ClipboardEntry {
+            format: ClipboardFormat::Text,
+            content: vec![0x78, 0x9c, 0xff, 0xff, 0xff],
+            compress: true,
+            ..Default::default()
+        }],
+    };
+    assert!(corrupt.decoded().is_err());
+
+    // RGBA 压缩条目解压后长度必须与宽高一致
+    let rgba_ok = MultiClipboardsMsg {
+        clipboards: vec![ClipboardEntry::rgba(vec![0u8; 4 * 4 * 4], 4, 4)],
+    };
+    assert!(rgba_ok.is_valid());
+    let rgba_plain = rgba_ok.decoded().unwrap();
+    assert_eq!(rgba_plain[0].content.len(), 4 * 4 * 4);
+    let rgba_bad = MultiClipboardsMsg {
+        clipboards: vec![ClipboardEntry {
+            format: ClipboardFormat::ImageRgba,
+            content: vec![0u8; 4 * 4 * 4],
+            compress: false,
+            width: 4,
+            height: 3,
+            special_name: String::new(),
+        }],
+    };
+    assert!(!rgba_bad.is_valid());
+    assert_eq!(
+        crate::FrameKind::from_u8(47),
+        Some(crate::FrameKind::MultiClipboards)
+    );
+    assert_eq!(crate::FrameKind::MultiClipboards.as_u8(), 47);
+}

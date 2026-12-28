@@ -49,7 +49,7 @@ pub use audio_codec::{
     AudioEncoder, AudioPlayback, AudioPlayer, MAX_AUDIO_ZERO_COUNT, VoiceCaptureHandle,
 };
 pub use camera::{CameraInfo, create_camera_source, list_cameras};
-pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard};
+pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard, rgba_to_png};
 pub use cursor::{CursorShape, CursorSnapshot, MAX_CURSOR_DIMENSION, capture_cursor};
 pub use input::{InputSink, NullInputSink, RecordingInputSink, create_input_sink};
 pub use privacy::{

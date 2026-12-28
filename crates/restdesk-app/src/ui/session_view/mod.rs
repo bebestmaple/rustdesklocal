@@ -13,12 +13,14 @@ use eframe::egui::{
     self, Color32, Frame, Margin, Pos2, Rect, RichText, TextureHandle, TextureOptions,
 };
 use restdesk_client::{
-    AudioPlayer, ClientEvent, ClientSession, FileTransferUpdate, TransferDirection,
+    AudioPlayer, ClientEvent, ClientSession, FileTransferUpdate, MultiClipboardsContent,
+    TransferDirection,
 };
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
-    DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton,
-    PrivacyMode, RemoteFileEntry, SessionInfo, SystemActionKind, merged_display_info,
+    ClipboardEntry, ClipboardFormat, DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode,
+    KeyboardMode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo, SystemActionKind,
+    merged_display_info,
 };
 
 use crate::infra::file_dialog;
@@ -323,6 +325,87 @@ pub fn rich_signature(
     svg.hash(&mut hasher);
     excel_xml.hash(&mut hasher);
     hasher.finish()
+}
+
+/// 多格式剪贴板签名：覆盖一次 MultiClipboards 携带的全部格式，避免任一种格式变化漏同步或已同步内容回声。
+pub fn multi_clipboard_signature(
+    text: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&str>,
+    svg: Option<&str>,
+    excel_xml: Option<&str>,
+    image_png: Option<&[u8]>,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    html.hash(&mut hasher);
+    rtf.hash(&mut hasher);
+    svg.hash(&mut hasher);
+    excel_xml.hash(&mut hasher);
+    image_png.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 多格式剪贴板中实际携带的格式名称列表（按固定顺序）。
+pub fn clipboard_format_labels(
+    text: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&str>,
+    svg: Option<&str>,
+    excel_xml: Option<&str>,
+    has_image: bool,
+) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    if text.is_some() {
+        labels.push("文本");
+    }
+    if rtf.is_some() {
+        labels.push("RTF");
+    }
+    if html.is_some() {
+        labels.push("HTML");
+    }
+    if has_image {
+        labels.push("图片");
+    }
+    if svg.is_some() {
+        labels.push("SVG");
+    }
+    if excel_xml.is_some() {
+        labels.push("Excel 表格");
+    }
+    labels
+}
+
+/// 生成剪贴板同步提示：单格式沿用原有简短文案，多格式明确列出同时同步的格式。
+pub fn clipboard_sync_notice(prefix: &str, content: &MultiClipboardsContent) -> String {
+    let labels = clipboard_format_labels(
+        content.text.as_deref(),
+        content.html.as_deref(),
+        content.rtf.as_deref(),
+        content.svg.as_deref(),
+        content.excel_xml.as_deref(),
+        content.has_image(),
+    );
+    if labels.len() > 1 {
+        return format!(
+            "已同步{prefix}剪贴板（同时 {} 种格式：{}）",
+            labels.len(),
+            labels.join("、")
+        );
+    }
+    match labels.first().copied() {
+        Some("图片") => format!(
+            "已同步{prefix}剪贴板图片（{}×{}）",
+            content.image_width, content.image_height
+        ),
+        Some("SVG") => format!("已同步{prefix}剪贴板矢量图（SVG）"),
+        Some("Excel 表格") => format!("已同步{prefix}剪贴板表格（Excel XML）"),
+        Some("HTML") => format!("已同步{prefix}剪贴板富文本（HTML）"),
+        Some("RTF") => format!("已同步{prefix}剪贴板富文本（RTF）"),
+        Some(label) => format!("已同步{prefix}剪贴板{label}"),
+        None => String::new(),
+    }
 }
 
 /// 判断路径是否可发送（普通文件）。
@@ -706,6 +789,8 @@ pub struct SessionView {
     last_synced_image: Option<u64>,
     /// 最近一次已同步的富文本签名（HTML / RTF / 回退文本）
     last_synced_rich: Option<u64>,
+    /// 最近一次已同步的多格式剪贴板签名（MultiClipboards 全部格式）
+    last_synced_multi: Option<u64>,
     /// 最近一次已同步到剪贴板的文件列表签名
     last_synced_files: Option<String>,
     last_clip_poll: Instant,
@@ -909,6 +994,7 @@ impl SessionView {
             last_synced_clip: None,
             last_synced_image: None,
             last_synced_rich: None,
+            last_synced_multi: None,
             last_synced_files: None,
             last_clip_poll: Instant::now(),
             clipboard_flash: None,
@@ -1262,6 +1348,43 @@ impl SessionView {
                     self.voice_calling = false;
                     self.voice_pending = false;
                 }
+                Ok(ClientEvent::Clipboards(content)) => {
+                    if active && self.clipboard_sync {
+                        let ok = self.local_clipboard.set_multi(
+                            content.text.as_deref(),
+                            content.html.as_deref(),
+                            content.rtf.as_deref(),
+                            content.svg.as_deref(),
+                            content.excel_xml.as_deref(),
+                            content.image_png.as_deref(),
+                        );
+                        if ok {
+                            self.record_clipboard_seq();
+                            self.last_synced_multi = Some(multi_clipboard_signature(
+                                content.text.as_deref(),
+                                content.html.as_deref(),
+                                content.rtf.as_deref(),
+                                content.svg.as_deref(),
+                                content.excel_xml.as_deref(),
+                                content.image_png.as_deref(),
+                            ));
+                        } else {
+                            self.last_synced_multi = None;
+                        }
+                        self.last_synced_clip = content.text.clone();
+                        self.last_synced_files = None;
+                        self.last_synced_image = content.image_png.as_deref().map(image_signature);
+                        self.last_synced_rich = Some(rich_signature(
+                            content.html.as_deref(),
+                            content.rtf.as_deref(),
+                            content.text.as_deref(),
+                            content.svg.as_deref(),
+                            content.excel_xml.as_deref(),
+                        ));
+                        self.clipboard_flash = Some(Instant::now());
+                        self.set_notice(clipboard_sync_notice("被控端", &content));
+                    }
+                }
                 Ok(ClientEvent::Clipboard(text)) => {
                     // 后台标签不改写本机剪贴板，避免多会话互相覆盖
                     if active && self.clipboard_sync {
@@ -1273,6 +1396,7 @@ impl SessionView {
                         self.last_synced_files = None;
                         self.last_synced_image = None;
                         self.last_synced_rich = None;
+                        self.last_synced_multi = None;
                         self.clipboard_flash = Some(Instant::now());
                     }
                 }
@@ -1304,6 +1428,7 @@ impl SessionView {
                         self.last_synced_clip = text;
                         self.last_synced_files = None;
                         self.last_synced_image = None;
+                        self.last_synced_multi = None;
                         self.record_clipboard_seq();
                         self.clipboard_flash = Some(Instant::now());
                         self.set_notice(if svg.is_some() {
@@ -1327,6 +1452,7 @@ impl SessionView {
                         self.last_synced_clip = None;
                         self.last_synced_files = None;
                         self.last_synced_rich = None;
+                        self.last_synced_multi = None;
                         self.record_clipboard_seq();
                         self.clipboard_flash = Some(Instant::now());
                         self.set_notice(format!("已同步被控端剪贴板图片（{width}×{height}）"));

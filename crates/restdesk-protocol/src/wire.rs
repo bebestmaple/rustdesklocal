@@ -8,14 +8,16 @@ use crate::frame::ProtocolError;
 use crate::key::KeyCode;
 use crate::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
-    DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg,
-    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, KeyboardMode, MouseButton, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
-    PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
-    SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
+    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ClipboardMsg, ClipboardRichMsg, ConnType,
+    CursorDataMsg, CursorPositionMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo,
+    DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
+    FilePullRequest, FileResult, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
+    MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton,
+    MultiClipboardsMsg, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose,
+    PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, WireMessage,
 };
 
 fn encode_proto<M: prost::Message>(msg: &M) -> Result<Vec<u8>, ProtocolError> {
@@ -97,6 +99,15 @@ wire_enum!(AuthFail {
     CameraNotAllowed => 13,
     CameraUnavailable => 14,
     FileTransferNotAllowed => 15,
+});
+wire_enum!(ClipboardFormat {
+    Text => 0,
+    Rtf => 1,
+    Html => 2,
+    ImageRgba => 3,
+    ImagePng => 4,
+    ImageSvg => 5,
+    Special => 6,
 });
 wire_enum!(MouseButton { Left => 0, Right => 1, Middle => 2 });
 wire_enum!(KeyboardMode { Translate => 0, Map => 1, Legacy => 2 });
@@ -759,6 +770,106 @@ impl WireMessage for InputEvent {
 }
 
 // ============================== 剪贴板 / 聊天 / 端口转发 ==============================
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ClipboardEntryWire {
+    #[prost(int32, tag = "1")]
+    format: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    content: Vec<u8>,
+    #[prost(bool, tag = "3")]
+    compress: bool,
+    #[prost(uint32, tag = "4")]
+    width: u32,
+    #[prost(uint32, tag = "5")]
+    height: u32,
+    #[prost(string, tag = "6")]
+    special_name: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct MultiClipboardsMsgWire {
+    #[prost(message, repeated, tag = "1")]
+    clipboards: Vec<ClipboardEntryWire>,
+}
+
+impl ClipboardEntry {
+    fn to_wire(&self) -> ClipboardEntryWire {
+        ClipboardEntryWire {
+            format: self.format.into(),
+            content: self.content.clone(),
+            compress: self.compress,
+            width: self.width,
+            height: self.height,
+            special_name: self.special_name.clone(),
+        }
+    }
+
+    fn from_wire(wire: ClipboardEntryWire) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            format: enum_from_i32(wire.format, "format")?,
+            content: wire.content,
+            compress: wire.compress,
+            width: wire.width,
+            height: wire.height,
+            special_name: wire.special_name,
+        })
+    }
+}
+
+impl WireMessage for MultiClipboardsMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        if !self.is_valid() {
+            return Err(ProtocolError::Protobuf(
+                "MultiClipboards 条目数量或内容非法".to_string(),
+            ));
+        }
+        if self.clipboards.len() > MAX_MULTI_CLIPBOARD_ENTRIES
+            || self
+                .clipboards
+                .iter()
+                .any(|c| c.content.len() > MAX_MULTI_CLIPBOARD_ENTRY_BYTES)
+        {
+            return Err(ProtocolError::Protobuf(
+                "MultiClipboards 条目超过上限".to_string(),
+            ));
+        }
+        encode_proto(&MultiClipboardsMsgWire {
+            clipboards: self
+                .clipboards
+                .iter()
+                .map(ClipboardEntry::to_wire)
+                .collect(),
+        })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire: MultiClipboardsMsgWire = decode_proto(bytes)?;
+        if wire.clipboards.len() > MAX_MULTI_CLIPBOARD_ENTRIES {
+            return Err(ProtocolError::Protobuf(
+                "MultiClipboards 条目数量超过上限".to_string(),
+            ));
+        }
+        let mut clipboards = Vec::with_capacity(wire.clipboards.len());
+        let mut wire_total = 0usize;
+        for entry in wire.clipboards {
+            wire_total = wire_total.saturating_add(entry.content.len());
+            if wire_total > MAX_MULTI_CLIPBOARD_TOTAL_BYTES {
+                return Err(ProtocolError::Protobuf(
+                    "MultiClipboards 条目总大小超过上限".to_string(),
+                ));
+            }
+            clipboards.push(ClipboardEntry::from_wire(entry)?);
+        }
+        let msg = Self { clipboards };
+        if !msg.is_valid() {
+            return Err(ProtocolError::Protobuf(
+                "MultiClipboards 内容校验失败".to_string(),
+            ));
+        }
+        Ok(msg)
+    }
+}
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct ClipboardMsgWire {

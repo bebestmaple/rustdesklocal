@@ -4,6 +4,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// 过滤空字符串选项（多格式剪贴板参数整理）。
+fn non_empty_str(v: Option<&str>) -> Option<&str> {
+    v.filter(|s| !s.is_empty())
+}
+
 /// 剪贴板访问抽象。
 ///
 /// 剪贴板中同一时刻承载一种主要内容：文本、文件列表或图片。
@@ -57,6 +62,52 @@ pub trait ClipboardAccess: Send {
             return false;
         }
         self.set_rich(html, rtf, text)
+    }
+    /// 一次性写入多格式剪贴板：同时保留文本、HTML、RTF、SVG、Excel XML 与 PNG 图片。
+    ///
+    /// 对应 RustDesk `MultiClipboards` 的落地语义：同一份剪贴板内容携带的全部格式
+    /// 在系统剪贴板中同时可用，应用可按自身支持的格式粘贴。全部为空时返回 `false`。
+    fn set_multi(
+        &mut self,
+        text: Option<&str>,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
+        image_png: Option<&[u8]>,
+    ) -> bool {
+        let (text, html, rtf, svg, excel_xml) = (
+            non_empty_str(text),
+            non_empty_str(html),
+            non_empty_str(rtf),
+            non_empty_str(svg),
+            non_empty_str(excel_xml),
+        );
+        let png = image_png.filter(|p| !p.is_empty());
+        let has_rich = html.is_some()
+            || rtf.is_some()
+            || text.is_some()
+            || svg.is_some()
+            || excel_xml.is_some();
+        if !has_rich && png.is_none() {
+            return false;
+        }
+        if !has_rich {
+            return self.set_image_png(png.unwrap_or_default());
+        }
+        let rich_ok = if svg.is_some() || excel_xml.is_some() {
+            self.set_rich_ext(html, rtf, text, svg, excel_xml)
+        } else {
+            self.set_rich(html, rtf, text)
+        };
+        if !rich_ok {
+            return false;
+        }
+        // 通用降级路径：平台不支持原子多格式写入时，保留图片优先于仅保留文字
+        if let Some(png) = png {
+            let _ = self.set_image_png(png);
+        }
+        true
     }
     /// 读取剪贴板中的 SVG 矢量图文本，没有时返回 `None`。
     fn get_svg(&mut self) -> Option<String> {
@@ -194,6 +245,43 @@ impl ClipboardAccess for MemoryClipboard {
         true
     }
 
+    fn set_multi(
+        &mut self,
+        text: Option<&str>,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        svg: Option<&str>,
+        excel_xml: Option<&str>,
+        image_png: Option<&[u8]>,
+    ) -> bool {
+        let html = non_empty_str(html);
+        let rtf = non_empty_str(rtf);
+        let text = non_empty_str(text);
+        let svg = non_empty_str(svg);
+        let excel_xml = non_empty_str(excel_xml);
+        let png = image_png.filter(|p| !p.is_empty());
+        if html.is_none()
+            && rtf.is_none()
+            && text.is_none()
+            && svg.is_none()
+            && excel_xml.is_none()
+            && png.is_none()
+        {
+            return false;
+        }
+        *self.html.lock().unwrap_or_else(|e| e.into_inner()) = html.map(str::to_string);
+        *self.rtf.lock().unwrap_or_else(|e| e.into_inner()) = rtf.map(str::to_string);
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) =
+            text.map(str::to_string).unwrap_or_default();
+        *self.svg.lock().unwrap_or_else(|e| e.into_inner()) = svg.map(str::to_string);
+        *self.excel_xml.lock().unwrap_or_else(|e| e.into_inner()) = excel_xml.map(str::to_string);
+        *self.image.lock().unwrap_or_else(|e| e.into_inner()) = png.map(|p| p.to_vec());
+        // 多格式写入后文件列表仍互斥清空，其余格式同时可用
+        self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     fn get_svg(&mut self) -> Option<String> {
         self.svg.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -223,6 +311,27 @@ impl ClipboardAccess for MemoryClipboard {
     fn sequence_number(&self) -> u32 {
         self.seq.load(Ordering::Relaxed)
     }
+}
+
+/// 将原始 RGBA 像素编码为 PNG（用于接收 MultiClipboards 中的 `ImageRgba` 条目）。
+#[cfg(windows)]
+pub fn rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// 非 Windows 平台暂不提供 RGBA 转 PNG（当前项目仅支持 Windows）。
+#[cfg(not(windows))]
+pub fn rgba_to_png(_rgba: &[u8], _width: u32, _height: u32) -> Option<Vec<u8>> {
+    None
 }
 
 /// 创建当前平台的剪贴板访问器。
@@ -397,5 +506,43 @@ mod tests {
         assert!(cb.set_text("plain"));
         assert!(cb.get_svg().is_none());
         assert!(cb.get_excel_xml().is_none());
+    }
+
+    #[test]
+    fn 内存剪贴板一次写入多格式且格式间不互相清空() {
+        let mut cb = MemoryClipboard::new();
+        assert!(cb.set_files(&[PathBuf::from("old.txt")]));
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        assert!(
+            !cb.set_multi(None, None, None, None, None, None),
+            "全空不得写入"
+        );
+        assert_eq!(cb.sequence_number(), 1);
+
+        assert!(cb.set_multi(
+            Some("纯文本"),
+            Some("<b>HTML</b>"),
+            Some(r"{\rtf1 RTF}"),
+            Some("<svg/>"),
+            Some("<Workbook/>"),
+            Some(&png),
+        ));
+        assert_eq!(cb.get_text().as_deref(), Some("纯文本"));
+        assert_eq!(cb.get_html().as_deref(), Some("<b>HTML</b>"));
+        assert_eq!(cb.get_rtf().as_deref(), Some(r"{\rtf1 RTF}"));
+        assert_eq!(cb.get_svg().as_deref(), Some("<svg/>"));
+        assert_eq!(cb.get_excel_xml().as_deref(), Some("<Workbook/>"));
+        assert_eq!(cb.get_image_png(), Some(png.clone()));
+        assert!(cb.get_files().is_empty(), "一次写入多格式应清空旧文件列表");
+        assert_eq!(cb.sequence_number(), 2);
+
+        // 仅更新部分格式时其余格式保持为空，不残留上一次内容
+        assert!(cb.set_multi(Some("只剩文本"), None, None, None, None, None));
+        assert_eq!(cb.get_text().as_deref(), Some("只剩文本"));
+        assert!(cb.get_html().is_none());
+        assert!(cb.get_rtf().is_none());
+        assert!(cb.get_svg().is_none());
+        assert!(cb.get_excel_xml().is_none());
+        assert!(cb.get_image_png().is_none());
     }
 }

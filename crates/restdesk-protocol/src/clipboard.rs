@@ -27,6 +27,8 @@ pub enum ClipboardChunkKind {
     Text = 0,
     /// `ClipboardRichMsg`（HTML/RTF/SVG/Excel XML protobuf 负载）
     Rich = 1,
+    /// `MultiClipboardsMsg`（同时携带多种格式的剪贴板 protobuf 负载）
+    Multi = 2,
 }
 
 impl ClipboardChunkKind {
@@ -35,6 +37,7 @@ impl ClipboardChunkKind {
         match v {
             0 => Some(Self::Text),
             1 => Some(Self::Rich),
+            2 => Some(Self::Multi),
             _ => None,
         }
     }

@@ -302,6 +302,81 @@ fn 显示器标签支持全部显示器且富文本签名敏感() {
 }
 
 #[test]
+fn 多格式剪贴板签名覆盖所有格式且提示列出同时同步格式() {
+    let base = multi_clipboard_signature(
+        Some("文本"),
+        Some("<b>x</b>"),
+        Some(r"{\rtf1 x}"),
+        Some("<svg/>"),
+        Some("<Workbook/>"),
+        Some(b"png"),
+    );
+    assert_eq!(
+        base,
+        multi_clipboard_signature(
+            Some("文本"),
+            Some("<b>x</b>"),
+            Some(r"{\rtf1 x}"),
+            Some("<svg/>"),
+            Some("<Workbook/>"),
+            Some(b"png"),
+        )
+    );
+    // 任意一种格式变化都会改变签名，避免漏同步
+    assert_ne!(
+        base,
+        multi_clipboard_signature(
+            Some("文本2"),
+            Some("<b>x</b>"),
+            Some(r"{\rtf1 x}"),
+            Some("<svg/>"),
+            Some("<Workbook/>"),
+            Some(b"png"),
+        )
+    );
+    assert_ne!(
+        base,
+        multi_clipboard_signature(
+            Some("文本"),
+            Some("<b>x</b>"),
+            Some(r"{\rtf1 x}"),
+            Some("<svg/>"),
+            Some("<Workbook/>"),
+            None,
+        )
+    );
+
+    let content = MultiClipboardsContent {
+        text: Some("文本".into()),
+        html: Some("<b>x</b>".into()),
+        rtf: Some(r"{\rtf1 x}".into()),
+        svg: Some("<svg/>".into()),
+        excel_xml: Some("<Workbook/>".into()),
+        image_png: Some(vec![1, 2, 3]),
+        image_width: 10,
+        image_height: 20,
+        ..Default::default()
+    };
+    assert_eq!(content.format_count(), 6);
+    let notice = clipboard_sync_notice("被控端", &content);
+    assert!(notice.contains("6 种格式"));
+    for label in ["文本", "RTF", "HTML", "图片", "SVG", "Excel 表格"] {
+        assert!(notice.contains(label), "提示应列出格式 {label}: {notice}");
+    }
+
+    let image_only = MultiClipboardsContent {
+        image_png: Some(vec![1, 2, 3]),
+        image_width: 10,
+        image_height: 20,
+        ..Default::default()
+    };
+    assert_eq!(
+        clipboard_sync_notice("本机", &image_only),
+        "已同步本机剪贴板图片（10×20）"
+    );
+}
+
+#[test]
 fn 会话统计按秒结算帧率与码率() {
     let t0 = Instant::now();
     let mut stats = SessionStats::new(t0);
