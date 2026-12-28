@@ -41,8 +41,9 @@ mod windows_mag;
 mod windows_video;
 
 pub use video_codec::{
-    DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder, create_hardware_decoder,
-    create_hardware_encoder, supported_hardware_decode_codecs, supported_hardware_encode_codecs,
+    DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder, base_bitrate_kbps, create_hardware_decoder,
+    create_hardware_encoder, hardware_bitrate_kbps, supported_hardware_decode_codecs,
+    supported_hardware_encode_codecs,
 };
 
 use std::fmt;

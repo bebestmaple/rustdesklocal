@@ -9,12 +9,14 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    CODECAPI_AVEncCommonMeanBitRate, ICodecAPI, IMFActivate, IMFAttributes, IMFMediaType,
+    IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VT_UI4};
 use windows::core::{GUID, Interface};
 
 use super::video_codec::{DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder};
@@ -170,6 +172,26 @@ unsafe fn set_bitrate(ty: &IMFMediaType, bitrate: u32) -> Result<(), String> {
     let attrs: IMFAttributes = ty.cast().map_err(|e| win_err("查询媒体类型属性失败", e))?;
     unsafe { attrs.SetUINT32(&MF_MT_AVG_BITRATE, bitrate) }
         .map_err(|e| win_err("设置编码码率失败", e))
+}
+
+/// 构造 `VT_UI4` 变体，供 `ICodecAPI::SetValue` 传入码率。
+fn bitrate_variant(bitrate_bps: u32) -> VARIANT {
+    let mut inner = VARIANT_0_0::default();
+    inner.vt = VT_UI4;
+    inner.Anonymous.ulVal = bitrate_bps;
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(inner),
+        },
+    }
+}
+
+/// 通过 `ICodecAPI` 运行时修改编码器平均码率（Windows Media Foundation / 硬件 MFT）。
+fn apply_runtime_bitrate(api: &ICodecAPI, bitrate_kbps: u32) -> Result<(), String> {
+    let bitrate_bps = bitrate_kbps.clamp(200, 200_000).saturating_mul(1000);
+    let value = bitrate_variant(bitrate_bps);
+    unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }
+        .map_err(|e| win_err("设置硬件编码器运行时码率失败", e))
 }
 
 fn start_streaming(transform: &IMFTransform) {
@@ -463,6 +485,7 @@ fn nv12_to_rgb(
 
 struct MfEncoder {
     transform: IMFTransform,
+    codec_api: Option<ICodecAPI>,
     codec: VideoCodec,
     width: u32,
     height: u32,
@@ -483,6 +506,14 @@ impl VideoEncoder for MfEncoder {
             "Windows Media Foundation 硬件编码器（{}）",
             self.codec.name()
         )
+    }
+
+    fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        let api = self
+            .codec_api
+            .as_ref()
+            .ok_or_else(|| "当前硬件编码器不支持动态调整码率".to_string())?;
+        apply_runtime_bitrate(api, bitrate_kbps)
     }
 
     fn encode_rgb(
@@ -733,9 +764,15 @@ pub fn create_hardware_encoder(
         let provides = info.dwFlags
             & windows::Win32::Media::MediaFoundation::MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
             != 0;
+        // 初始码率已写入输出媒体类型；有 ICodecAPI 时同步设置一次平均码率，供后续运行时调整沿用
+        let codec_api: Option<ICodecAPI> = transform.cast().ok();
+        if let Some(api) = &codec_api {
+            let _ = apply_runtime_bitrate(api, bitrate / 1000);
+        }
         start_streaming(&transform);
         return Ok(Box::new(MfEncoder {
             transform,
+            codec_api,
             codec,
             width: enc_w,
             height: enc_h,

@@ -52,6 +52,47 @@ pub struct DecodedRgb {
     pub rgb: Vec<u8>,
 }
 
+/// RustDesk 的分辨率基准码率预设（kbps），按像素数就近插值。
+pub fn base_bitrate_kbps(width: u32, height: u32) -> u32 {
+    const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
+        (640, 480, 400),
+        (800, 600, 500),
+        (1024, 768, 800),
+        (1280, 720, 1000),
+        (1366, 768, 1100),
+        (1440, 900, 1300),
+        (1600, 900, 1500),
+        (1920, 1080, 2073),
+        (2048, 1080, 2200),
+        (2560, 1440, 3000),
+        (3440, 1440, 4000),
+        (3840, 2160, 5000),
+        (7680, 4320, 12000),
+    ];
+    let pixels = width.max(1) * height.max(1);
+    let (preset_pixels, preset_bitrate) = RESOLUTION_PRESETS
+        .iter()
+        .map(|(w, h, bitrate)| (w * h, *bitrate))
+        .min_by_key(|(preset_pixels, _)| preset_pixels.abs_diff(pixels))
+        .unwrap_or((1920 * 1080, 2073));
+    let bitrate = (preset_bitrate as f32 * (pixels as f32 / preset_pixels as f32)).round() as u32;
+    bitrate.max(1)
+}
+
+/// 参照 RustDesk `calc_bitrate`：基准码率乘以 QoS 比例，并为低码率 H.264 留出更高倍率。
+pub fn hardware_bitrate_kbps(width: u32, height: u32, ratio: f32, h264: bool) -> u32 {
+    let baseline = base_bitrate_kbps(width, height) as f32 * ratio.max(0.01);
+    let factor = if baseline > 2000.0 {
+        let extra = if h264 { 1.0 } else { 0.5 };
+        1.0 + extra / (1.0 + (baseline - 2000.0) * 0.001)
+    } else if h264 {
+        2.0
+    } else {
+        1.5
+    };
+    (baseline * factor).round().clamp(1.0, 200_000.0) as u32
+}
+
 /// 视频编码器：输入 RGB24 帧，输出带 Annex B 起始码的压缩码流。
 pub trait VideoEncoder {
     fn codec(&self) -> VideoCodec;
@@ -67,6 +108,10 @@ pub trait VideoEncoder {
         ts_ms: u32,
         force_keyframe: bool,
     ) -> Result<Vec<u8>, String>;
+    /// 运行时调整目标码率（kbps）；默认实现适用于忽略码率调整的编码器。
+    fn set_bitrate(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// 视频解码器：输入压缩帧，按需输出 RGB24 帧。
@@ -139,5 +184,37 @@ pub fn supported_hardware_encode_codecs() -> Vec<VideoCodec> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 基准码率按分辨率预设与画质比例映射() {
+        assert_eq!(base_bitrate_kbps(640, 480), 400);
+        assert_eq!(base_bitrate_kbps(1280, 720), 1000);
+        assert_eq!(base_bitrate_kbps(1920, 1080), 2073);
+        assert_eq!(base_bitrate_kbps(3840, 2160), 5000);
+        // 1080p 均衡比例 0.67：1389 < 2000，H.264 倍率 2、H.265 倍率 1.5
+        assert_eq!(hardware_bitrate_kbps(1920, 1080, 0.67, true), 2778);
+        assert_eq!(hardware_bitrate_kbps(1920, 1080, 0.67, false), 2083);
+        // 高码率区间倍率逐渐回落到 1 附近
+        let best = hardware_bitrate_kbps(1920, 1080, 1.5, true);
+        assert!(best > 4000 && best < 6219);
+        // 拥塞降比例后目标码率应明显下降
+        assert!(hardware_bitrate_kbps(1920, 1080, 0.2, true) < best);
+    }
+
+    #[test]
+    fn 硬件编码器支持运行时调整码率() {
+        // 无硬件 MFT 的环境跳过；有硬件时应能通过 ICodecAPI 修改平均码率
+        if let Ok(mut enc) = create_hardware_encoder(VideoCodec::H264, 640, 480, 30, 800) {
+            enc.set_bitrate(1500)
+                .expect("硬件 H.264 编码器应支持运行时调整码率");
+            enc.set_bitrate(600)
+                .expect("硬件 H.264 编码器应支持多次调整码率");
+        }
     }
 }

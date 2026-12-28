@@ -25,8 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
     AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
-    ScreenSource, VideoCodec, VideoEncoder, create_hardware_encoder, rgba_to_png,
-    supported_hardware_encode_codecs,
+    ScreenSource, VideoCodec, VideoEncoder, create_hardware_encoder, hardware_bitrate_kbps,
+    rgba_to_png, supported_hardware_encode_codecs,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex, to_hex};
 use restdesk_protocol::clipboard::ClipboardChunkReassembler;
@@ -2712,12 +2712,17 @@ fn stream_loop(
     // 本次协商的硬件编码器：分辨率变化时重建；创建/编码失败时回退 JPEG
     let mut active_codec = negotiated_codec;
     let mut hw_encoder: Option<(u16, u16, Box<dyn VideoEncoder>)> = None;
+    // 硬件编码器当前目标码率（kbps）：Some 表示由编码器控制码率，None 表示使用实际发送码率估算
+    let mut hw_bitrate_kbps: Option<u32> = None;
+    let mut hw_bitrate_dynamic_supported = true;
     let mut force_keyframe = true;
 
     while !stop.load(Ordering::Relaxed) {
         if ctl.force_jpeg.load(Ordering::Relaxed) && active_codec != VideoCodec::Jpeg {
             active_codec = VideoCodec::Jpeg;
             hw_encoder = None;
+            hw_bitrate_kbps = None;
+            hw_bitrate_dynamic_supported = false;
             last_hash = None;
             force_keyframe = true;
             log::info!("按主控端请求回退 JPEG 视频编码");
@@ -2741,7 +2746,10 @@ fn stream_loop(
             qos_window_start = Instant::now();
             let probe = {
                 let mut runtime = lock_mutex(qos);
-                runtime.qos.store_bitrate(bitrate_kbps);
+                // 与 RustDesk 一致：硬件编码器使用目标码率（由比例变化时更新），JPEG 使用实际估算码率
+                if hw_bitrate_kbps.is_none() {
+                    runtime.qos.store_bitrate(bitrate_kbps);
+                }
                 runtime.qos.update_display_data(QOS_DISPLAY, encoded_frames);
                 if runtime.last_test_delay.is_none() {
                     let msg = TestDelayMsg {
@@ -2782,8 +2790,8 @@ fn stream_loop(
         let requested_fps = u32::from(ctl.fps.load(Ordering::Relaxed).max(1));
         let requested_quality = ctl.quality.load(Ordering::Relaxed);
         let scale = ctl.scale.load(Ordering::Relaxed).clamp(25, 100);
-        // 主控端的画质/帧率设置同步给 QoS，取当前实际推流帧率与按比例映射后的 JPEG 质量。
-        let (fps, quality) = {
+        // 主控端的画质/帧率设置同步给 QoS，取当前实际推流帧率、按比例映射后的 JPEG 质量与码率比例。
+        let (fps, quality, ratio) = {
             let mut runtime = lock_mutex(qos);
             if last_fps_cap != Some(requested_fps) {
                 runtime.qos.user_custom_fps(QOS_VIEWER_ID, requested_fps);
@@ -2799,6 +2807,7 @@ fn stream_loop(
             (
                 runtime.qos.fps(),
                 runtime.qos.jpeg_quality(requested_quality),
+                runtime.qos.ratio(),
             )
         };
 
@@ -2873,9 +2882,15 @@ fn stream_loop(
                 .unwrap_or(true);
             if need_recreate {
                 hw_encoder = None;
-                // 与 RustDesk 自适应码率思路一致：按分辨率推算码率，范围 1~20 Mbps
-                let bitrate_kbps = ((u64::from(out_w) * u64::from(out_h) * u64::from(fps)) / 8000)
-                    .clamp(1000, 20_000) as u32;
+                hw_bitrate_dynamic_supported = true;
+                // 与 RustDesk 的 base_bitrate × 画质比例 + 低码率倍率一致
+                let bitrate_kbps = hardware_bitrate_kbps(
+                    u32::from(out_w),
+                    u32::from(out_h),
+                    ratio,
+                    active_codec == VideoCodec::H264,
+                )
+                .clamp(200, 20_000);
                 match create_hardware_encoder(
                     active_codec,
                     u32::from(out_w),
@@ -2885,7 +2900,7 @@ fn stream_loop(
                 ) {
                     Ok(enc) => {
                         log::info!(
-                            "启用{}，分辨率 {}x{}@{}fps，码率 {}kbps",
+                            "启用{}，分辨率 {}x{}@{}fps，目标码率 {}kbps",
                             enc.description(),
                             out_w,
                             out_h,
@@ -2893,15 +2908,44 @@ fn stream_loop(
                             bitrate_kbps
                         );
                         hw_encoder = Some((out_w, out_h, enc));
+                        hw_bitrate_kbps = Some(bitrate_kbps);
+                        lock_mutex(qos).qos.store_bitrate(bitrate_kbps);
                         force_keyframe = true;
                     }
                     Err(e) => {
                         log::warn!("创建硬件视频编码器失败，回退 JPEG: {e}");
+                        hw_bitrate_kbps = None;
+                        hw_bitrate_dynamic_supported = false;
                         active_codec = VideoCodec::Jpeg;
                     }
                 }
             }
             if let Some((w, h, enc)) = hw_encoder.as_mut() {
+                // 参照 RustDesk 的 check_qos：码率比例变化时通过 ICodecAPI 运行时更新编码器码率
+                if hw_bitrate_dynamic_supported {
+                    let target_kbps = hardware_bitrate_kbps(
+                        u32::from(*w),
+                        u32::from(*h),
+                        ratio,
+                        active_codec == VideoCodec::H264,
+                    )
+                    .clamp(200, 20_000);
+                    if hw_bitrate_kbps != Some(target_kbps) {
+                        match enc.set_bitrate(target_kbps) {
+                            Ok(()) => {
+                                log::info!("硬件编码器运行时码率调整为 {target_kbps}kbps");
+                                hw_bitrate_kbps = Some(target_kbps);
+                                lock_mutex(qos).qos.store_bitrate(target_kbps);
+                            }
+                            Err(e) => {
+                                // 与 RustDesk 一致：不支持运行时调整码率时忽略失败，不中断硬件编码
+                                log::warn!("硬件编码器不支持运行时调整码率，保持初始码率: {e}");
+                                hw_bitrate_dynamic_supported = false;
+                                hw_bitrate_kbps = None;
+                            }
+                        }
+                    }
+                }
                 match enc.encode_rgb(
                     rgb_slice,
                     u32::from(src_w),
@@ -2921,6 +2965,8 @@ fn stream_loop(
                     Err(e) => {
                         log::warn!("硬件视频编码失败，回退 JPEG: {e}");
                         hw_encoder = None;
+                        hw_bitrate_kbps = None;
+                        hw_bitrate_dynamic_supported = false;
                         active_codec = VideoCodec::Jpeg;
                     }
                 }
