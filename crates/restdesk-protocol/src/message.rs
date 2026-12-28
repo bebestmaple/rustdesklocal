@@ -1128,8 +1128,74 @@ impl SystemActionMsg {
     }
 }
 
-/// 文件块负载头长度：`id(4, BE)`。
-pub const FILE_CHUNK_HEADER_LEN: usize = 4;
+/// 文件块分块大小（参照 RustDesk，使用 128 KiB 分块）。
+pub const FILE_CHUNK_SIZE: usize = 128 * 1024;
+
+/// 单个文件块压缩前的最大数据长度（128 KiB），用于拒绝异常大的块与解压炸弹。
+pub const MAX_FILE_CHUNK_DATA: usize = FILE_CHUNK_SIZE;
+
+/// 文件块负载头长度：`id(4, BE) + flags(1)`。
+pub const FILE_CHUNK_HEADER_LEN: usize = 5;
+
+/// 文件块标记位：块数据使用 zlib/deflate 压缩。
+pub const FILE_CHUNK_FLAG_COMPRESSED: u8 = 0x01;
+
+/// 编码一个文件块负载：`id(4, BE) + flags(1) + data`。
+///
+/// 参照 RustDesk 的 `FileTransferBlock.compressed` 做法：尝试对块做快速压缩，
+/// 仅当压缩后严格小于原始数据时才写入压缩块，否则保持原样。
+pub fn encode_file_chunk(id: u32, data: &[u8]) -> Vec<u8> {
+    let mut flags = 0u8;
+    let mut wire = data.to_vec();
+    if !data.is_empty() {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        if encoder.write_all(data).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < data.len()
+        {
+            wire = compressed;
+            flags |= FILE_CHUNK_FLAG_COMPRESSED;
+        }
+    }
+    let mut out = Vec::with_capacity(FILE_CHUNK_HEADER_LEN + wire.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.push(flags);
+    out.extend_from_slice(&wire);
+    out
+}
+
+/// 解码文件块负载，返回 `(文件 id, 解压后的数据)`。
+pub fn decode_file_chunk(payload: &[u8]) -> Result<(u32, Vec<u8>), ProtocolError> {
+    if payload.len() < FILE_CHUNK_HEADER_LEN {
+        return Err(ProtocolError::InvalidFileChunk);
+    }
+    let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let flags = payload[4];
+    if flags & !FILE_CHUNK_FLAG_COMPRESSED != 0 {
+        return Err(ProtocolError::InvalidFileChunk);
+    }
+    let wire = &payload[FILE_CHUNK_HEADER_LEN..];
+    if wire.len() > MAX_FILE_CHUNK_DATA {
+        return Err(ProtocolError::InvalidFileChunk);
+    }
+    if flags & FILE_CHUNK_FLAG_COMPRESSED == 0 {
+        return Ok((id, wire.to_vec()));
+    }
+    use std::io::Read;
+    let mut decoder = flate2::read::ZlibDecoder::new(wire);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_FILE_CHUNK_DATA as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| ProtocolError::InvalidFileChunk)?;
+    if out.len() > MAX_FILE_CHUNK_DATA {
+        return Err(ProtocolError::InvalidFileChunk);
+    }
+    Ok((id, out))
+}
 
 /// 音频帧最大负载长度（字节），用于拒绝异常大的 Opus 包。
 pub const MAX_AUDIO_FRAME_DATA: usize = 16 * 1024;
@@ -1264,30 +1330,6 @@ impl CursorDataMsg {
             && self.hot_y <= self.height
             && self.rgba.len() == (self.width as usize) * (self.height as usize) * 4
     }
-}
-
-/// 单个文件块的最大数据长度（256 KiB），用于拒绝异常大的块。
-pub const MAX_FILE_CHUNK_DATA: usize = 256 * 1024;
-
-/// 编码一个文件块负载：`id(4, BE) + data`。
-pub fn encode_file_chunk(id: u32, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FILE_CHUNK_HEADER_LEN + data.len());
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
-/// 解码文件块负载，返回 `(文件 id, 数据切片)`。
-pub fn decode_file_chunk(payload: &[u8]) -> Result<(u32, &[u8]), ProtocolError> {
-    if payload.len() < FILE_CHUNK_HEADER_LEN {
-        return Err(ProtocolError::InvalidFileChunk);
-    }
-    let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let data = &payload[FILE_CHUNK_HEADER_LEN..];
-    if data.len() > MAX_FILE_CHUNK_DATA {
-        return Err(ProtocolError::InvalidFileChunk);
-    }
-    Ok((id, data))
 }
 
 /// 客户端 -> 服务端：发送文件前的元数据。

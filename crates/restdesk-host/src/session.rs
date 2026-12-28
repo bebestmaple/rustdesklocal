@@ -69,7 +69,7 @@ const PRIVACY_POLL: Duration = Duration::from_millis(200);
 /// 画面无变化时的最小休眠切片。
 const IDLE_SLICE: Duration = Duration::from_millis(20);
 /// 下载时单块最大字节数（与协议文件块上限一致）。
-const DOWNLOAD_CHUNK: usize = 128 * 1024;
+const DOWNLOAD_CHUNK: usize = restdesk_protocol::FILE_CHUNK_SIZE;
 /// 被控端剪贴板最多广播的文件条目数（防止超大目录拖垮界面）。
 const MAX_REMOTE_FILES: usize = 2000;
 /// 保留的远端剪贴板文件批次数。
@@ -1652,7 +1652,7 @@ pub fn handle_connection(
                             continue;
                         }
                         let was_receiving = file_rx.is_receiving();
-                        if let Err(reason) = file_rx.write_chunk(id, data) {
+                        if let Err(reason) = file_rx.write_chunk(id, &data) {
                             log::warn!("写入文件块失败（id={id}）: {reason}");
                             // 仅在确实处理过该文件时回复失败结果；已中止后的残余块直接忽略，避免刷屏
                             if was_receiving {

@@ -713,28 +713,64 @@ fn 隐私屏与文件传输消息采用protobuf往返() {
 #[test]
 fn 文件块负载编解码() {
     let payload = encode_file_chunk(0x0102_0304, b"hello");
-    assert_eq!(payload.len(), FILE_CHUNK_HEADER_LEN + 5);
     assert_eq!(&payload[..4], &[1, 2, 3, 4]);
+    assert_eq!(payload[4], 0, "短数据不值得压缩，应保持原样");
+    assert_eq!(payload.len(), FILE_CHUNK_HEADER_LEN + 5);
     assert_eq!(
         decode_file_chunk(&payload).unwrap(),
-        (0x0102_0304, &b"hello"[..])
+        (0x0102_0304, b"hello".to_vec())
     );
 
-    assert_eq!(decode_file_chunk(&[0, 0, 0, 9]).unwrap(), (9, &[][..]));
+    assert_eq!(
+        decode_file_chunk(&[0, 0, 0, 9, 0]).unwrap(),
+        (9, Vec::new())
+    );
     assert_eq!(decode_file_chunk(&[]), Err(ProtocolError::InvalidFileChunk));
     assert_eq!(
         decode_file_chunk(&[0, 0, 0]),
         Err(ProtocolError::InvalidFileChunk)
     );
-    let big = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA + 1]);
+    // 非法标记位直接拒绝
+    assert_eq!(
+        decode_file_chunk(&[0, 0, 0, 1, 0x80]),
+        Err(ProtocolError::InvalidFileChunk)
+    );
+    // 超过最大块大小的未压缩数据拒绝
+    let mut big = vec![0u8; FILE_CHUNK_HEADER_LEN];
+    big.extend_from_slice(&vec![0u8; MAX_FILE_CHUNK_DATA + 1]);
     assert_eq!(
         decode_file_chunk(&big),
         Err(ProtocolError::InvalidFileChunk)
     );
-    let max = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA]);
+
+    // 可压缩数据自动压缩，解压后恢复原样；全零 128 KiB 压缩后体积应显著变小
+    let zeros = vec![0u8; MAX_FILE_CHUNK_DATA];
+    let packed = encode_file_chunk(7, &zeros);
+    assert_eq!(packed[4], FILE_CHUNK_FLAG_COMPRESSED);
+    assert!(packed.len() < zeros.len() / 10);
+    let (id, decoded) = decode_file_chunk(&packed).unwrap();
+    assert_eq!(id, 7);
+    assert_eq!(decoded, zeros);
+
+    // 压缩数据超长（解压后超过 128 KiB）必须拒绝（解压炸弹防护）
+    use std::io::Write;
+    let over = vec![0u8; MAX_FILE_CHUNK_DATA + 1];
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&over).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut bomb = vec![0, 0, 0, 1, FILE_CHUNK_FLAG_COMPRESSED];
+    bomb.extend_from_slice(&compressed);
     assert_eq!(
-        decode_file_chunk(&max).unwrap().1.len(),
-        MAX_FILE_CHUNK_DATA
+        decode_file_chunk(&bomb),
+        Err(ProtocolError::InvalidFileChunk)
+    );
+    // 损坏的压缩块同样拒绝
+    let mut bad = vec![0, 0, 0, 1, FILE_CHUNK_FLAG_COMPRESSED];
+    bad.extend_from_slice(b"not-zlib");
+    assert_eq!(
+        decode_file_chunk(&bad),
+        Err(ProtocolError::InvalidFileChunk)
     );
 }
 

@@ -40,6 +40,7 @@ base64 = "0.22"
 ed25519-dalek = "2"
 rand = "0.8"
 jpeg-encoder = "0.7"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
 if-addrs = "0.13"
 # 远程音频：Windows 使用 WASAPI 环回采集/输出，Opus 编解码使用纯 Rust 实现（无需系统库）

@@ -56,7 +56,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 默认 TCP 连接超时。
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 发送文件时每个数据块的大小（不超过协议单块上限）。
-pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
+/// 文件块大小（与协议层 RustDesk 风格 128 KiB 分块一致）。
+pub const FILE_CHUNK_SIZE: usize = restdesk_protocol::FILE_CHUNK_SIZE;
 /// 文件发送过程中每累计发送这么多字节上报一次进度。
 const FILE_PROGRESS_STEP: u64 = 256 * 1024;
 /// 等待被控端响应 FileOffer 的超时。
@@ -2324,11 +2325,7 @@ fn reader_loop(
                     }
                     FrameKind::FileChunk => match decode_file_chunk(&payload) {
                         Ok((id, data)) => {
-                            dispatch_download(
-                                &download_waiters,
-                                id,
-                                DownloadEvent::Chunk(data.to_vec()),
-                            );
+                            dispatch_download(&download_waiters, id, DownloadEvent::Chunk(data));
                         }
                         Err(e) => log::debug!("收到非法的下载文件块: {e}"),
                     },
