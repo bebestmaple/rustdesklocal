@@ -909,13 +909,13 @@ impl WindowsClipboard {
     }
 }
 
-/// 打开剪贴板（可能被其他进程短暂占用，重试几次）。
+/// 打开剪贴板（可能被其他进程短暂占用，重试几次；最多等待约 200ms）。
 fn open_clipboard_with_retry() -> bool {
-    for _ in 0..8 {
+    for _ in 0..20 {
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
             return true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     false
 }
@@ -1010,6 +1010,42 @@ pub(crate) fn extract_cf_html(raw: &[u8]) -> String {
         }
     }
     text.to_string()
+}
+
+/// 读取已注册的剪贴板格式；Windows 11 在 CloseClipboard 后可能异步提交自定义格式，
+/// 刚写入后立即读取会短暂拿到空句柄，因此仅在“格式存在但数据暂不可读”时短暂重开重试。
+fn read_available_clipboard_format(format: u32) -> Option<Vec<u8>> {
+    if format == 0 {
+        return None;
+    }
+    for attempt in 0..5 {
+        let available;
+        let bytes = unsafe {
+            if open_clipboard_with_retry() {
+                available = IsClipboardFormatAvailable(format) != 0;
+                let bytes = if available {
+                    read_clipboard_bytes(format)
+                } else {
+                    None
+                };
+                CloseClipboard();
+                bytes
+            } else {
+                available = true;
+                None
+            }
+        };
+        if bytes.is_some() {
+            return bytes;
+        }
+        if !available {
+            return None;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    None
 }
 
 /// 在已打开剪贴板的前提下，读取指定格式的全部字节（调用方负责释放锁）。
@@ -1291,20 +1327,11 @@ impl ClipboardAccess for WindowsClipboard {
 
     fn get_image_png(&mut self) -> Option<Vec<u8>> {
         let png_fmt = png_format();
-        // 1. 在剪贴板锁内只做数据拷贝，解码放到锁外
-        let raw = unsafe {
-            if !open_clipboard_with_retry() {
-                return None;
-            }
-            let res = if IsClipboardFormatAvailable(png_fmt) != 0 {
-                read_clipboard_bytes(png_fmt).map(RawClipboardImage::Png)
-            } else if IsClipboardFormatAvailable(CF_DIB) != 0 {
-                read_clipboard_bytes(CF_DIB).map(RawClipboardImage::Dib)
-            } else {
-                None
-            };
-            CloseClipboard();
-            res
+        // 在剪贴板锁内只做数据拷贝，解码放到锁外
+        let raw = if let Some(bytes) = read_available_clipboard_format(png_fmt) {
+            Some(RawClipboardImage::Png(bytes))
+        } else {
+            read_available_clipboard_format(CF_DIB).map(RawClipboardImage::Dib)
         }?;
         match raw {
             RawClipboardImage::Png(bytes) => {
@@ -1325,46 +1352,18 @@ impl ClipboardAccess for WindowsClipboard {
 
     fn get_html(&mut self) -> Option<String> {
         let fmt = cf_html_format();
-        if fmt == 0 {
-            return None;
-        }
-        unsafe {
-            if !open_clipboard_with_retry() {
-                return None;
-            }
-            let bytes = if IsClipboardFormatAvailable(fmt) != 0 {
-                read_clipboard_bytes(fmt)
-            } else {
-                None
-            };
-            CloseClipboard();
-            let bytes = bytes?;
-            let html = extract_cf_html(&bytes);
-            if html.is_empty() { None } else { Some(html) }
-        }
+        let bytes = read_available_clipboard_format(fmt)?;
+        let html = extract_cf_html(&bytes);
+        if html.is_empty() { None } else { Some(html) }
     }
 
     fn get_rtf(&mut self) -> Option<String> {
         let fmt = rtf_format();
-        if fmt == 0 {
-            return None;
-        }
-        unsafe {
-            if !open_clipboard_with_retry() {
-                return None;
-            }
-            let bytes = if IsClipboardFormatAvailable(fmt) != 0 {
-                read_clipboard_bytes(fmt)
-            } else {
-                None
-            };
-            CloseClipboard();
-            let bytes = bytes?;
-            let rtf = String::from_utf8_lossy(&bytes)
-                .trim_end_matches('\0')
-                .to_string();
-            if rtf.is_empty() { None } else { Some(rtf) }
-        }
+        let bytes = read_available_clipboard_format(fmt)?;
+        let rtf = String::from_utf8_lossy(&bytes)
+            .trim_end_matches('\0')
+            .to_string();
+        if rtf.is_empty() { None } else { Some(rtf) }
     }
 
     fn set_rich(&mut self, html: Option<&str>, rtf: Option<&str>, text: Option<&str>) -> bool {
@@ -1489,22 +1488,13 @@ impl ClipboardAccess for WindowsClipboard {
 
     fn get_svg(&mut self) -> Option<String> {
         let fmts = svg_formats();
-        if fmts.iter().all(|f| *f == 0) {
-            return None;
-        }
-        unsafe {
-            if !open_clipboard_with_retry() {
-                return None;
-            }
-            let bytes = fmts
-                .iter()
-                .find(|f| **f != 0 && IsClipboardFormatAvailable(**f) != 0)
-                .and_then(|f| read_clipboard_bytes(*f));
-            CloseClipboard();
-            let bytes = bytes?;
-            let svg = decode_clipboard_text(&bytes);
-            if svg.is_empty() { None } else { Some(svg) }
-        }
+        // 个别剪贴板管理器会延迟渲染第一种格式，读取失败时继续尝试兼容格式
+        let bytes = fmts
+            .iter()
+            .filter(|f| **f != 0)
+            .find_map(|f| read_available_clipboard_format(*f))?;
+        let svg = decode_clipboard_text(&bytes);
+        if svg.is_empty() { None } else { Some(svg) }
     }
 
     fn set_image_svg(&mut self, svg: &str) -> bool {
@@ -1516,23 +1506,9 @@ impl ClipboardAccess for WindowsClipboard {
 
     fn get_excel_xml(&mut self) -> Option<String> {
         let fmt = excel_xml_format();
-        if fmt == 0 {
-            return None;
-        }
-        unsafe {
-            if !open_clipboard_with_retry() {
-                return None;
-            }
-            let bytes = if IsClipboardFormatAvailable(fmt) != 0 {
-                read_clipboard_bytes(fmt)
-            } else {
-                None
-            };
-            CloseClipboard();
-            let bytes = bytes?;
-            let xml = decode_clipboard_text(&bytes);
-            if xml.is_empty() { None } else { Some(xml) }
-        }
+        let bytes = read_available_clipboard_format(fmt)?;
+        let xml = decode_clipboard_text(&bytes);
+        if xml.is_empty() { None } else { Some(xml) }
     }
 
     fn sequence_number(&self) -> u32 {

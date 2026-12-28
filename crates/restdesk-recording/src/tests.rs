@@ -340,18 +340,18 @@ fn 后台录制在切换显示器分辨率及时间戳回退时拆分文件() {
     switch.write_frame(&owned(0, 100, 80, jpeg(10, 1)), 0);
     switch.write_frame(&owned(40, 100, 80, jpeg(12, 2)), 0);
     // 遵循 RustDesk MIN_SECS=1：每个分段文件需持续满 1 秒才会保留
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    std::thread::sleep(std::time::Duration::from_millis(1250));
     // 分辨率变化 → 另起文件
     switch.write_frame(&owned(50, 200, 160, jpeg(14, 3)), 0);
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    std::thread::sleep(std::time::Duration::from_millis(1250));
     // 显示器切换 → 另起文件
     switch.write_frame(&owned(60, 200, 160, jpeg(16, 4)), 1);
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    std::thread::sleep(std::time::Duration::from_millis(1250));
     // 非法帧被跳过并记录错误
     switch.write_frame(&owned(70, 200, 160, vec![0, 1, 2, 3]), 1);
     // 时间戳回退 → 另起文件
     switch.write_frame(&owned(30, 200, 160, jpeg(18, 5)), 1);
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    std::thread::sleep(std::time::Duration::from_millis(1250));
 
     let summary = switch.stop().unwrap();
     assert!(!switch.is_recording());
@@ -442,7 +442,7 @@ fn 被控端传入方向录制写出_incoming_前缀文件并可使用原始帧�
     let frame = jpeg(12, 5);
     switch.write_frame_data(0, 80, 60, 2, &frame);
     switch.write_frame_data(33, 80, 60, 2, &frame);
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    std::thread::sleep(std::time::Duration::from_millis(1250));
     let summary = switch.stop().unwrap();
     assert_eq!(summary.frames, 2);
     assert_eq!(summary.files.len(), 1);
@@ -515,7 +515,7 @@ fn 硬件编码帧在录制开启时自动转成jpeg写入录像() {
     second.seq = 2;
     second.ts_ms = 33;
     switch.write_frame(&second, 0);
-    std::thread::sleep(std::time::Duration::from_millis(1050));
+    std::thread::sleep(std::time::Duration::from_millis(1250));
     let summary = switch.stop().unwrap();
     assert_eq!(summary.frames, 2);
     assert_eq!(summary.files.len(), 1);

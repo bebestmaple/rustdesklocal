@@ -951,8 +951,8 @@ fn 传输加密协商矩阵覆盖关闭优先与强制() {
                     encrypted,
                     "host={host_mode:?} client={client_mode:?}"
                 );
-                // 加密或明文模式下都能正常完成心跳与输入
-                let got = wait_for(&session, Duration::from_secs(3), |e| {
+                // 加密或明文模式下都能正常完成心跳与输入（单次心跳间隔 2 秒，留足并行测试调度余量）
+                let got = wait_for(&session, Duration::from_secs(6), |e| {
                     matches!(e, ClientEvent::Latency(_))
                 });
                 assert!(
@@ -1553,7 +1553,7 @@ fn 点击同意模式需本机接受且支持加密会话() {
     assert_eq!(session.permissions(), Permissions::all());
     // 等待审批占位已清理，且加密会话心跳正常
     assert!(state.pending_approval().is_none());
-    let got = wait_for(&session, Duration::from_secs(3), |e| {
+    let got = wait_for(&session, Duration::from_secs(6), |e| {
         matches!(e, ClientEvent::Latency(_))
     });
     assert!(got.is_some(), "审批通过后的加密会话应正常收发");
@@ -1624,7 +1624,7 @@ fn 一次性密码成功使用后轮换且旧密码失效() {
     assert_ne!(rotated, first, "一次性密码使用后应自动轮换");
     assert_eq!(rotated.len(), 6);
     // 当前已建立的会话不受轮换影响
-    let got = wait_for(&session, Duration::from_secs(3), |e| {
+    let got = wait_for(&session, Duration::from_secs(6), |e| {
         matches!(e, ClientEvent::Latency(_))
     });
     assert!(got.is_some());
@@ -2885,6 +2885,8 @@ fn 会话录制将远端画面写入_mjpeg_avi_并在停止时收尾() {
     let mut session =
         ClientSession::connect(ConnectOptions::new(addr, "880013", "录制主控端")).unwrap();
     assert!(session.permissions().recording);
+    // 连接建立后到开始录制前可能已有初始画面进入事件队列，先排空避免被计入录制帧数
+    while session.events().try_recv().is_ok() {}
     let tmp = TempDir::new("recording");
     let dir = tmp.path().join("rec");
     session.start_recording_in(&dir).unwrap();
@@ -2905,7 +2907,7 @@ fn 会话录制将远端画面写入_mjpeg_avi_并在停止时收尾() {
     assert!(frames >= 3, "应在录制期间收到至少 3 帧，实际 {frames}");
 
     // 录像需满 1 秒才会保留（RustDesk MIN_SECS 规则），期间继续读取事件避免队列堆积
-    let deadline = Instant::now() + Duration::from_millis(1100);
+    let deadline = Instant::now() + Duration::from_millis(1300);
     while Instant::now() < deadline {
         match session.events().try_recv() {
             Ok(ClientEvent::Frame(_)) => frames += 1,
@@ -3034,7 +3036,7 @@ fn 断开会话时自动收尾正在进行的录像() {
         "应收到视频帧"
     );
     // 未手动停止录制，持续超过 1 秒后直接关闭会话：close/Drop 应自动收尾并写入索引
-    sleep(Duration::from_millis(1100));
+    sleep(Duration::from_millis(1300));
     session.close();
     let files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
@@ -3102,7 +3104,7 @@ fn 被控端开启传入会话自动录制时写入_incoming_录像且不依赖�
         "应收到视频帧"
     );
     // 被控端传入录制需满 1 秒才会保留（RustDesk MIN_SECS 规则）
-    sleep(Duration::from_millis(1100));
+    sleep(Duration::from_millis(1300));
     session.close();
     assert!(
         wait_until(Duration::from_secs(4), || !state.is_busy()),
