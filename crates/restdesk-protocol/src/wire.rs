@@ -99,6 +99,7 @@ wire_enum!(AuthFail {
     CameraNotAllowed => 13,
     CameraUnavailable => 14,
     FileTransferNotAllowed => 15,
+    HandshakeFailed => 16,
 });
 wire_enum!(ClipboardFormat {
     Text => 0,
@@ -187,6 +188,10 @@ struct ChallengeWire {
     encryption: i32,
     #[prost(int32, tag = "6")]
     approval_mode: i32,
+    #[prost(string, tag = "7")]
+    host_ephemeral_pub: String,
+    #[prost(string, tag = "8")]
+    host_identity_pub: String,
 }
 
 impl WireMessage for Challenge {
@@ -198,6 +203,8 @@ impl WireMessage for Challenge {
             nonce: self.nonce.clone(),
             encryption: self.encryption.into(),
             approval_mode: self.approval_mode.into(),
+            host_ephemeral_pub: self.host_ephemeral_pub.clone(),
+            host_identity_pub: self.host_identity_pub.clone(),
         })
     }
 
@@ -210,6 +217,8 @@ impl WireMessage for Challenge {
             nonce: wire.nonce,
             encryption: enum_from_i32(wire.encryption, "encryption")?,
             approval_mode: enum_from_i32(wire.approval_mode, "approval_mode")?,
+            host_ephemeral_pub: wire.host_ephemeral_pub,
+            host_identity_pub: wire.host_identity_pub,
         })
     }
 }
@@ -238,6 +247,8 @@ struct AuthRequestWire {
     switch_uuid: String,
     #[prost(int32, tag = "11")]
     conn_type: i32,
+    #[prost(string, tag = "12")]
+    client_ephemeral_pub: String,
 }
 
 impl WireMessage for AuthRequest {
@@ -254,6 +265,7 @@ impl WireMessage for AuthRequest {
             remember_device: self.remember_device,
             switch_uuid: self.switch_uuid.clone(),
             conn_type: self.conn_type.into(),
+            client_ephemeral_pub: self.client_ephemeral_pub.clone(),
         })
     }
 
@@ -271,6 +283,7 @@ impl WireMessage for AuthRequest {
             remember_device: wire.remember_device,
             switch_uuid: wire.switch_uuid,
             conn_type: enum_from_i32(wire.conn_type, "conn_type")?,
+            client_ephemeral_pub: wire.client_ephemeral_pub,
         })
     }
 }
@@ -457,6 +470,8 @@ struct AuthResultWire {
     permissions: Option<PermissionsWire>,
     #[prost(message, optional, tag = "6")]
     trust_grant: Option<TrustGrantWire>,
+    #[prost(string, tag = "7")]
+    host_signature: String,
 }
 
 impl WireMessage for AuthResult {
@@ -468,6 +483,7 @@ impl WireMessage for AuthResult {
             encryption: self.encryption,
             permissions: Some(PermissionsWire::from_permissions(&self.permissions)),
             trust_grant: self.trust_grant.as_ref().map(TrustGrant::to_wire),
+            host_signature: self.host_signature.clone(),
         })
     }
 
@@ -483,6 +499,7 @@ impl WireMessage for AuthResult {
                 .map(PermissionsWire::into_permissions)
                 .unwrap_or_default(),
             trust_grant: wire.trust_grant.map(TrustGrant::from_wire),
+            host_signature: wire.host_signature,
         })
     }
 }

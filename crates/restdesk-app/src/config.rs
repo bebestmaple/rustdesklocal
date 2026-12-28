@@ -144,6 +144,15 @@ pub struct AppConfig {
     /// 远程会话键盘快捷键配置；字段损坏时仅回退默认值，不影响其他配置
     #[serde(deserialize_with = "deserialize_shortcut_config")]
     pub keyboard_shortcuts: ShortcutConfig,
+    /// 被控端长期 Ed25519 身份私钥种子（十六进制，内存明文，不直接落盘；落盘经跨平台 AEAD 加密）
+    #[serde(skip)]
+    pub host_identity_secret: String,
+    /// 加密保护后的被控端身份私钥（仅用于落盘）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_identity_secret_protected: String,
+    /// 主控端按被控端设备码固定的身份公钥（TOFU，设备码 -> 公钥十六进制）
+    #[serde(default)]
+    pub pinned_host_identities: HashMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -188,6 +197,9 @@ impl Default for AppConfig {
             favorites: Vec::new(),
             recent: Vec::new(),
             keyboard_shortcuts: ShortcutConfig::default(),
+            host_identity_secret: String::new(),
+            host_identity_secret_protected: String::new(),
+            pinned_host_identities: HashMap::new(),
         }
     }
 }
@@ -331,6 +343,21 @@ impl AppConfig {
                         }
                         cfg.trust_tokens_protected.clear();
                     }
+                    if !cfg.host_identity_secret_protected.is_empty() {
+                        if is_protected(&cfg.host_identity_secret_protected) {
+                            match unprotect_secret(&cfg.host_identity_secret_protected, &key_path) {
+                                Some(s) => cfg.host_identity_secret = s,
+                                None => {
+                                    log::warn!("配置文件中的被控端身份私钥无法解密，将重新生成");
+                                    cfg.host_identity_secret.clear();
+                                }
+                            }
+                        } else {
+                            log::warn!("配置文件中的被控端身份私钥保护格式非法，将重新生成");
+                            cfg.host_identity_secret.clear();
+                        }
+                        cfg.host_identity_secret_protected.clear();
+                    }
                     cfg
                 }
                 Err(e) => {
@@ -370,6 +397,11 @@ impl AppConfig {
         } else {
             let json = serde_json::to_string(&self.trust_tokens).map_err(io::Error::other)?;
             protect_secret(&json, &key_path)?
+        };
+        disk.host_identity_secret_protected = if self.host_identity_secret.is_empty() {
+            String::new()
+        } else {
+            protect_secret(&self.host_identity_secret, &key_path)?
         };
         let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
         fs::write(path, text)
@@ -474,6 +506,19 @@ impl AppConfig {
             .collect();
         if normalized_black != self.ip_blacklist {
             self.ip_blacklist = normalized_black;
+            changed = true;
+        }
+        // 被控端长期签名身份：首次启动生成 32 字节随机种子并加密落盘，之后保持不变以支持主控端身份固定
+        if restdesk_protocol::HostIdentity::from_secret_hex(&self.host_identity_secret).is_none() {
+            self.host_identity_secret = restdesk_protocol::auth::random_hex(32);
+            changed = true;
+        }
+        // 固定身份表仅保留合法的设备码与 32 字节公钥十六进制，避免坏数据阻断连接
+        let before = self.pinned_host_identities.len();
+        self.pinned_host_identities.retain(|device_id, public_hex| {
+            !device_id.trim().is_empty() && restdesk_protocol::decode_hex32(public_hex).is_ok()
+        });
+        if self.pinned_host_identities.len() != before {
             changed = true;
         }
         // 收藏与最近连接：去掉空白项并截断到上限，避免配置文件被异常数据撑大
@@ -744,6 +789,8 @@ mod tests {
         // 已合法的配置不需要修改
         let mut ok = AppConfig::default();
         ok.device_id = "123456789".into();
+        // 首次规范化会生成被控端长期身份私钥，再次规范化应稳定返回 false
+        let _ = ok.sanitize("seed");
         assert!(!ok.sanitize("seed"));
     }
 
@@ -799,6 +846,8 @@ mod tests {
             ip_whitelist: vec!["192.168.2.*".into()],
             ..Default::default()
         };
+        // 首次规范化会生成被控端长期身份私钥，再次规范化应稳定返回 false
+        let _ = ok.sanitize("seed");
         assert!(!ok.sanitize("seed"));
         assert_eq!(ok.one_time_password_len, 10);
     }
@@ -905,6 +954,7 @@ mod tests {
             ..Default::default()
         };
         // 设备名需与系统枚举结果精确匹配，不能被裁剪
+        let _ = cfg.sanitize("seed");
         assert!(!cfg.sanitize("seed"));
         assert_eq!(cfg.audio_input, " 麦克风 (USB) ");
 
@@ -984,6 +1034,43 @@ mod tests {
         let loaded = AppConfig::load_scoped(&path, SecretScope::Machine);
         assert_eq!(loaded.fixed_password, "ServicePass-123");
         assert_eq!(loaded.totp_secret, cfg.totp_secret);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&key_path);
+    }
+
+    #[test]
+    fn 被控端身份私钥与固定身份表加密持久化并过滤坏项() {
+        let path = temp_path("host-identity");
+        let key_path = secret_key_path(&path);
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "123456789".into();
+        let valid_pub = "ab".repeat(32);
+        cfg.pinned_host_identities
+            .insert("123456789".into(), valid_pub.clone());
+        cfg.pinned_host_identities
+            .insert("bad".into(), "not-a-public-key".into());
+        cfg.pinned_host_identities
+            .insert("".into(), "cd".repeat(32));
+        cfg.sanitize("seed");
+        assert!(
+            restdesk_protocol::HostIdentity::from_secret_hex(&cfg.host_identity_secret).is_some(),
+            "sanitize 应生成合法身份私钥"
+        );
+        assert_eq!(cfg.pinned_host_identities.len(), 1);
+        assert_eq!(
+            cfg.pinned_host_identities.get("123456789"),
+            Some(&valid_pub)
+        );
+        let secret_hex = cfg.host_identity_secret.clone();
+        cfg.save_scoped(&path, SecretScope::Machine).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(&secret_hex), "持久化配置不得包含明文身份私钥");
+        let loaded = AppConfig::load_scoped(&path, SecretScope::Machine);
+        assert_eq!(loaded.host_identity_secret, secret_hex);
+        assert_eq!(
+            loaded.pinned_host_identities.get("123456789"),
+            Some(&valid_pub)
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&key_path);
     }

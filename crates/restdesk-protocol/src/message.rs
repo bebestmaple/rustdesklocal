@@ -39,6 +39,15 @@ pub enum ApprovalMode {
 }
 
 impl ApprovalMode {
+    /// 握手 transcript 中使用的稳定编号。
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Password => 0,
+            Self::Click => 1,
+            Self::Both => 2,
+        }
+    }
+
     /// 是否必须先通过密码校验。
     pub fn requires_password(self) -> bool {
         !matches!(self, Self::Click)
@@ -103,6 +112,17 @@ pub enum ConnType {
     ViewCamera,
     /// 仅传输文件（参照 RustDesk 的 File Transfer 独立连接，不采集屏幕也不接受键鼠输入）
     FileTransfer,
+}
+
+impl ConnType {
+    /// 握手 transcript 中使用的稳定编号。
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Desktop => 0,
+            Self::ViewCamera => 1,
+            Self::FileTransfer => 2,
+        }
+    }
 }
 
 /// 单次连接授予被控端能力的细项权限（参照 RustDesk 的 `enable-*` 权限开关）。
@@ -250,6 +270,10 @@ pub struct Challenge {
     pub encryption: EncryptionMode,
     /// 被控端的连接审批方式；缺省按密码验证处理
     pub approval_mode: ApprovalMode,
+    /// 本次连接临时生成的 X25519 公钥（十六进制，前向保密）
+    pub host_ephemeral_pub: String,
+    /// 被控端长期 Ed25519 签名身份公钥（十六进制，用于主控端身份固定）
+    pub host_identity_pub: String,
 }
 
 /// 客户端 -> 服务端：认证请求。
@@ -277,6 +301,8 @@ pub struct AuthRequest {
     pub switch_uuid: String,
     /// 连接类型：远程桌面或查看摄像头（参照 RustDesk 的 ConnType）
     pub conn_type: ConnType,
+    /// 主控端本次连接临时生成的 X25519 公钥（十六进制，前向保密）
+    pub client_ephemeral_pub: String,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
@@ -337,6 +363,8 @@ pub enum AuthFail {
     CameraUnavailable,
     /// 被控端未授予文件传输权限
     FileTransferNotAllowed,
+    /// 握手密钥参数非法或 transcript 签名失败
+    HandshakeFailed,
 }
 
 impl AuthFail {
@@ -359,6 +387,7 @@ impl AuthFail {
             Self::CameraNotAllowed => "被控端未允许查看摄像头",
             Self::CameraUnavailable => "被控端没有可用的摄像头",
             Self::FileTransferNotAllowed => "被控端未允许文件传输",
+            Self::HandshakeFailed => "握手密钥参数非法或身份签名校验失败",
         }
     }
 }
@@ -453,6 +482,8 @@ pub struct AuthResult {
     pub permissions: Permissions,
     /// 通过双重认证后新授予的受信任设备令牌
     pub trust_grant: Option<TrustGrant>,
+    /// 被控端长期身份对握手 transcript 的 Ed25519 签名（十六进制，64 字节）
+    pub host_signature: String,
 }
 
 impl AuthResult {
@@ -475,7 +506,14 @@ impl AuthResult {
             encryption,
             permissions,
             trust_grant: None,
+            host_signature: String::new(),
         }
+    }
+
+    /// 附带被控端握手签名。
+    pub fn with_host_signature(mut self, signature: impl Into<String>) -> Self {
+        self.host_signature = signature.into();
+        self
     }
 
     /// 附带新授予的受信任设备令牌。
@@ -493,6 +531,7 @@ impl AuthResult {
             encryption: false,
             permissions: Permissions::all(),
             trust_grant: None,
+            host_signature: String::new(),
         }
     }
 }

@@ -67,6 +67,8 @@ fn 挑战消息采用protobuf线格式() {
         nonce: "n".into(),
         encryption: EncryptionMode::Preferred,
         approval_mode: ApprovalMode::Password,
+        host_ephemeral_pub: String::new(),
+        host_identity_pub: String::new(),
     };
     let bytes = encode_msg(&msg).unwrap();
     let mut expected = Vec::new();
@@ -178,6 +180,7 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         remember_device: true,
         switch_uuid: "0123456789abcdef0123456789abcdef".into(),
         conn_type: ConnType::Desktop,
+        client_ephemeral_pub: "ab".repeat(32),
     };
     let bytes = encode_msg(&req).unwrap();
     assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
@@ -357,6 +360,8 @@ fn 认证失败原因中文说明齐全且枚举往返一致() {
             nonce: "n".into(),
             encryption: mode,
             approval_mode: ApprovalMode::Both,
+            host_ephemeral_pub: format!("{:02x}", 1).repeat(32),
+            host_identity_pub: format!("{:02x}", 2).repeat(32),
         };
         let back: Challenge = decode_msg(&encode_msg(&m).unwrap()).unwrap();
         assert_eq!(back.encryption, mode);

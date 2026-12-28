@@ -12,5 +12,7 @@ sha1.workspace = true
 sha2.workspace = true
 rand.workspace = true
 hkdf = "0.12"
+ed25519-dalek.workspace = true
+curve25519-dalek = "4.1.4"
 prost = { version = "0.14", features = ["derive"] }
 flate2.workspace = true

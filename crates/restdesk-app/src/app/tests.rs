@@ -169,3 +169,160 @@ fn 关闭会话标签后活动标签优先右侧其次左侧() {
     // 当前在主页时关闭后台标签仍停留主页
     assert_eq!(active_after_close(&ids, None, 22), None);
 }
+
+#[test]
+fn 服务模式快照待回连任务经桌面回连参数完成免密切换与切回() {
+    use super::host_link::build_switch_connect_options;
+    use crate::infra::service::ipc::PendingSwitchView;
+    use crate::infra::service::{HostSnapshot, fill_snapshot_from_service};
+    use restdesk_client::{ClientEvent, ClientSession, ConnectOptions};
+    use restdesk_host::{HostBackend, HostConfig, HostService, testing::TestBackend};
+    use restdesk_protocol::generate_switch_uuid;
+    use std::sync::Arc;
+    use std::sync::mpsc::TryRecvError;
+    use std::time::{Duration, Instant};
+
+    let loopback = |svc: &HostService| {
+        SocketAddr::new(
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            svc.local_addr().port(),
+        )
+    };
+    let tag = format!("restdesk-app-switch-{}", std::process::id());
+    let recv_a = std::env::temp_dir().join(format!("{tag}-a"));
+    let recv_b = std::env::temp_dir().join(format!("{tag}-b"));
+    let _ = std::fs::remove_dir_all(&recv_a);
+    let _ = std::fs::remove_dir_all(&recv_b);
+    std::fs::create_dir_all(&recv_a).unwrap();
+    std::fs::create_dir_all(&recv_b).unwrap();
+
+    // A 为初始主控方，B 为运行在服务模式下的被控方
+    let mut cfg_a = HostConfig::new("111111111", "HOST-A", 0);
+    cfg_a.password = "111111".into();
+    cfg_a.receive_dir = recv_a.clone();
+    let backend_a: Arc<dyn HostBackend> = Arc::new(TestBackend::new(64, 48));
+    let mut host_a = HostService::start(cfg_a, backend_a).unwrap();
+    let addr_a = loopback(&host_a);
+    let state_a = host_a.state();
+
+    let mut cfg_b = HostConfig::new("222222222", "HOST-B", 0);
+    cfg_b.password = "222222".into();
+    cfg_b.receive_dir = recv_b.clone();
+    let backend_b: Arc<dyn HostBackend> = Arc::new(TestBackend::new(64, 48));
+    let mut host_b = HostService::start(cfg_b, backend_b).unwrap();
+    let addr_b = loopback(&host_b);
+    let state_b = host_b.state();
+
+    let mut options = ConnectOptions::new(addr_b, "222222", "A-PC");
+    options.client_device_id = "111111111".into();
+    let mut session_a = ClientSession::connect(options).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !state_b.is_busy() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A 登记一次性 UUID 后请求切换到 B，B 应通过服务模式快照暴露待回连任务
+    let uuid = generate_switch_uuid();
+    state_a.register_switch_expect("222222222", &uuid).unwrap();
+    session_a.send_switch_sides(&uuid, addr_a.port()).unwrap();
+    session_a.close();
+    let mut pending: Option<(PendingSwitchView, HostSnapshot)> = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && pending.is_none() {
+        let mut snap = HostSnapshot::default();
+        fill_snapshot_from_service(&mut snap, &host_b, true);
+        if let Some(req) = snap.pending_switch.clone() {
+            pending = Some((req, snap));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (pending, snap) = pending.expect("服务模式快照应携带切换回连任务");
+    assert!(snap.service_mode);
+    assert_eq!(snap.device_id, "222222222");
+    assert_eq!(pending.uuid, uuid);
+    assert_eq!(pending.target_addr, addr_a.to_string());
+    assert_eq!(pending.peer_device_id, "111111111");
+    assert_eq!(pending.peer_name, "A-PC");
+
+    // 桌面端用同一组参数构造连接：不携带密码，仅凭一次性 UUID 回连 A
+    let mut cfg = AppConfig::default();
+    cfg.device_id = "222222222".into();
+    let opts = build_switch_connect_options(
+        &pending,
+        "HOST-B",
+        &cfg.device_id,
+        cfg.pinned_host_identities.clone(),
+    )
+    .unwrap();
+    assert!(opts.password.is_empty());
+    let mut reverse = ClientSession::connect(opts).unwrap();
+    assert!(reverse.is_switch_back_allowed());
+    let info = reverse.info().clone();
+    assert_eq!(info.device_id, "111111111");
+    assert_eq!(info.hostname, "HOST-A");
+    // 切换回连同样遵循 TOFU：桌面端会记录本次取得的被控端身份公钥
+    let pubkey = reverse.host_identity_pub().to_string();
+    assert_eq!(pubkey, state_a.host_identity_public_hex());
+    cfg.pinned_host_identities
+        .insert(info.device_id.clone(), pubkey);
+
+    // A 本机页识别为切换控制端会话，随后下发切回事件给 B 桌面端
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if state_a
+            .active()
+            .map(|c| c.is_from_switch())
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        state_a
+            .active()
+            .map(|c| c.is_from_switch())
+            .unwrap_or(false),
+        "A 应识别来自服务模式 B 的切换控制端会话"
+    );
+    let mut switch_back_sent = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !switch_back_sent {
+        match state_a.send_switch_back() {
+            Ok(()) => switch_back_sent = true,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    assert!(switch_back_sent, "应能向回连会话下发切回控制端请求");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_switch_back = false;
+    while Instant::now() < deadline && !got_switch_back {
+        match reverse.events().try_recv() {
+            Ok(ClientEvent::SwitchBack) => got_switch_back = true,
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(got_switch_back, "B 桌面端回连会话应收到 SwitchBack 事件");
+
+    // 非法回连地址直接给出中文错误，不启动连接
+    let bad = PendingSwitchView {
+        target_addr: "not-an-addr".into(),
+        ..pending
+    };
+    let err =
+        build_switch_connect_options(&bad, "HOST-B", "222222222", Default::default()).unwrap_err();
+    assert!(err.contains("回连地址无效"), "实际错误: {err}");
+
+    reverse.close();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && (state_a.is_busy() || state_b.is_busy()) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    host_a.stop();
+    host_b.stop();
+    let _ = std::fs::remove_dir_all(&recv_a);
+    let _ = std::fs::remove_dir_all(&recv_b);
+}

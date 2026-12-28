@@ -418,11 +418,12 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     // 用协议层手工拼接整个握手，验证协议本身可被第三方实现（非 Rust 客户端也能对接）
     use restdesk_protocol::auth::compute_hmac_hex;
     use restdesk_protocol::{
-        AuthRequest, AuthResult, Challenge, PROTOCOL_VERSION, decode_msg, encode_msg,
+        AuthRequest, AuthResult, Challenge, EphemeralKeypair, HandshakeTranscript, HostIdentity,
+        PROTOCOL_VERSION, decode_hex32, decode_msg, encode_msg, handshake_transcript,
     };
 
     let backend = TestBackend::new(64, 48);
-    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
 
     let mut conn = Conn::connect(addr, Some(Duration::from_secs(3))).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -430,6 +431,13 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     assert_eq!(kind, FrameKind::Challenge);
     let challenge: Challenge = decode_msg(&payload).unwrap();
     assert_eq!(challenge.protocol, PROTOCOL_VERSION);
+    assert_eq!(
+        challenge.host_identity_pub,
+        state.host_identity_public_hex(),
+        "Challenge 应携带被控端当前长期身份公钥"
+    );
+    let host_ephemeral_pub = decode_hex32(&challenge.host_ephemeral_pub).unwrap();
+    let client_ephemeral = EphemeralKeypair::generate();
 
     let hmac = compute_hmac_hex("880012", &challenge.nonce);
     let req = AuthRequest {
@@ -444,6 +452,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         remember_device: false,
         switch_uuid: String::new(),
         conn_type: restdesk_protocol::ConnType::Desktop,
+        client_ephemeral_pub: client_ephemeral.public_hex(),
     };
     conn.write_frame(FrameKind::Auth, &encode_msg(&req).unwrap())
         .unwrap();
@@ -453,6 +462,31 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     let result: AuthResult = decode_msg(&payload).unwrap();
     assert!(result.ok);
     assert!(!result.encryption, "手工客户端关闭加密时应使用明文");
+    // 明文会话同样校验被控端身份签名，保证握手参数未被篡改
+    let transcript = handshake_transcript(&HandshakeTranscript {
+        protocol: challenge.protocol,
+        device_id: &challenge.device_id,
+        hostname: &challenge.hostname,
+        host_nonce: &challenge.nonce,
+        client_nonce: &req.client_nonce,
+        hmac: &req.hmac,
+        client_name: &req.client_name,
+        client_device_id: &req.client_device_id,
+        switch_uuid: &req.switch_uuid,
+        conn_type: req.conn_type.code(),
+        challenge_encryption: challenge.encryption.code(),
+        client_encryption: req.encryption.code(),
+        approval_mode: challenge.approval_mode.code(),
+        host_ephemeral_pub,
+        client_ephemeral_pub: client_ephemeral.public_bytes(),
+        encryption: result.encryption,
+    });
+    HostIdentity::verify(
+        &challenge.host_identity_pub,
+        &transcript,
+        &result.host_signature,
+    )
+    .expect("手工客户端应能校验被控端握手签名");
     let info = result.info.unwrap();
     assert_eq!(info.screen_width, 64);
     assert_eq!(info.screen_height, 48);
@@ -3619,4 +3653,82 @@ fn 文件传输与摄像头会话不发送远端光标帧() {
     session.close();
     assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
     host.stop();
+}
+
+#[test]
+fn 被控端长期身份可持久化且主控端按设备码固定指纹() {
+    let loopback = |svc: &HostService| {
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            svc.local_addr().port(),
+        )
+    };
+    let secret_a = "11".repeat(32);
+    let secret_b = "22".repeat(32);
+
+    // 使用固定身份种子启动被控端：每次连接 Challenge 中的长期公钥应一致
+    let mut cfg = HostConfig::new("123456789", "IDENTITY-HOST", 0);
+    cfg.identity_secret_hex = secret_a.clone();
+    cfg.password = "880012".into();
+    let mut svc = HostService::start(cfg, Arc::new(TestBackend::new(64, 48))).unwrap();
+    let addr = loopback(&svc);
+    let host_pub = svc.state().host_identity_public_hex();
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "固定端")).unwrap();
+    assert_eq!(session.host_identity_pub(), host_pub);
+    assert!(session.host_identity_fingerprint().is_some());
+    assert!(session.is_encrypted(), "默认应使用前向保密加密会话");
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !svc
+        .state()
+        .is_busy()));
+    svc.stop();
+
+    // 相同种子重启后身份公钥保持不变，固定指纹的主控端可以继续连接
+    let mut cfg = HostConfig::new("123456789", "IDENTITY-HOST", 0);
+    cfg.identity_secret_hex = secret_a;
+    cfg.password = "880012".into();
+    let mut svc = HostService::start(cfg, Arc::new(TestBackend::new(64, 48))).unwrap();
+    let addr = loopback(&svc);
+    assert_eq!(svc.state().host_identity_public_hex(), host_pub);
+    let pinned: HashMap<String, String> = [("123456789".to_string(), host_pub.clone())].into();
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "固定端").with_pinned_host_identities(pinned.clone()),
+    )
+    .expect("身份公钥与固定值一致时应允许连接");
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !svc
+        .state()
+        .is_busy()));
+    svc.stop();
+
+    // 更换身份（例如被伪装或重装）后，同一设备码的固定指纹不匹配必须拒绝连接
+    let mut cfg = HostConfig::new("123456789", "IDENTITY-HOST", 0);
+    cfg.identity_secret_hex = secret_b;
+    cfg.password = "880012".into();
+    let mut svc = HostService::start(cfg, Arc::new(TestBackend::new(64, 48))).unwrap();
+    let addr = loopback(&svc);
+    let err = match ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "固定端").with_pinned_host_identities(pinned),
+    ) {
+        Ok(_) => panic!("身份公钥变化必须拒绝连接"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, ConnectError::Protocol(msg) if msg.contains("身份") && msg.contains("拒绝")),
+        "应返回身份不匹配错误，实际: {err:?}"
+    );
+    svc.stop();
+    // 未固定该设备的主控端仍可按 TOFU 接受新身份，并取得其公钥用于下次固定
+    let backend = TestBackend::new(64, 48);
+    let mut cfg = HostConfig::new("123456789", "IDENTITY-HOST", 0);
+    cfg.identity_secret_hex = "33".repeat(32);
+    cfg.password = "880012".into();
+    let mut svc = HostService::start(cfg, Arc::new(backend)).unwrap();
+    let addr = loopback(&svc);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "首次端")).unwrap();
+    assert_ne!(session.host_identity_pub(), host_pub);
+    session.close();
+    svc.stop();
 }

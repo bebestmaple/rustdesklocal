@@ -118,25 +118,24 @@ impl RustDeskLocalApp {
             log::warn!("正在切换控制端，忽略新的切换回连请求");
             return;
         }
-        let addr: SocketAddr = match req.target_addr.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                log::warn!("切换控制端回连地址无效 {}: {e}", req.target_addr);
-                self.push_toast("切换控制端失败：回连地址无效", true);
+        let opts = match build_switch_connect_options(
+            &req,
+            &self.hostname,
+            &self.cfg.device_id,
+            self.cfg.pinned_host_identities.clone(),
+        ) {
+            Ok(o) => o,
+            Err(msg) => {
+                log::warn!("切换控制端失败：{msg}");
+                self.push_toast(msg, true);
                 return;
             }
         };
-        let client_name = format!("{} (RustDeskLocal)", self.hostname);
-        let client_device_id = self.cfg.device_id.clone();
-        let uuid = req.uuid.clone();
         let peer_name = req.peer_name.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new()
             .name("restdesk-app-switch-connect".to_string())
             .spawn(move || {
-                let mut opts = ConnectOptions::new(addr, "", client_name);
-                opts.client_device_id = client_device_id;
-                opts.switch_uuid = uuid;
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -482,4 +481,24 @@ impl RustDeskLocalApp {
             Err("被控端未启动".to_string())
         }
     }
+}
+
+/// 根据服务/本地快照中的待回连任务构造主控端连接参数。
+///
+/// 回连必须携带一次性 UUID 且不填写密码（由被控端按 UUID 校验放行），同时沿用设备码身份固定表。
+pub(crate) fn build_switch_connect_options(
+    req: &PendingSwitchView,
+    hostname: &str,
+    device_id: &str,
+    pinned_host_identities: std::collections::HashMap<String, String>,
+) -> Result<ConnectOptions, String> {
+    let addr: SocketAddr = req
+        .target_addr
+        .parse()
+        .map_err(|e| format!("切换控制端失败：回连地址无效（{e}）"))?;
+    let mut opts = ConnectOptions::new(addr, "", format!("{hostname} (RustDeskLocal)"));
+    opts.client_device_id = device_id.to_string();
+    opts.switch_uuid = req.uuid.clone();
+    opts.pinned_host_identities = pinned_host_identities;
+    Ok(opts)
 }

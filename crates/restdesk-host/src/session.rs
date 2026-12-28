@@ -26,9 +26,12 @@ use restdesk_platform::{
     AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
     ScreenSource, rgba_to_png,
 };
-use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex};
+use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex, to_hex};
 use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
-use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
+use restdesk_protocol::crypto::{
+    EphemeralKeypair, HandshakeTranscript, decode_hex32, derive_session_keys, handshake_transcript,
+    negotiate_encryption,
+};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
@@ -233,6 +236,9 @@ pub fn handle_connection(
     let host_encryption = state.encryption();
     let approval_mode = state.approval_mode();
     let nonce = random_hex(NONCE_BYTES);
+    // 每次连接临时生成 X25519 密钥对（前向保密）；长期身份只在内存/配置中持久化私钥。
+    let host_ephemeral = EphemeralKeypair::generate();
+    let host_identity = state.host_identity();
     let challenge = Challenge {
         protocol: PROTOCOL_VERSION,
         device_id: state.device_id.clone(),
@@ -240,6 +246,8 @@ pub fn handle_connection(
         nonce: nonce.clone(),
         encryption: host_encryption,
         approval_mode,
+        host_ephemeral_pub: host_ephemeral.public_hex(),
+        host_identity_pub: host_identity.public_hex(),
     };
     if write_msg(&mut conn, FrameKind::Challenge, &challenge).is_err() {
         conn.shutdown();
@@ -257,6 +265,15 @@ pub fn handle_connection(
     let controller_device_id = req.client_device_id.trim().to_string();
     let switch_uuid = req.switch_uuid.trim().to_string();
     let is_switch = !switch_uuid.is_empty();
+    // 主控端临时 X25519 公钥必须合法，否则无法建立前向保密会话。
+    let client_ephemeral_pub = match decode_hex32(req.client_ephemeral_pub.trim()) {
+        Ok(key) => key,
+        Err(e) => {
+            log::warn!("来自 {peer} 的握手缺少合法临时公钥: {e}");
+            reject(&mut conn, AuthFail::HandshakeFailed);
+            return;
+        }
+    };
 
     // ---- 3. 切换控制端免密认证（一次性 UUID）或常规限速/暂停/密码/2FA 校验 ----
     // 参照 RustDesk：切换回连仅凭本机发出切换请求时登记的一次性 UUID 授权，
@@ -456,16 +473,6 @@ pub fn handle_connection(
             .write()
             .unwrap_or_else(|e| e.into_inner()) = restricted;
     }
-    // 切换回连以一次性 UUID 作为会话密钥派生的共享口令，其余模式使用实际命中的密码口令
-    let session_secret = if switch_verified {
-        switch_uuid.clone()
-    } else {
-        match &password_match {
-            Some((_, secret)) => secret.clone(),
-            None => String::new(),
-        }
-    };
-
     // ---- 5. 枚举显示器或摄像头并创建当前采集源 ----
     let capture_options = state.screen_capture_options();
     let mut displays;
@@ -636,14 +643,42 @@ pub fn handle_connection(
         )
     };
 
-    // ---- 5.5 回复认证成功（明文帧），随后按协商结果启用双向帧级加密 ----
+    // ---- 5.5 计算前向保密密钥、签名握手 transcript，回复认证成功（明文帧）后再启用双向帧级加密 ----
+    let shared_secret = match host_ephemeral.shared_secret(&client_ephemeral_pub) {
+        Ok(secret) => secret,
+        Err(e) => {
+            log::warn!("来自 {peer} 的临时公钥无效: {e}");
+            reject(&mut conn, AuthFail::HandshakeFailed);
+            return;
+        }
+    };
+    let transcript = handshake_transcript(&HandshakeTranscript {
+        protocol: PROTOCOL_VERSION,
+        device_id: &state.device_id,
+        hostname: &state.hostname,
+        host_nonce: &nonce,
+        client_nonce: req.client_nonce.trim(),
+        hmac: &req.hmac,
+        client_name: &req.client_name,
+        client_device_id: &controller_device_id,
+        switch_uuid: &switch_uuid,
+        conn_type: req.conn_type.code(),
+        challenge_encryption: host_encryption.code(),
+        client_encryption: req.encryption.code(),
+        approval_mode: approval_mode.code(),
+        host_ephemeral_pub: host_ephemeral.public_bytes(),
+        client_ephemeral_pub,
+        encryption: encrypted,
+    });
+    let host_signature = to_hex(&host_identity.sign(&transcript));
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
     client_info.set_encrypted(encrypted);
     if write_msg(
         &mut conn,
         FrameKind::AuthResult,
         &AuthResult::success_with(info, encrypted, client_info.permissions())
-            .with_trust_grant(trust_grant),
+            .with_trust_grant(trust_grant)
+            .with_host_signature(host_signature),
     )
     .is_err()
     {
@@ -679,7 +714,7 @@ pub fn handle_connection(
     };
     let _ = writer_conn.set_write_timeout(Some(WRITE_TIMEOUT));
     if encrypted {
-        let (c2h, h2c) = derive_session_keys(&session_secret, &nonce, req.client_nonce.trim());
+        let (c2h, h2c) = derive_session_keys(&shared_secret, &transcript);
         conn.set_recv_cipher(&c2h);
         writer_conn.set_send_cipher(&h2c);
     }

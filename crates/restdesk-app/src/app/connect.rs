@@ -16,6 +16,23 @@ impl RustDeskLocalApp {
                     info.hostname,
                     info.device_id
                 );
+                // 切换回连同样遵循身份固定（TOFU）：首次连接或一致时记录公钥，不匹配时连接阶段已拒绝
+                let pubkey = session.host_identity_pub().to_string();
+                if !info.device_id.is_empty()
+                    && self
+                        .cfg
+                        .pinned_host_identities
+                        .get(&info.device_id)
+                        .map(String::as_str)
+                        != Some(pubkey.as_str())
+                {
+                    self.cfg
+                        .pinned_host_identities
+                        .insert(info.device_id.clone(), pubkey);
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存被控端身份公钥失败: {e}");
+                    }
+                }
                 self.switch_connecting = None;
                 let id = self.allocate_session_id();
                 let mut view = SessionView::new(
@@ -119,6 +136,28 @@ impl RustDeskLocalApp {
                         self.cfg.trust_tokens.insert(info.device_id.clone(), grant);
                     }
                 }
+                // 首次连接按 TOFU 固定被控端身份公钥；已固定设备公钥变化会在握手阶段被直接拒绝
+                if !info.device_id.is_empty() {
+                    let pubkey = session.host_identity_pub().to_string();
+                    if self
+                        .cfg
+                        .pinned_host_identities
+                        .get(&info.device_id)
+                        .map(String::as_str)
+                        != Some(pubkey.as_str())
+                    {
+                        log::info!(
+                            "已固定被控端 {} 的身份指纹 {}",
+                            info.device_id,
+                            session
+                                .host_identity_fingerprint()
+                                .unwrap_or_else(|| "未知".to_string())
+                        );
+                        self.cfg
+                            .pinned_host_identities
+                            .insert(info.device_id.clone(), pubkey);
+                    }
+                }
                 if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                     log::warn!("保存最近连接失败: {e}");
                 }
@@ -205,6 +244,7 @@ impl RustDeskLocalApp {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let remember_device = dialog.remember_device;
+        let pinned_host_identities = self.cfg.pinned_host_identities.clone();
         let addr_text = addr.to_string();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
         let spawned = std::thread::Builder::new()
@@ -216,6 +256,7 @@ impl RustDeskLocalApp {
                 opts.client_device_id = client_device_id;
                 opts.trust_tokens = trust_tokens;
                 opts.remember_device = remember_device;
+                opts.pinned_host_identities = pinned_host_identities;
                 opts.conn_type = if view_camera {
                     restdesk_protocol::ConnType::ViewCamera
                 } else if file_transfer {

@@ -24,8 +24,9 @@ pub use clipboard::{
     encode_clipboard_chunks, encode_clipboard_transfer,
 };
 pub use crypto::{
-    EncryptionMismatch, EncryptionMode, SESSION_KEY_LEN, SESSION_KEYS_LEN, derive_session_keys,
-    negotiate_encryption,
+    CryptoError, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN, EncryptionMismatch, EncryptionMode,
+    EphemeralKeypair, HandshakeTranscript, HostIdentity, SESSION_KEY_LEN, SESSION_KEYS_LEN,
+    X25519_KEY_LEN, decode_hex32, derive_session_keys, handshake_transcript, negotiate_encryption,
 };
 pub use frame::{
     DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, FRAME_HEADER_LEN, FrameDecoder, FrameKind,

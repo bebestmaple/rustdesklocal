@@ -18,7 +18,10 @@ use restdesk_platform::audio_codec::VoiceCaptureHandle;
 use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
 use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
-use restdesk_protocol::crypto::{derive_session_keys, negotiate_encryption};
+use restdesk_protocol::crypto::{
+    EphemeralKeypair, HandshakeTranscript, HostIdentity, decode_hex32, derive_session_keys,
+    handshake_transcript, negotiate_encryption,
+};
 use restdesk_protocol::filename::MAX_RELATIVE_DEPTH;
 use restdesk_protocol::filename::{sanitize_file_name, sanitize_relative_path, unique_path};
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
@@ -137,6 +140,8 @@ pub struct ConnectOptions {
     pub switch_uuid: String,
     /// 连接类型：远程桌面或查看摄像头（参照 RustDesk 的 ConnType）
     pub conn_type: ConnType,
+    /// 按被控端设备码固定的长期身份公钥（十六进制）；首次连接留空按 TOFU 接受并固定
+    pub pinned_host_identities: HashMap<String, String>,
 }
 
 impl ConnectOptions {
@@ -158,7 +163,14 @@ impl ConnectOptions {
             remember_device: false,
             switch_uuid: String::new(),
             conn_type: ConnType::Desktop,
+            pinned_host_identities: HashMap::new(),
         }
+    }
+
+    /// 设置按被控端设备码固定的身份公钥表（设备码 -> 公钥十六进制）。
+    pub fn with_pinned_host_identities(mut self, pinned: HashMap<String, String>) -> Self {
+        self.pinned_host_identities = pinned;
+        self
     }
 }
 
@@ -562,6 +574,8 @@ pub struct ClientSession {
     recorder: RecorderSwitch,
     /// 语音通话状态（麦克风采集与接听/挂断）
     voice: Arc<VoiceCallState>,
+    /// 本次会话被控端长期身份公钥（十六进制，首次连接后可写入本地固定表）
+    host_identity_pub: String,
 }
 
 impl ClientSession {
@@ -602,6 +616,23 @@ impl ClientSession {
         if challenge.protocol != PROTOCOL_VERSION {
             return Err(ConnectError::Auth(AuthFail::ProtocolMismatch));
         }
+        // 校验被控端临时公钥与长期身份公钥格式；已固定身份的设备若公钥变化直接拒绝。
+        let host_ephemeral_pub = decode_hex32(&challenge.host_ephemeral_pub)
+            .map_err(|e| ConnectError::Protocol(format!("被控端临时公钥非法: {e}")))?;
+        decode_hex32(&challenge.host_identity_pub)
+            .map_err(|e| ConnectError::Protocol(format!("被控端身份公钥非法: {e}")))?;
+        if let Some(pinned) = options.pinned_host_identities.get(&challenge.device_id) {
+            if !pinned
+                .trim()
+                .eq_ignore_ascii_case(&challenge.host_identity_pub)
+            {
+                return Err(ConnectError::Protocol(format!(
+                    "被控端身份指纹与本地固定值不一致，已拒绝连接（设备码 {}）",
+                    challenge.device_id
+                )));
+            }
+        }
+        let client_ephemeral = EphemeralKeypair::generate();
 
         // ---- 1.5 本地预检加密协商（最终以被控端 AuthResult.encryption 为准） ----
         let use_encryption = negotiate_encryption(challenge.encryption, options.encryption)
@@ -637,6 +668,7 @@ impl ClientSession {
             remember_device: options.remember_device,
             switch_uuid: switch_uuid.clone(),
             conn_type: options.conn_type,
+            client_ephemeral_pub: client_ephemeral.public_hex(),
         };
         if !is_switch && challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
@@ -673,11 +705,39 @@ impl ClientSession {
                 "被控端启用了未协商的传输加密".to_string(),
             ));
         }
+        // 校验被控端长期 Ed25519 签名：确认握手参数未被中间人篡改，且身份即 Challenge 声明的身份。
+        let transcript = handshake_transcript(&HandshakeTranscript {
+            protocol: challenge.protocol,
+            device_id: &challenge.device_id,
+            hostname: &challenge.hostname,
+            host_nonce: &challenge.nonce,
+            client_nonce: &client_nonce,
+            hmac: &request.hmac,
+            client_name: &request.client_name,
+            client_device_id: &request.client_device_id,
+            switch_uuid: &switch_uuid,
+            conn_type: request.conn_type.code(),
+            challenge_encryption: challenge.encryption.code(),
+            client_encryption: request.encryption.code(),
+            approval_mode: challenge.approval_mode.code(),
+            host_ephemeral_pub,
+            client_ephemeral_pub: client_ephemeral.public_bytes(),
+            encryption: encrypted,
+        });
+        HostIdentity::verify(
+            &challenge.host_identity_pub,
+            &transcript,
+            &result.host_signature,
+        )
+        .map_err(|e| ConnectError::Protocol(format!("被控端握手签名校验失败: {e}")))?;
+        let shared_secret = client_ephemeral
+            .shared_secret(&host_ephemeral_pub)
+            .map_err(|e| ConnectError::Protocol(format!("临时密钥协商失败: {e}")))?;
 
         // ---- 4. 按协商结果设置双向密钥并启动后台读线程 ----
         let mut writer_conn = conn.try_clone()?;
         if encrypted {
-            let (c2h, h2c) = derive_session_keys(login_secret, &challenge.nonce, &client_nonce);
+            let (c2h, h2c) = derive_session_keys(&shared_secret, &transcript);
             writer_conn.set_send_cipher(&c2h);
             conn.set_recv_cipher(&h2c);
         }
@@ -757,7 +817,18 @@ impl ClientSession {
             next_pf_id: Arc::new(AtomicU32::new(1)),
             recorder,
             voice,
+            host_identity_pub: challenge.host_identity_pub.clone(),
         })
+    }
+
+    /// 本次会话被控端的长期身份公钥（十六进制），用于本地身份固定（TOFU）。
+    pub fn host_identity_pub(&self) -> &str {
+        &self.host_identity_pub
+    }
+
+    /// 本次会话被控端身份短指纹（便于界面展示与人工核对）。
+    pub fn host_identity_fingerprint(&self) -> Option<String> {
+        HostIdentity::fingerprint(&self.host_identity_pub)
     }
 
     /// 本次会话是否仍可接收一次切回控制端请求。

@@ -68,6 +68,7 @@ pub fn host_config_from_app(
     hc.encryption = cfg.encryption_mode;
     hc.password = cfg.fixed_password.clone();
     hc.totp_secret = cfg.totp_secret.clone();
+    hc.identity_secret_hex = cfg.host_identity_secret.clone();
     hc.trusted_clients = cfg.trusted_clients.clone();
     hc.one_time_password_len = cfg.one_time_password_len;
     hc.verification = cfg.verification_method;

@@ -334,6 +334,8 @@ pub struct HostConfig {
     pub totp_secret: String,
     /// 已记住的受信任设备列表（保存令牌摘要，不含明文令牌）
     pub trusted_clients: Vec<TrustedClient>,
+    /// 被控端长期 Ed25519 身份私钥种子（十六进制，32 字节）；为空时本次启动随机生成
+    pub identity_secret_hex: String,
 }
 
 impl HostConfig {
@@ -365,6 +367,7 @@ impl HostConfig {
             encryption: EncryptionMode::Preferred,
             totp_secret: String::new(),
             trusted_clients: Vec::new(),
+            identity_secret_hex: String::new(),
         }
     }
 }
@@ -712,6 +715,8 @@ pub struct HostState {
     switch: SwitchRegistry,
     /// 当前会话的切回控制端发送端（由会话线程注册，结束时清空）
     switch_back_tx: Mutex<Option<Sender<()>>>,
+    /// 被控端长期签名身份（用于握手 transcript 签名与主控端身份固定）
+    identity: RwLock<restdesk_protocol::HostIdentity>,
 }
 
 impl HostState {
@@ -766,7 +771,28 @@ impl HostState {
             chat_log: Mutex::new(VecDeque::new()),
             switch: SwitchRegistry::default(),
             switch_back_tx: Mutex::new(None),
+            identity: RwLock::new(restdesk_protocol::HostIdentity::generate()),
         }
+    }
+
+    /// 使用持久化的长期身份私钥（十六进制种子）；非法或为空时保留本次启动的随机身份。
+    pub fn set_identity_secret(&self, secret_hex: &str) {
+        if let Some(identity) = restdesk_protocol::HostIdentity::from_secret_hex(secret_hex) {
+            *self.identity.write().unwrap_or_else(|e| e.into_inner()) = identity;
+        }
+    }
+
+    /// 当前长期签名身份的克隆（用于签名握手 transcript）。
+    pub fn host_identity(&self) -> restdesk_protocol::HostIdentity {
+        self.identity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 当前长期签名身份公钥（十六进制）。
+    pub fn host_identity_public_hex(&self) -> String {
+        self.host_identity().public_hex()
     }
 
     /// 注册当前会话的聊天发送通道（由会话线程在建立连接后调用）。
@@ -1513,6 +1539,7 @@ impl HostService {
         state.set_approval_mode(config.approval_mode);
         state.set_default_permissions(config.permissions);
         state.set_ip_rules(config.ip_whitelist.clone(), config.ip_blacklist.clone());
+        state.set_identity_secret(&config.identity_secret_hex);
         state.set_listening(true);
 
         let stop = Arc::new(AtomicBool::new(false));
