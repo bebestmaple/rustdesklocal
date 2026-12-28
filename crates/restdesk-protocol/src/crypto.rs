@@ -109,9 +109,6 @@ mod tests {
             EncryptionMode::Required,
         ] {
             assert!(!m.zh_name().is_empty());
-            let back: EncryptionMode =
-                serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
-            assert_eq!(back, m);
         }
     }
 

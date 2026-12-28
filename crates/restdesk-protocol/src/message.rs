@@ -1,5 +1,6 @@
 //! 控制消息结构（线协议负载统一使用 protobuf 二进制编码）以及视频帧二进制负载的编解码。
 
+// 线协议消息只通过 protobuf 编解码；serde 仅用于本地配置与 IPC 共用的少数类型。
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::EncryptionMode;
@@ -93,8 +94,7 @@ impl VerificationMethod {
 }
 
 /// 连接类型（参照 RustDesk 的 `ConnType`，用于区分远程桌面、查看摄像头与独立文件传输会话）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnType {
     /// 远程桌面控制
     #[default]
@@ -107,7 +107,7 @@ pub enum ConnType {
 
 /// 单次连接授予被控端能力的细项权限（参照 RustDesk 的 `enable-*` 权限开关）。
 ///
-/// 缺省全部为 `true`，以兼容未携带权限字段的旧版报文。
+/// 缺省全部为 `true`；本地配置与 IPC 的 JSON 缺省展开同样按全部允许处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permissions {
     /// 允许主控端转发键盘/鼠标输入
@@ -226,7 +226,7 @@ impl Permissions {
 }
 
 /// 服务端 -> 客户端：认证挑战。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Challenge {
     /// 协议版本号
     pub protocol: u32,
@@ -237,51 +237,40 @@ pub struct Challenge {
     /// 随机数（十六进制字符串），用于挑战响应，防止重放与明文密码传输
     pub nonce: String,
     /// 被控端的传输加密设置（用于主控端提前展示/协商）
-    #[serde(default)]
     pub encryption: EncryptionMode,
-    /// 被控端的连接审批方式；旧版报文缺省按密码验证处理
-    #[serde(default)]
+    /// 被控端的连接审批方式；缺省按密码验证处理
     pub approval_mode: ApprovalMode,
 }
 
 /// 客户端 -> 服务端：认证请求。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthRequest {
     /// 主控端设备名（用于被控端界面展示）
     pub client_name: String,
     /// HMAC-SHA256(password, nonce) 的小写十六进制
     pub hmac: String,
     /// 是否请求控制权（本期全部连接均为控制会话，字段预留）
-    #[serde(default)]
     pub want_control: bool,
     /// 主控端随机数（十六进制字符串），参与会话密钥派生
-    #[serde(default)]
     pub client_nonce: String,
     /// 主控端的传输加密设置
-    #[serde(default)]
     pub encryption: EncryptionMode,
     /// 双重认证（2FA）动态验证码；未启用的被控端可忽略
-    #[serde(default)]
     pub totp_code: String,
     /// 主控端本机设备码（用于受信任设备识别）
-    #[serde(default)]
     pub client_device_id: String,
     /// 受信任设备令牌（此前通过双重认证并勾选记住设备时获得）
-    #[serde(default)]
     pub trust_token: String,
     /// 本次通过双重认证后是否请求记住此设备（30 天）
-    #[serde(default)]
     pub remember_device: bool,
     /// 切换控制端回连时携带的一次性 UUID；普通密码连接为空
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub switch_uuid: String,
     /// 连接类型：远程桌面或查看摄像头（参照 RustDesk 的 ConnType）
-    #[serde(default)]
     pub conn_type: ConnType,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustGrant {
     /// 随机令牌明文，仅返回给主控端一次
     pub token: String,
@@ -290,7 +279,7 @@ pub struct TrustGrant {
 }
 
 /// 被控端保存的受信任设备记录（仅保存令牌 SHA-256 摘要，不保存明文令牌）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedClient {
     /// 主控端设备码
     pub device_id: String,
@@ -304,8 +293,7 @@ pub struct TrustedClient {
 }
 
 /// 认证失败原因。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFail {
     /// 访问密码错误
     BadPassword,
@@ -409,12 +397,11 @@ pub fn merged_display_info(displays: &[DisplayInfo]) -> Option<DisplayInfo> {
 }
 
 /// 单个显示器的信息（多显示器切换使用）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayInfo {
     /// 显示器序号（0 起，按虚拟桌面坐标排序）
     pub index: u32,
     /// 显示器名称（如 `\\.\DISPLAY1`）
-    #[serde(default)]
     pub name: String,
     pub width: u32,
     pub height: u32,
@@ -422,12 +409,11 @@ pub struct DisplayInfo {
     pub origin_x: i32,
     pub origin_y: i32,
     /// 是否为主显示器
-    #[serde(default)]
     pub primary: bool,
 }
 
 /// 认证通过后下发的会话信息。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub device_id: String,
     pub hostname: String,
@@ -438,32 +424,24 @@ pub struct SessionInfo {
     /// 当前 JPEG 质量（1-100）
     pub quality: u8,
     /// 握手协商后当前使用的显示器序号
-    #[serde(default)]
     pub display_index: u32,
     /// 被控端全部显示器列表
-    #[serde(default)]
     pub displays: Vec<DisplayInfo>,
     /// 本次会话连接类型（桌面或摄像头）
-    #[serde(default)]
     pub conn_type: ConnType,
 }
 
 /// 服务端 -> 客户端：认证结果。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthResult {
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<AuthFail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<SessionInfo>,
     /// 是否启用了帧级加密传输（握手完成后生效）
-    #[serde(default)]
     pub encryption: bool,
-    /// 被控端授予本次会话的权限（旧版报文缺省全部允许）
-    #[serde(default)]
+    /// 被控端授予本次会话的权限（缺省全部允许）
     pub permissions: Permissions,
     /// 通过双重认证后新授予的受信任设备令牌
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_grant: Option<TrustGrant>,
 }
 
@@ -512,20 +490,14 @@ impl AuthResult {
 /// 双向：显示器切换请求 / 当前显示器信息。
 ///
 /// 主控端请求时只需填 `index`；被控端回发时填充完整的当前显示器信息。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisplayMsg {
     pub index: u32,
-    #[serde(default)]
     pub width: u32,
-    #[serde(default)]
     pub height: u32,
-    #[serde(default)]
     pub origin_x: i32,
-    #[serde(default)]
     pub origin_y: i32,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub primary: bool,
 }
 
@@ -568,9 +540,8 @@ impl DisplayMsg {
 /// 被控端 -> 主控端：显示器/摄像头列表变化推送（热插拔后自动刷新）。
 ///
 /// 仅包含当前可用显示器/摄像头，不包含“全部显示器”合并项；主控端自行计算合并项。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisplayListMsg {
-    #[serde(default)]
     pub displays: Vec<DisplayInfo>,
 }
 
@@ -703,8 +674,7 @@ pub fn decode_video_payload(payload: &[u8]) -> Result<VideoFrameData<'_>, Protoc
 }
 
 /// 鼠标按键。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseButton {
     Left,
     Right,
@@ -712,7 +682,7 @@ pub enum MouseButton {
 }
 
 /// 键盘输入模式（参照 RustDesk 的键盘模式：1:1 传输 / 翻译模式 / 传统模式）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyboardMode {
     /// 1:1 传输：发送物理键位，由被控端按自身键盘布局映射（扫描码注入）
@@ -739,8 +709,7 @@ impl KeyboardMode {
 }
 
 /// 主控端 -> 被控端：键鼠输入事件。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     /// 鼠标移动（坐标为目标屏幕像素，基于被控端主屏左上角）
     MouseMove { x: i32, y: i32 },
@@ -757,8 +726,7 @@ pub enum InputEvent {
     Key {
         code: KeyCode,
         pressed: bool,
-        /// 键盘输入模式；旧版本报文缺省时为翻译模式
-        #[serde(default)]
+        /// 键盘输入模式；缺省时为翻译模式
         mode: KeyboardMode,
     },
     /// Unicode 文本直传（绕过键盘布局与输入法，按 UTF-16 码元注入；用于中文/表情等）
@@ -770,7 +738,6 @@ pub enum InputEvent {
         alt: bool,
         meta: bool,
         /// Alt 是否为右侧 AltGr 键（参照 RustDesk RAlt，用于输入法/符号键）
-        #[serde(default)]
         alt_right: bool,
     },
     /// 主控端本机光标位置（参照 RustDesk show_my_cursor / 白板叠加层）：
@@ -779,13 +746,13 @@ pub enum InputEvent {
 }
 
 /// 双向：剪贴板文本。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardMsg {
     pub text: String,
 }
 
 /// 会话内文字聊天消息（参照 RustDesk 的 `ChatMessage`，双向同格式）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMsg {
     pub text: String,
 }
@@ -811,7 +778,7 @@ impl ChatMsg {
 pub const MAX_PORT_FORWARD_CHUNK: usize = 64 * 1024;
 
 /// 客户端 -> 服务端：请求建立一条 TCP 端口转发（参照 RustDesk 端口转发）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortForwardOpen {
     /// 转发连接编号，由主控端分配
     pub id: u32,
@@ -820,16 +787,15 @@ pub struct PortForwardOpen {
 }
 
 /// 服务端 -> 客户端：端口转发建立结果。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortForwardResult {
     pub id: u32,
     pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 /// 双向：关闭一条端口转发。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortForwardClose {
     pub id: u32,
 }
@@ -852,8 +818,7 @@ pub fn decode_port_forward_data(payload: &[u8]) -> Option<(u32, &[u8])> {
 }
 
 /// 独立远程文件管理器支持的操作类型（参照 RustDesk 文件传输界面）。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirOp {
     /// 获取被控端用户主目录并列出内容
     Home,
@@ -868,15 +833,13 @@ pub enum DirOp {
 }
 
 /// 客户端 -> 服务端：文件管理器请求。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirRequest {
     /// 请求编号，用于匹配响应
     pub id: u32,
     pub op: DirOp,
-    #[serde(default)]
     pub path: String,
     /// 附加参数：重命名操作为新名称（不含路径）
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
 }
 
@@ -908,37 +871,29 @@ impl DirRequest {
 }
 
 /// 远端目录中的单个条目。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryInfo {
     pub name: String,
     /// 完整路径
     pub path: String,
     pub is_dir: bool,
-    #[serde(default)]
     pub size: u64,
-    #[serde(default)]
     pub modified_ms: u64,
-    #[serde(default)]
     pub hidden: bool,
 }
 
 /// 服务端 -> 客户端：文件管理器响应。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirResponse {
     pub id: u32,
     pub ok: bool,
     /// 当前列出的目录（列表/主页操作）或操作目标路径
-    #[serde(default)]
     pub path: String,
     /// 被控端用户主目录
-    #[serde(default)]
     pub home: String,
     /// 上级目录；已是根目录时为 `None`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    #[serde(default)]
     pub entries: Vec<DirEntryInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -957,19 +912,14 @@ impl DirResponse {
 /// 双向：剪贴板富文本（参照 RustDesk 同时同步 HTML 与 RTF 剪贴板格式）。
 ///
 /// 三种字段均可选，通常 HTML 与 RTF 会附带纯文本回退；空字段不参与序列化。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardRichMsg {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtf: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// SVG 矢量图文本（参照 RustDesk 的 ImageSvg 剪贴板格式）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg: Option<String>,
     /// Excel 专用 `XML Spreadsheet` 数据（保留单元格格式/公式）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excel_xml: Option<String>,
 }
 
@@ -986,14 +936,14 @@ impl ClipboardRichMsg {
 }
 
 /// 客户端 -> 服务端：心跳探测。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PingMsg {
     /// 客户端发送时刻（毫秒时间戳，由客户端自定义时钟）
     pub ts_ms: u64,
 }
 
 /// 服务端 -> 客户端：心跳应答。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PongMsg {
     /// 原样回传 Ping 中的 ts_ms，用于计算往返延迟
     pub ts_ms: u64,
@@ -1005,38 +955,32 @@ pub struct PongMsg {
 ///
 /// 被控端与视频帧走同一条连接发送探针，主控端收到后原样回显；
 /// 被控端用“发送到收到回显”的耗时衡量视频帧之前的队列延迟。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TestDelayMsg {
-    /// 探针发起时间（仅作透传字段，兼容 RustDesk 消息结构）
-    #[serde(default)]
+    /// 探针发起时间（仅作透传字段，与 RustDesk 消息结构一致）
     pub time: i64,
     /// 是否由主控端发起；被控端发起的为 false，主控端只回显 `false` 的探针
-    #[serde(default)]
     pub from_client: bool,
     /// 最近一次测得的延迟（毫秒）
-    #[serde(default)]
     pub last_delay: u32,
     /// 当前码率（kbps）
-    #[serde(default)]
     pub target_bitrate: u32,
 }
 
 /// 双向：主动断开通知。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ByeMsg {
-    #[serde(default)]
     pub reason: String,
 }
 
 /// 客户端 -> 服务端：动态调整推流参数。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityMsg {
     /// 目标帧率（1-60）
     pub fps: u8,
     /// JPEG 质量（1-100）
     pub quality: u8,
     /// 采集后缩放比例（百分比 25-100，100 表示原始分辨率）
-    #[serde(default = "default_quality_scale")]
     pub scale: u8,
 }
 
@@ -1070,8 +1014,7 @@ impl QualityMsg {
 }
 
 /// 隐私屏实现方式（参照 RustDesk：抓屏排除优先，Magnifier / 虚拟显示兼容降级）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrivacyMode {
     /// 自动：优先使用 Win10 2004+ 的抓屏排除（WDA_EXCLUDEFROMCAPTURE），
     /// 不支持时降级为放大镜（Magnification API）采集并排除遮罩窗口，再不可用时降级为虚拟显示
@@ -1089,20 +1032,16 @@ pub enum PrivacyMode {
 ///
 /// 主控端发送 `enabled` 请求开启/关闭被控端的隐私屏（遮蔽被控端物理屏幕、但不出现在抓屏结果中）；
 /// 被控端应用后回发实际生效状态（`input_locked` 表示本机键鼠是否已被锁定，`message` 为说明）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrivacyMsg {
     pub enabled: bool,
     /// 是否同时锁定被控端本机键盘鼠标（远程注入的输入不受影响；被控端可按 Ctrl+P 退出）
-    #[serde(default)]
     pub lock_input: bool,
     /// 隐私屏实现方式
-    #[serde(default)]
     pub mode: PrivacyMode,
     /// 被控端回发：本机键鼠实际是否已被锁定
-    #[serde(default)]
     pub input_locked: bool,
     /// 被控端回发：说明或失败原因
-    #[serde(default)]
     pub message: String,
 }
 
@@ -1131,8 +1070,7 @@ impl PrivacyMsg {
 }
 
 /// 远程系统快捷动作（参照 RustDesk 会话“安全注意序列 / 锁定 / 重启”菜单）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemActionKind {
     /// 发送 Ctrl+Alt+Del（需要被控端安装后台服务）
     CtrlAltDel,
@@ -1156,12 +1094,10 @@ impl SystemActionKind {
 /// 双向：远程系统快捷动作请求与执行结果。
 ///
 /// 主控端发送 `action`（此时忽略 `ok/error`），被控端执行后回发同一结构的结果。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemActionMsg {
     pub action: SystemActionKind,
-    #[serde(default)]
     pub ok: bool,
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -1220,7 +1156,7 @@ pub fn is_valid_switch_uuid(s: &str) -> bool {
 ///
 /// 对应 RustDesk 的 `SwitchSidesRequest`；由于局域网版本没有中转服务器解析对端地址，
 /// 额外携带发出方本机的控制端口，供被控端按当前 TCP 来源 IP 回连。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchSidesMsg {
     /// 一次性切换 UUID（32 位小写十六进制）
     pub uuid: String,
@@ -1236,7 +1172,7 @@ impl SwitchSidesMsg {
 }
 
 /// 服务端 -> 客户端：远程音频格式（Opus 编码输出参数）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormatMsg {
     /// 采样率（8/12/16/24/48 kHz）
     pub sample_rate: u32,
@@ -1252,42 +1188,38 @@ impl AudioFormatMsg {
 }
 
 /// 客户端 -> 服务端：远程音频开关（`enabled=false` 等价于 RustDesk 的 `disable-audio`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioControlMsg {
     /// 是否开启远端音频
     pub enabled: bool,
 }
 
 /// 客户端 -> 服务端：会话选项更新（可随会话中途切换，未携带的字段保持不变）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionOptionMsg {
     /// 会话结束后是否锁定被控端桌面（对应 RustDesk 的 `lock-after-session-end`）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_after_session_end: Option<bool>,
 }
 
 /// 客户端 <-> 服务端：语音通话请求/关闭（参照 RustDesk `VoiceCallRequest`）。
 ///
 /// `is_connect=true` 发起语音通话，`is_connect=false` 关闭当前语音通话。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceCallRequestMsg {
     /// 是否发起语音通话
     pub is_connect: bool,
     /// 请求时间戳（毫秒）
-    #[serde(default)]
     pub req_timestamp: i64,
 }
 
 /// 服务端 <-> 客户端：语音通话应答（参照 RustDesk `VoiceCallResponse`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceCallResponseMsg {
     /// 是否接受本次语音通话
     pub accepted: bool,
     /// 对应请求的时间戳（毫秒）
-    #[serde(default)]
     pub req_timestamp: i64,
     /// 应答时间戳（毫秒）
-    #[serde(default)]
     pub ack_timestamp: i64,
 }
 
@@ -1298,12 +1230,11 @@ pub const MAX_CURSOR_DIMENSION: u32 = 256;
 ///
 /// 坐标使用被控端虚拟桌面绝对像素坐标（与 `DisplayInfo.origin_x/origin_y` 同坐标系），
 /// 主控端按当前显示区域换算到画面内位置；对应 RustDesk 的 `CursorPosition`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorPositionMsg {
     pub x: i32,
     pub y: i32,
     /// 被控端当前是否显示鼠标光标（如密码框、全屏应用可能隐藏）
-    #[serde(default = "default_true")]
     pub visible: bool,
 }
 
@@ -1312,16 +1243,13 @@ pub struct CursorPositionMsg {
 /// `id` 为形状内容标识，同一形状只发送一次，主控端按 `id` 缓存纹理；
 /// `rgba` 为紧凑的 RGBA8888 像素（长度必须等于 `width * height * 4`），
 /// `hot_x/hot_y` 为热点像素坐标；对应 RustDesk 的 `CursorData`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorDataMsg {
     pub id: u64,
     pub width: u32,
     pub height: u32,
-    #[serde(default)]
     pub hot_x: u32,
-    #[serde(default)]
     pub hot_y: u32,
-    #[serde(default)]
     pub rgba: Vec<u8>,
 }
 
@@ -1363,7 +1291,7 @@ pub fn decode_file_chunk(payload: &[u8]) -> Result<(u32, &[u8]), ProtocolError> 
 }
 
 /// 客户端 -> 服务端：发送文件前的元数据。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileOffer {
     /// 本次文件传输的编号（同一次会话内唯一）
     pub id: u32,
@@ -1372,20 +1300,15 @@ pub struct FileOffer {
     /// 文件字节数（目录为 0）
     pub size: u64,
     /// 传输完成后是否把该文件放入被控端剪贴板（供被控端 Ctrl+V 粘贴）
-    #[serde(default)]
     pub to_clipboard: bool,
     /// 相对路径（支持文件夹递归传输，使用 `/` 分隔，如 `docs/sub/a.txt`）；
     /// 为空时等同于 `name`
-    #[serde(default)]
     pub relative_path: String,
     /// 是否为目录（目录仅创建文件夹，不传数据）
-    #[serde(default)]
     pub is_dir: bool,
     /// 文件指纹（大小+修改时间+路径哈希），用于断点续传时确认是同一文件
-    #[serde(default)]
     pub fingerprint: String,
     /// 目标目录（文件管理器上传时指定被控端的当前目录；为空表示被控端默认接收目录）
-    #[serde(default)]
     pub dest_dir: String,
 }
 
@@ -1415,41 +1338,36 @@ impl FileOffer {
 }
 
 /// 服务端 -> 客户端：是否接受本次文件传输。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileAccept {
     pub id: u32,
     pub accepted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// 服务端已存在的临时文件字节数（断点续传起点），主控端从此偏移继续发送
-    #[serde(default)]
     pub offset: u64,
 }
 
 /// 双向：取消正在进行的文件传输。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileCancel {
     pub id: u32,
-    #[serde(default)]
     pub reason: String,
 }
 
 /// 被控端剪贴板文件列表中的一项。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFileEntry {
     /// 相对名称（目录内条目使用 `/` 分隔，不带末尾斜杠）
     pub name: String,
     pub size: u64,
     /// 是否为目录条目（用于保留空目录与目录级剪贴板结构）
-    #[serde(default)]
     pub is_dir: bool,
 }
 
 /// 服务端 -> 客户端：被控端剪贴板中出现文件列表（主控端可拉取同步）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteClipboardFiles {
     /// 剪贴板文件批次号（每次变化递增）
-    #[serde(default)]
     pub batch: u32,
     pub files: Vec<RemoteFileEntry>,
 }
@@ -1458,62 +1376,49 @@ pub struct RemoteClipboardFiles {
 ///
 /// - `batch > 0`：按 [`RemoteClipboardFiles`] 批次中的 `index` 拉取；
 /// - `path = Some(...)`：按绝对路径下载（会话内“下载远端文件”）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilePullRequest {
     /// 下载任务编号（由主控端分配，用于 Chunk/Cancel 关联）
     pub id: u32,
-    #[serde(default)]
     pub batch: u32,
-    #[serde(default)]
     pub index: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// 从被控端文件的哪个偏移开始传输（断点续传）
-    #[serde(default)]
     pub offset: u64,
     /// 下载完成后是否加入主控端剪贴板（远端剪贴板文件同步）
-    #[serde(default)]
     pub to_clipboard: bool,
 }
 
 /// 服务端 -> 客户端：开始下载（成功时含文件大小与起始偏移）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadStart {
     pub id: u32,
     pub ok: bool,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub size: u64,
     /// 被控端实际采用的起始偏移（断点续传位置）
-    #[serde(default)]
     pub offset: u64,
     /// 远端剪贴板批次中的相对路径（用于在主控端保留目录结构）；按路径下载时为空
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relative_path: String,
     /// 本次下载条目是否为目录（目录条目只创建本地目录，没有数据块）
-    #[serde(default)]
     pub is_dir: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
 /// 客户端 -> 服务端：文件数据已全部发送完毕。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDone {
     pub id: u32,
 }
 
 /// 服务端 -> 客户端：文件接收结果。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileResult {
     pub id: u32,
     pub ok: bool,
     /// 成功时文件在被控端的保存路径
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// 失败原因
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 

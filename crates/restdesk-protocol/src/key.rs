@@ -1,11 +1,9 @@
 //! 平台无关的键码定义（由主控端采集后经协议传输，被控端映射为系统虚拟键码）。
 
-use serde::{Deserialize, Serialize};
-
 /// 平台无关键码。
 ///
 /// 命名基本沿用常见 USB HID / W3C 键值语义，便于以后扩展非 Windows 平台。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     A,
     B,
@@ -271,13 +269,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 键码枚举无重复且_json_往返() {
+    fn 键码枚举无重复() {
         let mut seen = std::collections::HashSet::new();
         for &k in KeyCode::ALL {
             assert!(seen.insert(k), "键码重复: {k:?}");
-            let json = serde_json::to_string(&k).unwrap();
-            let back: KeyCode = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, k);
         }
         assert_eq!(seen.len(), KeyCode::ALL.len());
         assert!(KeyCode::ALL.len() > 70);

@@ -79,12 +79,12 @@ fn 挑战消息采用protobuf线格式() {
     assert_eq!(back, msg);
 
     // 字段缺省时取协议默认值，且默认枚举在线上编码为 0
-    let legacy: Challenge = decode_msg(&[0x08, 0x01]).unwrap();
-    assert_eq!(legacy.protocol, 1);
-    assert_eq!(legacy.encryption, EncryptionMode::Preferred);
-    assert_eq!(legacy.approval_mode, ApprovalMode::Password);
-    assert!(!legacy.approval_mode.requires_click());
-    assert!(legacy.approval_mode.requires_password());
+    let defaults: Challenge = decode_msg(&[0x08, 0x01]).unwrap();
+    assert_eq!(defaults.protocol, 1);
+    assert_eq!(defaults.encryption, EncryptionMode::Preferred);
+    assert_eq!(defaults.approval_mode, ApprovalMode::Password);
+    assert!(!defaults.approval_mode.requires_click());
+    assert!(defaults.approval_mode.requires_password());
     assert!(!ApprovalMode::Click.requires_password());
     assert!(ApprovalMode::Click.requires_click());
 
@@ -101,7 +101,7 @@ fn 挑战消息采用protobuf线格式() {
 }
 
 #[test]
-fn 权限默认值与本地配置验证方式() {
+fn 权限默认值与验证方式属性() {
     let perms = Permissions {
         keyboard_mouse: true,
         clipboard: false,
@@ -122,8 +122,8 @@ fn 权限默认值与本地配置验证方式() {
     .unwrap();
     assert_eq!(back.permissions, perms);
     // 结果里没有 permissions 子消息时按全部允许处理
-    let legacy: AuthResult = decode_msg(&[0x08, 0x01]).unwrap();
-    assert_eq!(legacy.permissions, Permissions::all());
+    let defaults: AuthResult = decode_msg(&[0x08, 0x01]).unwrap();
+    assert_eq!(defaults.permissions, Permissions::all());
 
     let mut p = Permissions::all();
     for kind in PermissionKind::ALL {
@@ -141,7 +141,7 @@ fn 权限默认值与本地配置验证方式() {
             && !p.camera
     );
 
-    // 验证方式属性保持不变；本地配置仍通过 serde 持久化这些本地枚举
+    // 验证方式属性保持不变；JSON 序列化由桌面端本地配置测试覆盖
     assert!(VerificationMethod::Both.allows_one_time());
     assert!(VerificationMethod::Both.allows_permanent());
     assert!(VerificationMethod::OneTime.allows_one_time());
@@ -153,9 +153,6 @@ fn 权限默认值与本地配置验证方式() {
         VerificationMethod::Permanent,
         VerificationMethod::Both,
     ] {
-        let text = serde_json::to_string(&v).unwrap();
-        let back: VerificationMethod = serde_json::from_str(&text).unwrap();
-        assert_eq!(back, v);
         assert!(!v.zh_name().is_empty());
     }
     for m in [
@@ -163,9 +160,6 @@ fn 权限默认值与本地配置验证方式() {
         ApprovalMode::Click,
         ApprovalMode::Both,
     ] {
-        let text = serde_json::to_string(&m).unwrap();
-        let back: ApprovalMode = serde_json::from_str(&text).unwrap();
-        assert_eq!(back, m);
         assert!(!m.zh_name().is_empty());
     }
 }
@@ -503,9 +497,9 @@ fn 输入事件采用protobuf且oneof字段完整往返() {
     assert_eq!(move_bytes, vec![0x0a, 0x02, 0x08, 0x01]);
     // 按键事件缺少 mode 字段时按翻译模式解析
     let key = field_len(4, &[0x10, 0x01]);
-    let legacy: InputEvent = decode_msg(&key).unwrap();
+    let defaults: InputEvent = decode_msg(&key).unwrap();
     assert_eq!(
-        legacy,
+        defaults,
         InputEvent::Key {
             code: KeyCode::A,
             pressed: true,
@@ -585,8 +579,11 @@ fn 其他控制消息采用protobuf且缺省值正确() {
     assert_eq!(back, q);
     assert_eq!(q.sanitized(), q);
     // 缺少 scale 字段时取默认 100
-    let legacy: QualityMsg = decode_msg(&[0x08, 10, 0x10, 60]).unwrap();
-    assert_eq!((legacy.fps, legacy.quality, legacy.scale), (10, 60, 100));
+    let defaults: QualityMsg = decode_msg(&[0x08, 10, 0x10, 60]).unwrap();
+    assert_eq!(
+        (defaults.fps, defaults.quality, defaults.scale),
+        (10, 60, 100)
+    );
     // 超出 u8 范围的画质参数被拒绝
     let mut bad_scale = vec![0x08, 0x0a, 0x10, 0x3c];
     bad_scale.extend(field_varint(3, 300));
@@ -604,7 +601,7 @@ fn 其他控制消息采用protobuf且缺省值正确() {
 
 #[test]
 fn 非法protobuf返回协议错误() {
-    let r: Result<Challenge, _> = decode_msg(b"{not json");
+    let r: Result<Challenge, _> = decode_msg(b"\xff\xff");
     assert!(matches!(r, Err(ProtocolError::Protobuf(_))));
     assert!(r.unwrap_err().to_string().contains("protobuf"));
     // 截断的字符串字段
@@ -618,9 +615,9 @@ fn 隐私屏与文件传输消息采用protobuf往返() {
     let back: PrivacyMsg = decode_msg(&encode_msg(&p).unwrap()).unwrap();
     assert_eq!(back, p);
     assert!(back.lock_input);
-    let legacy: PrivacyMsg = decode_msg(&[]).unwrap();
-    assert!(!legacy.lock_input);
-    assert_eq!(legacy.mode, PrivacyMode::Auto);
+    let defaults: PrivacyMsg = decode_msg(&[]).unwrap();
+    assert!(!defaults.lock_input);
+    assert_eq!(defaults.mode, PrivacyMode::Auto);
     let st = PrivacyMsg::state(true, true, "已开启");
     assert!(st.enabled && st.input_locked && st.message == "已开启");
 
@@ -669,10 +666,10 @@ fn 隐私屏与文件传输消息采用protobuf往返() {
     };
     let back: FileAccept = decode_msg(&encode_msg(&accept).unwrap()).unwrap();
     assert_eq!(back, accept);
-    let legacy: FileAccept =
+    let defaults: FileAccept =
         decode_msg(&[field_varint(1, 1), field_varint(2, 1)].concat()).unwrap();
-    assert!(legacy.accepted);
-    assert_eq!(legacy.offset, 0);
+    assert!(defaults.accepted);
+    assert_eq!(defaults.offset, 0);
 
     let reject = FileAccept {
         id: 7,
@@ -796,9 +793,9 @@ fn 双向文件与远端剪贴板消息采用protobuf往返() {
         decode_msg::<FileCancel>(&encode_msg(&cancel).unwrap()).unwrap(),
         cancel
     );
-    let legacy: FileCancel = decode_msg(&field_varint(1, 9)).unwrap();
-    assert_eq!(legacy.id, 9);
-    assert!(legacy.reason.is_empty());
+    let defaults: FileCancel = decode_msg(&field_varint(1, 9)).unwrap();
+    assert_eq!(defaults.id, 9);
+    assert!(defaults.reason.is_empty());
 
     let remote = RemoteClipboardFiles {
         batch: 3,
@@ -824,16 +821,16 @@ fn 双向文件与远端剪贴板消息采用protobuf往返() {
         decode_msg::<RemoteClipboardFiles>(&encode_msg(&remote).unwrap()).unwrap(),
         remote
     );
-    let legacy: RemoteClipboardFiles = decode_msg(&[]).unwrap();
-    assert_eq!(legacy.batch, 0);
+    let defaults: RemoteClipboardFiles = decode_msg(&[]).unwrap();
+    assert_eq!(defaults.batch, 0);
     // 精简条目缺少 is_dir 字段时默认为普通文件
     let mut minimal_remote = field_varint(1, 1);
     let mut entry = field_len(1, b"a.txt");
     entry.extend(field_varint(2, 1));
     minimal_remote.extend(field_len(2, &entry));
-    let legacy: RemoteClipboardFiles = decode_msg(&minimal_remote).unwrap();
-    assert_eq!(legacy.files.len(), 1);
-    assert!(!legacy.files[0].is_dir, "缺少 is_dir 字段时默认不是目录");
+    let defaults: RemoteClipboardFiles = decode_msg(&minimal_remote).unwrap();
+    assert_eq!(defaults.files.len(), 1);
+    assert!(!defaults.files[0].is_dir, "缺少 is_dir 字段时默认不是目录");
 
     let pull = FilePullRequest {
         id: 11,
@@ -881,9 +878,9 @@ fn 双向文件与远端剪贴板消息采用protobuf往返() {
         decode_msg::<DownloadStart>(&encode_msg(&dir_start).unwrap()).unwrap(),
         dir_start
     );
-    let legacy_start: DownloadStart = decode_msg(&[]).unwrap();
-    assert!(legacy_start.relative_path.is_empty());
-    assert!(!legacy_start.is_dir);
+    let defaults_start: DownloadStart = decode_msg(&[]).unwrap();
+    assert!(defaults_start.relative_path.is_empty());
+    assert!(!defaults_start.is_dir);
     let failed = DownloadStart {
         id: 11,
         ok: false,
@@ -961,9 +958,9 @@ fn 富文本剪贴板报文采用protobuf并保留可选字段语义() {
     // 仅字段 1（html）上线，其余可选字段完全不写入
     let expected = field_len(1, b"<i>x</i>");
     assert_eq!(bytes, expected);
-    let legacy: ClipboardRichMsg = decode_msg(&[]).unwrap();
-    assert!(legacy.html.is_none() && legacy.rtf.is_none() && legacy.text.is_none());
-    assert!(legacy.svg.is_none() && legacy.excel_xml.is_none());
+    let defaults: ClipboardRichMsg = decode_msg(&[]).unwrap();
+    assert!(defaults.html.is_none() && defaults.rtf.is_none() && defaults.text.is_none());
+    assert!(defaults.svg.is_none() && defaults.excel_xml.is_none());
     // 空字符串作为显式 Some 仍可区分于 None
     let empty_html = ClipboardRichMsg {
         html: Some(String::new()),
@@ -1192,9 +1189,9 @@ fn 语音通话请求与应答报文编解码() {
         decode_msg::<VoiceCallResponseMsg>(&encode_msg(&resp).unwrap()).unwrap(),
         resp
     );
-    let legacy: VoiceCallRequestMsg = decode_msg(&[0x08, 0x01]).unwrap();
-    assert!(legacy.is_connect);
-    assert_eq!(legacy.req_timestamp, 0);
+    let defaults: VoiceCallRequestMsg = decode_msg(&[0x08, 0x01]).unwrap();
+    assert!(defaults.is_connect);
+    assert_eq!(defaults.req_timestamp, 0);
 }
 
 #[test]
@@ -1209,10 +1206,10 @@ fn 延迟探针报文编解码且缺省字段取默认值() {
         decode_msg::<TestDelayMsg>(&encode_msg(&msg).unwrap()).unwrap(),
         msg
     );
-    let legacy: TestDelayMsg = decode_msg(&[]).unwrap();
-    assert!(!legacy.from_client);
-    assert_eq!(legacy.last_delay, 0);
-    assert_eq!(legacy.target_bitrate, 0);
+    let defaults: TestDelayMsg = decode_msg(&[]).unwrap();
+    assert!(!defaults.from_client);
+    assert_eq!(defaults.last_delay, 0);
+    assert_eq!(defaults.target_bitrate, 0);
 }
 
 #[test]
@@ -1228,9 +1225,9 @@ fn 远端光标位置与形状报文采用protobuf并校验合法性() {
     );
     // 缺省 visible 字段按可见处理；sint32 坐标按 zigzag 编码
     let raw_pos = [field_sint32(1, 10), field_sint32(2, 20)].concat();
-    let legacy: CursorPositionMsg = decode_msg(&raw_pos).unwrap();
-    assert_eq!((legacy.x, legacy.y), (10, 20));
-    assert!(legacy.visible);
+    let defaults: CursorPositionMsg = decode_msg(&raw_pos).unwrap();
+    assert_eq!((defaults.x, defaults.y), (10, 20));
+    assert!(defaults.visible);
     // 显式 false 与缺省可见可区分
     let mut hidden_raw = raw_pos.clone();
     hidden_raw.extend(field_varint(3, 0));

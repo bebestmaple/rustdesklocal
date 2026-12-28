@@ -65,7 +65,7 @@
 
 - 长度字段包含 1 字节帧类型，不含自身 4 字节；
 - 单帧上限 `MAX_FRAME_LEN = 16 MiB`，长度为 0 或超过上限立即报错并断开，防止恶意长度耗尽内存；
-- 除 `VideoFrame`、`FileChunk`、`ClipboardImage`、`PortForwardData`、`AudioFrame` 等二进制负载帧外，所有控制消息负载均为 protobuf 二进制（`restdesk-protocol` 内部 `wire` 模块定义私有 protobuf 结构并实现 `WireMessage`，领域消息结构体保持不变，由映射层显式处理字段标签、枚举编号与默认值）；不提供旧版 JSON 线协议兼容。本地配置、后台服务 IPC、诊断包与更新清单仍使用 JSON，不属于远程会话线协议；
+- 除 `VideoFrame`、`FileChunk`、`ClipboardImage`、`PortForwardData`、`AudioFrame` 等二进制负载帧外，所有控制消息负载均为 protobuf 二进制（`restdesk-protocol` 内部 `wire` 模块定义私有 protobuf 结构并实现 `WireMessage`，领域消息结构体保持不变，由映射层显式处理字段标签、枚举编号与默认值）；线协议仅支持 protobuf，不包含 JSON 编解码。本地配置、后台服务 IPC、诊断包与更新清单仍使用 JSON，不属于远程会话线协议；
 - `FileChunk` 负载为二进制：`id(4,BE) + 数据(最多 MAX_FILE_CHUNK_DATA = 256 KiB)`，发送端每块 64 KiB；`AudioFrame` 负载为原始 Opus 包，单包上限 `MAX_AUDIO_FRAME_DATA = 16 KiB`。
 - `FrameDecoder` 支持流式拆包，`Conn` 在其上提供阻塞读写。
 
@@ -111,7 +111,7 @@
 
 > 24..=32 以及更高编号的帧（富文本剪贴板、文件管理器、聊天、端口转发、系统动作、切换控制端、延迟探针等）见 `restdesk_protocol::frame::FrameKind`，本表仅展开主要帧与音频/切换/探针帧。
 
-协议版本 `PROTOCOL_VERSION = 2`（线协议由 JSON 改为 protobuf 二进制后升级），握手时不一致以 `protocol_mismatch` 拒绝。
+协议版本 `PROTOCOL_VERSION = 1`，握手时不一致以 `protocol_mismatch` 拒绝。
 
 ### 3.2.1 加密协商与帧级加密
 
@@ -155,11 +155,11 @@
 ### 3.5 设备发现
 
 - 单实例“单 socket 收发一体”：绑定 `0.0.0.0:21117/udp`（可由配置修改），同一端口既发公告又收公告；
-- 每 2 秒向所有广播地址（各网卡子网广播 + `255.255.255.255`）发送 `Announce` protobuf 报文（字段：`magic="RESTDESK-LAN/2"`, `device_id`, `hostname`, `port`, `version`, `busy`, `paused`）；
+- 每 2 秒向所有广播地址（各网卡子网广播 + `255.255.255.255`）发送 `Announce` protobuf 报文（字段：`magic="RESTDESK-LAN/1"`, `device_id`, `hostname`, `port`, `version`, `busy`, `paused`）；
 - 收到其他实例的 `Announce` 后按设备码写入 `DeviceBook`（记录来源 IP，不含自己）；超过 6 秒未更新视为离线；
 - 收到 `Query` 时立即向来源单播回复自己的 `Announce`；`DiscoveryHandle::query()` 用于「刷新」按钮，`add_target(addr)` 用于单播发现目标（跨网段或广播被拦截场景）；
 - 收到 `toggle busy/paused` 等状态变化通过 `set_busy/set_paused` 实时反映到下一条公告；
-- 报文为 protobuf 二进制（`DiscoveryPacket{announce=1, query=2}`），解析失败、端口越界或魔数不匹配直接丢弃，不兼容旧版 JSON 发现报文。
+- 报文为 protobuf 二进制（`DiscoveryPacket{announce=1, query=2}`），解析失败、端口越界或魔数不匹配直接丢弃。
 
 ## 4. 被控端（restdesk-host）
 

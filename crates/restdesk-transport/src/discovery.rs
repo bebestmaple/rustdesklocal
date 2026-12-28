@@ -20,9 +20,7 @@ use prost::{Message as _, Oneof};
 use restdesk_protocol::DEFAULT_DISCOVERY_PORT;
 
 /// 发现报文的魔数，用于过滤无关的 UDP 数据。
-///
-/// 发现报文采用 protobuf 二进制格式，与旧版 JSON 报文不互通，故魔数升级到 `/2`。
-pub const DISCOVERY_MAGIC: &str = "RESTDESK-LAN/2";
+pub const DISCOVERY_MAGIC: &str = "RESTDESK-LAN/1";
 /// 默认公告周期。
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
 /// 超过该时长未收到公告的设备视为离线。
@@ -667,11 +665,8 @@ mod tests {
         let data = encode_packet(&pkt);
         let back = parse_packet(&data).unwrap();
         assert_eq!(back, pkt);
-        // protobuf 二进制布局：字段 1（announce 子消息）内依次为 magic/device_id 等字段
+        // protobuf 二进制布局：字段 1（announce 子消息）
         assert_eq!(data[0], 0x0a);
-        assert!(!data.windows(5).any(|w| w == b"kind" || w == b"json"));
-        let legacy_json = br#"{"kind":"announce","magic":"RESTDESK-LAN/2"}"#;
-        assert_eq!(parse_packet(legacy_json), None);
 
         let q = DiscoveryPacket::Query;
         let data = encode_packet(&q);
@@ -683,9 +678,9 @@ mod tests {
     #[test]
     fn 非法报文被过滤() {
         assert_eq!(parse_packet(b""), None);
-        assert_eq!(parse_packet(b"not json"), None);
+        assert_eq!(parse_packet(b"not protobuf"), None);
         assert_eq!(parse_packet(b"{}"), None);
-        assert_eq!(parse_packet(b"{\"kind\":\"announce\"}"), None);
+        assert_eq!(parse_packet(&[0x00, 0x01]), None);
         // 魔数不匹配
         let mut pkt = announce("111111111", "x");
         if let DiscoveryPacket::Announce(a) = &mut pkt {

@@ -14,7 +14,7 @@
 use std::fmt;
 
 /// 协议版本号（主控端与被控端必须一致）。
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 1;
 /// 默认控制端口（TCP）。
 pub const DEFAULT_CONTROL_PORT: u16 = 21118;
 /// 默认局域网发现端口（UDP）。

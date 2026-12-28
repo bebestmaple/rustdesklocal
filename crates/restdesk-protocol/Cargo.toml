@@ -13,6 +13,3 @@ sha2.workspace = true
 rand.workspace = true
 hkdf = "0.12"
 prost = { version = "0.14", features = ["derive"] }
-
-[dev-dependencies]
-serde_json.workspace = true
