@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use opus_pure::{Application, MAX_PACKET_SAMPLES, OpusDecoder, OpusEncoder};
-use restdesk_protocol::message::{AudioFormatMsg, MAX_AUDIO_FRAME_DATA, encode_json};
+use restdesk_protocol::message::{AudioFormatMsg, MAX_AUDIO_FRAME_DATA, encode_msg};
 
 use crate::PlatformError;
 use crate::audio::{
@@ -443,7 +443,7 @@ impl VoiceCaptureHandle {
                         return;
                     }
                 };
-                let Ok(bytes) = encode_json(&encoder.format()) else {
+                let Ok(bytes) = encode_msg(&encoder.format()) else {
                     return;
                 };
                 if !send(restdesk_protocol::FrameKind::AudioFormat, bytes) {

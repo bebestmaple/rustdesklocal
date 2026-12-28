@@ -38,15 +38,13 @@ use restdesk_protocol::message::{
     PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen,
     PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
     SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
-    decode_json, decode_port_forward_data, encode_file_chunk, encode_image_payload, encode_json,
-    encode_port_forward_data, encode_video_payload,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk,
+    decode_image_payload, decode_msg, decode_port_forward_data, encode_file_chunk,
+    encode_image_payload, encode_msg, encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
 use restdesk_transport::{Conn, write_clipboard_payload};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 use crate::audio::{apply_audio_control, audio_loop};
 use crate::encode::{downscale_rgb, encode_jpeg};
@@ -240,11 +238,11 @@ pub fn handle_connection(
         encryption: host_encryption,
         approval_mode,
     };
-    if write_json(&mut conn, FrameKind::Challenge, &challenge).is_err() {
+    if write_msg(&mut conn, FrameKind::Challenge, &challenge).is_err() {
         conn.shutdown();
         return;
     }
-    let req: AuthRequest = match read_json(&mut conn, FrameKind::Auth) {
+    let req: AuthRequest = match read_msg(&mut conn, FrameKind::Auth) {
         Ok(v) => v,
         Err(e) => {
             log::debug!("来自 {peer} 的握手失败: {e}");
@@ -638,7 +636,7 @@ pub fn handle_connection(
     // ---- 5.5 回复认证成功（明文帧），随后按协商结果启用双向帧级加密 ----
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
     client_info.set_encrypted(encrypted);
-    if write_json(
+    if write_msg(
         &mut conn,
         FrameKind::AuthResult,
         &AuthResult::success_with(info, encrypted, client_info.permissions())
@@ -883,7 +881,7 @@ pub fn handle_connection(
                     }
                     match host_chat_rx.recv_timeout(Duration::from_millis(200)) {
                         Ok(text) => {
-                            let Ok(payload) = encode_json(&ChatMsg { text: text.clone() }) else {
+                            let Ok(payload) = encode_msg(&ChatMsg { text: text.clone() }) else {
                                 continue;
                             };
                             match write_locked(&writer, FrameKind::Chat, &payload) {
@@ -988,7 +986,7 @@ pub fn handle_connection(
                             req_timestamp,
                             ack_timestamp: now_ms() as i64,
                         };
-                        let Ok(bytes) = encode_json(&resp) else {
+                        let Ok(bytes) = encode_msg(&resp) else {
                             continue;
                         };
                         if let Err(e) = write_locked(&writer, FrameKind::VoiceCallResponse, &bytes)
@@ -1052,7 +1050,7 @@ pub fn handle_connection(
                 {
                     log::debug!("查看摄像头会话忽略非摄像头消息: {kind:?}");
                 }
-                FrameKind::Input => match decode_json::<InputEvent>(&payload) {
+                FrameKind::Input => match decode_msg::<InputEvent>(&payload) {
                     Ok(ev) => {
                         if let InputEvent::PeerCursor { x, y, visible } = ev {
                             // 主控端本机光标仅用于画面叠加，不注入本机输入，不要求键鼠控制权限
@@ -1069,21 +1067,21 @@ pub fn handle_connection(
                     Err(e) => log::debug!("收到非法的输入事件: {e}"),
                 },
                 FrameKind::Ping => {
-                    if let Ok(ping) = decode_json::<PingMsg>(&payload) {
+                    if let Ok(ping) = decode_msg::<PingMsg>(&payload) {
                         let pong = PongMsg {
                             ts_ms: ping.ts_ms,
                             host_ts_ms: now_ms(),
                         };
-                        if let Ok(bytes) = encode_json(&pong) {
+                        if let Ok(bytes) = encode_msg(&pong) {
                             let _ = write_locked(&writer, FrameKind::Pong, &bytes);
                         }
                     }
                 }
                 FrameKind::TestDelay => {
-                    if let Ok(probe) = decode_json::<TestDelayMsg>(&payload) {
+                    if let Ok(probe) = decode_msg::<TestDelayMsg>(&payload) {
                         if probe.from_client {
                             // 主控端发起的探针原样回显，与 RustDesk 保持一致。
-                            if let Ok(bytes) = encode_json(&probe) {
+                            if let Ok(bytes) = encode_msg(&probe) {
                                 let _ = write_locked(&writer, FrameKind::TestDelay, &bytes);
                             }
                         } else {
@@ -1102,7 +1100,7 @@ pub fn handle_connection(
                     if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
                         log::debug!("剪贴板权限未开启，忽略文本同步");
                         clipboard_chunks.reset();
-                    } else if let Ok(msg) = decode_json::<ClipboardMsg>(&payload) {
+                    } else if let Ok(msg) = decode_msg::<ClipboardMsg>(&payload) {
                         apply_remote_clipboard_text(
                             &clipboard,
                             msg.text,
@@ -1118,7 +1116,7 @@ pub fn handle_connection(
                     if !permission_enabled(&permissions_handle, PermissionKind::Clipboard) {
                         log::debug!("剪贴板权限未开启，忽略富文本同步");
                         clipboard_chunks.reset();
-                    } else if let Ok(msg) = decode_json::<ClipboardRichMsg>(&payload) {
+                    } else if let Ok(msg) = decode_msg::<ClipboardRichMsg>(&payload) {
                         apply_remote_clipboard_rich(
                             &clipboard,
                             msg,
@@ -1137,7 +1135,7 @@ pub fn handle_connection(
                     } else {
                         match clipboard_chunks.accept(&payload) {
                             Ok(Some((ClipboardChunkKind::Text, data))) => {
-                                if let Ok(msg) = decode_json::<ClipboardMsg>(&data) {
+                                if let Ok(msg) = decode_msg::<ClipboardMsg>(&data) {
                                     apply_remote_clipboard_text(
                                         &clipboard,
                                         msg.text,
@@ -1150,7 +1148,7 @@ pub fn handle_connection(
                                 }
                             }
                             Ok(Some((ClipboardChunkKind::Rich, data))) => {
-                                if let Ok(msg) = decode_json::<ClipboardRichMsg>(&data) {
+                                if let Ok(msg) = decode_msg::<ClipboardRichMsg>(&data) {
                                     apply_remote_clipboard_rich(
                                         &clipboard,
                                         msg,
@@ -1168,7 +1166,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::Chat => {
-                    if let Ok(msg) = decode_json::<ChatMsg>(&payload) {
+                    if let Ok(msg) = decode_msg::<ChatMsg>(&payload) {
                         match ChatMsg::sanitize(&msg.text) {
                             Ok(text) => {
                                 log::info!("收到主控端聊天消息（{} 字符）", text.chars().count());
@@ -1179,7 +1177,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::PortForwardOpen => {
-                    if let Ok(req) = decode_json::<PortForwardOpen>(&payload) {
+                    if let Ok(req) = decode_msg::<PortForwardOpen>(&payload) {
                         if port_forward.contains_key(&req.id) {
                             send_port_forward_result(
                                 &writer,
@@ -1250,14 +1248,14 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::PortForwardClose => {
-                    if let Ok(msg) = decode_json::<PortForwardClose>(&payload) {
+                    if let Ok(msg) = decode_msg::<PortForwardClose>(&payload) {
                         if let Some(s) = port_forward.remove(&msg.id) {
                             let _ = s.shutdown(Shutdown::Both);
                         }
                     }
                 }
                 FrameKind::DirRequest => {
-                    if let Ok(req) = decode_json::<DirRequest>(&payload) {
+                    if let Ok(req) = decode_msg::<DirRequest>(&payload) {
                         let resp = if permission_enabled(
                             &permissions_handle,
                             PermissionKind::FileTransfer,
@@ -1267,7 +1265,7 @@ pub fn handle_connection(
                             log::debug!("文件传输权限未开启，拒绝文件管理器请求");
                             crate::dir_ops::denied_response(req.id)
                         };
-                        if let Ok(bytes) = encode_json(&resp) {
+                        if let Ok(bytes) = encode_msg(&resp) {
                             let _ = write_locked(&writer, FrameKind::DirResponse, &bytes);
                         }
                     }
@@ -1297,12 +1295,12 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::Quality => {
-                    if let Ok(q) = decode_json::<QualityMsg>(&payload) {
+                    if let Ok(q) = decode_msg::<QualityMsg>(&payload) {
                         ctl.apply(&q);
                     }
                 }
                 FrameKind::Privacy => {
-                    if let Ok(msg) = decode_json::<PrivacyMsg>(&payload) {
+                    if let Ok(msg) = decode_msg::<PrivacyMsg>(&payload) {
                         let options = PrivacyOptions {
                             lock_input: msg.lock_input,
                             mode: msg.mode,
@@ -1359,13 +1357,13 @@ pub fn handle_connection(
                             input_locked: locked,
                             message,
                         };
-                        if let Ok(bytes) = encode_json(&resp) {
+                        if let Ok(bytes) = encode_msg(&resp) {
                             let _ = write_locked(&writer, FrameKind::Privacy, &bytes);
                         }
                     }
                 }
                 FrameKind::SessionOption => {
-                    if let Ok(msg) = decode_json::<SessionOptionMsg>(&payload) {
+                    if let Ok(msg) = decode_msg::<SessionOptionMsg>(&payload) {
                         if let Some(enabled) = msg.lock_after_session_end {
                             lock_after_session_end = enabled;
                             log::info!("主控端设置会话结束后锁定：{enabled}");
@@ -1373,7 +1371,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::SystemAction => {
-                    if let Ok(msg) = decode_json::<SystemActionMsg>(&payload) {
+                    if let Ok(msg) = decode_msg::<SystemActionMsg>(&payload) {
                         let result = if permission_enabled(
                             &permissions_handle,
                             PermissionKind::KeyboardMouse,
@@ -1384,14 +1382,14 @@ pub fn handle_connection(
                             Err("键盘/鼠标权限未开启，拒绝系统快捷动作".to_string())
                         };
                         let resp = SystemActionMsg::result(msg.action, result);
-                        if let Ok(bytes) = encode_json(&resp) {
+                        if let Ok(bytes) = encode_msg(&resp) {
                             let _ = write_locked(&writer, FrameKind::SystemAction, &bytes);
                         }
                     }
                 }
                 FrameKind::Display => {
                     if view_camera {
-                        if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
+                        if let Ok(req) = decode_msg::<DisplayMsg>(&payload) {
                             // 先取出列表副本，避免 if let 临时锁守卫在分支内再次加锁导致自锁
                             let camera_target = lock_mutex(&displays)
                                 .iter()
@@ -1454,13 +1452,13 @@ pub fn handle_connection(
                             } else {
                                 DisplayMsg::from_info(&current_display)
                             };
-                            if let Ok(bytes) = encode_json(&reply_info) {
+                            if let Ok(bytes) = encode_msg(&reply_info) {
                                 let _ = write_locked(&writer, FrameKind::Display, &bytes);
                             }
                         }
                         continue;
                     }
-                    if let Ok(req) = decode_json::<DisplayMsg>(&payload) {
+                    if let Ok(req) = decode_msg::<DisplayMsg>(&payload) {
                         // 全部显示器合并视图：按虚拟桌面坐标拼接各显示器采集源
                         // 相同索引也需在显示器几何变化（热插拔/分辨率调整）后重建
                         if req.index == ALL_DISPLAYS_INDEX {
@@ -1503,7 +1501,7 @@ pub fn handle_connection(
                                     DisplayMsg::from_info(&current_display)
                                 }
                             };
-                            if let Ok(bytes) = encode_json(&reply_info) {
+                            if let Ok(bytes) = encode_msg(&reply_info) {
                                 let _ = write_locked(&writer, FrameKind::Display, &bytes);
                             }
                             continue;
@@ -1578,13 +1576,13 @@ pub fn handle_connection(
                             }
                             _ => DisplayMsg::from_info(&current_display),
                         };
-                        if let Ok(bytes) = encode_json(&reply_info) {
+                        if let Ok(bytes) = encode_msg(&reply_info) {
                             let _ = write_locked(&writer, FrameKind::Display, &bytes);
                         }
                     }
                 }
                 FrameKind::FileOffer => {
-                    if let Ok(offer) = decode_json::<FileOffer>(&payload) {
+                    if let Ok(offer) = decode_msg::<FileOffer>(&payload) {
                         if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
                             log::info!("文件传输权限未开启，拒绝文件 {}", offer.name);
                             let accept = FileAccept {
@@ -1593,7 +1591,7 @@ pub fn handle_connection(
                                 reason: Some("被控端未授予文件传输权限".to_string()),
                                 offset: 0,
                             };
-                            if let Ok(bytes) = encode_json(&accept) {
+                            if let Ok(bytes) = encode_msg(&accept) {
                                 let _ = write_locked(&writer, FrameKind::FileAccept, &bytes);
                             }
                             continue;
@@ -1642,7 +1640,7 @@ pub fn handle_connection(
                                 }
                             }
                         };
-                        if let Ok(bytes) = encode_json(&accept) {
+                        if let Ok(bytes) = encode_msg(&accept) {
                             let _ = write_locked(&writer, FrameKind::FileAccept, &bytes);
                         }
                     }
@@ -1664,7 +1662,7 @@ pub fn handle_connection(
                                     path: None,
                                     reason: Some(reason),
                                 };
-                                if let Ok(bytes) = encode_json(&result) {
+                                if let Ok(bytes) = encode_msg(&result) {
                                     let _ = write_locked(&writer, FrameKind::FileResult, &bytes);
                                 }
                             }
@@ -1673,7 +1671,7 @@ pub fn handle_connection(
                     Err(e) => log::debug!("收到非法的文件块: {e}"),
                 },
                 FrameKind::FileDone => {
-                    if let Ok(done) = decode_json::<FileDone>(&payload) {
+                    if let Ok(done) = decode_msg::<FileDone>(&payload) {
                         if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
                             let result = FileResult {
                                 id: done.id,
@@ -1681,7 +1679,7 @@ pub fn handle_connection(
                                 path: None,
                                 reason: Some("被控端未授予文件传输权限".to_string()),
                             };
-                            if let Ok(bytes) = encode_json(&result) {
+                            if let Ok(bytes) = encode_msg(&result) {
                                 let _ = write_locked(&writer, FrameKind::FileResult, &bytes);
                             }
                             continue;
@@ -1708,13 +1706,13 @@ pub fn handle_connection(
                                 }
                             }
                         };
-                        if let Ok(bytes) = encode_json(&result) {
+                        if let Ok(bytes) = encode_msg(&result) {
                             let _ = write_locked(&writer, FrameKind::FileResult, &bytes);
                         }
                     }
                 }
                 FrameKind::FileCancel => {
-                    if let Ok(cancel) = decode_json::<FileCancel>(&payload) {
+                    if let Ok(cancel) = decode_msg::<FileCancel>(&payload) {
                         if file_rx.cancel(cancel.id) {
                             log::info!("主控端取消了文件传输（id={}）", cancel.id);
                         }
@@ -1746,7 +1744,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::FilePull => {
-                    if let Ok(req) = decode_json::<FilePullRequest>(&payload) {
+                    if let Ok(req) = decode_msg::<FilePullRequest>(&payload) {
                         if !permission_enabled(&permissions_handle, PermissionKind::FileTransfer) {
                             log::info!("文件传输权限未开启，拒绝下载请求（id={}）", req.id);
                             send_download_fail(&writer, req.id, "被控端未授予文件传输权限");
@@ -1764,7 +1762,7 @@ pub fn handle_connection(
                 FrameKind::AudioControl => {
                     let _ = apply_audio_control(&payload, &controller_audio_on);
                 }
-                FrameKind::VoiceCallRequest => match decode_json::<VoiceCallRequestMsg>(&payload) {
+                FrameKind::VoiceCallRequest => match decode_msg::<VoiceCallRequestMsg>(&payload) {
                     Ok(req) => {
                         if req.is_connect {
                             if !state.is_voice_call_active() {
@@ -1793,7 +1791,7 @@ pub fn handle_connection(
                 }
                 FrameKind::AudioFormat => {
                     if state.is_voice_call_active() {
-                        if let Ok(msg) = decode_json::<AudioFormatMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<AudioFormatMsg>(&payload) {
                             let player = voice_player.get_or_insert_with(AudioPlayer::new);
                             player.set_format(msg.sample_rate, msg.channels);
                         }
@@ -1806,7 +1804,7 @@ pub fn handle_connection(
                         }
                     }
                 }
-                FrameKind::SwitchSides => match decode_json::<SwitchSidesMsg>(&payload) {
+                FrameKind::SwitchSides => match decode_msg::<SwitchSidesMsg>(&payload) {
                     Ok(msg) if msg.is_valid() => {
                         if controller_device_id.is_empty() {
                             log::warn!("切换控制端请求缺少发起方设备码，忽略");
@@ -1830,7 +1828,7 @@ pub fn handle_connection(
                     Err(e) => log::debug!("解析切换控制端请求失败: {e}"),
                 },
                 FrameKind::Bye => {
-                    if let Ok(bye) = decode_json::<ByeMsg>(&payload) {
+                    if let Ok(bye) = decode_msg::<ByeMsg>(&payload) {
                         bye_reason = bye.reason;
                     }
                     break;
@@ -1993,7 +1991,7 @@ fn handle_file_pull(
             is_dir: true,
             reason: None,
         };
-        if let Ok(bytes) = encode_json(&start) {
+        if let Ok(bytes) = encode_msg(&start) {
             if let Err(e) = write_locked(writer, FrameKind::DownloadStart, &bytes) {
                 log::debug!("发送目录 DownloadStart 失败: {e}");
             }
@@ -2016,7 +2014,7 @@ fn handle_file_pull(
         is_dir: false,
         reason: None,
     };
-    match encode_json(&start) {
+    match encode_msg(&start) {
         Ok(bytes) => {
             if let Err(e) = write_locked(writer, FrameKind::DownloadStart, &bytes) {
                 log::debug!("发送 DownloadStart 失败: {e}");
@@ -2053,7 +2051,7 @@ fn send_download_fail(writer: &Mutex<Conn>, id: u32, reason: &str) {
         is_dir: false,
         reason: Some(reason.to_string()),
     };
-    if let Ok(bytes) = encode_json(&msg) {
+    if let Ok(bytes) = encode_msg(&msg) {
         let _ = write_locked(writer, FrameKind::DownloadStart, &bytes);
     }
 }
@@ -2114,7 +2112,7 @@ fn download_worker(
     if stop.load(Ordering::Relaxed) || lock_mutex(cancelled).remove(&id) {
         return;
     }
-    if let Ok(bytes) = encode_json(&FileDone { id }) {
+    if let Ok(bytes) = encode_msg(&FileDone { id }) {
         let _ = write_locked(writer, FrameKind::FileDone, &bytes);
     }
 }
@@ -2143,7 +2141,7 @@ fn privacy_monitor_loop(
             // 显式关闭以释放遮罩/放大镜状态并恢复虚拟显示隐私屏切换的显示拓扑
             let _ = lock_privacy(privacy).set_enabled(false);
             let msg = PrivacyMsg::state(false, false, "本机已按 Ctrl+P 解除隐私屏");
-            if let Ok(bytes) = encode_json(&msg) {
+            if let Ok(bytes) = encode_msg(&msg) {
                 let _ = write_locked(writer, FrameKind::Privacy, &bytes);
             }
         }
@@ -2219,14 +2217,14 @@ fn send_port_forward_result(writer: &Mutex<Conn>, id: u32, ok: bool, error: Opti
         ok,
         error: error.map(str::to_string),
     };
-    if let Ok(bytes) = encode_json(&msg) {
+    if let Ok(bytes) = encode_msg(&msg) {
         let _ = write_locked(writer, FrameKind::PortForwardResult, &bytes);
     }
 }
 
 /// 发送端口转发关闭通知。
 fn send_port_forward_close(writer: &Mutex<Conn>, id: u32) {
-    if let Ok(bytes) = encode_json(&PortForwardClose { id }) {
+    if let Ok(bytes) = encode_msg(&PortForwardClose { id }) {
         let _ = write_locked(writer, FrameKind::PortForwardClose, &bytes);
     }
 }
@@ -2234,22 +2232,22 @@ fn send_port_forward_close(writer: &Mutex<Conn>, id: u32) {
 /// 拒绝认证并关闭连接。
 fn reject(conn: &mut Conn, reason: AuthFail) {
     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = write_json(conn, FrameKind::AuthResult, &AuthResult::failure(reason));
+    let _ = write_msg(conn, FrameKind::AuthResult, &AuthResult::failure(reason));
     conn.shutdown();
 }
 
-/// 读取并解析一帧期望类型的 JSON 消息。
-fn read_json<T: DeserializeOwned>(conn: &mut Conn, expect: FrameKind) -> Result<T, String> {
+/// 读取并解析一帧期望类型的 protobuf 控制消息。
+fn read_msg<T: WireMessage>(conn: &mut Conn, expect: FrameKind) -> Result<T, String> {
     let (kind, payload) = conn.read_frame().map_err(|e| e.to_string())?;
     if kind != expect {
         return Err(format!("期望 {expect:?} 帧，实际收到 {kind:?}"));
     }
-    decode_json::<T>(&payload).map_err(|e| e.to_string())
+    decode_msg::<T>(&payload).map_err(|e| e.to_string())
 }
 
-/// 编码并写入一帧 JSON 消息。
-fn write_json<T: Serialize>(conn: &mut Conn, kind: FrameKind, msg: &T) -> Result<(), String> {
-    let payload = encode_json(msg).map_err(|e| e.to_string())?;
+/// 编码并写入一帧 protobuf 控制消息。
+fn write_msg<T: WireMessage>(conn: &mut Conn, kind: FrameKind, msg: &T) -> Result<(), String> {
+    let payload = encode_msg(msg).map_err(|e| e.to_string())?;
     conn.write_frame(kind, &payload).map_err(|e| e.to_string())
 }
 
@@ -2560,7 +2558,7 @@ fn display_list_loop(
         let msg = DisplayListMsg {
             displays: current.clone(),
         };
-        match encode_json(&msg) {
+        match encode_msg(&msg) {
             Ok(bytes) => {
                 if let Err(e) = write_locked(writer, FrameKind::DisplayList, &bytes) {
                     log::debug!("发送显示器列表失败（连接已断开）: {e}");
@@ -2589,7 +2587,7 @@ fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &Atom
                     y: snap.y,
                     visible: snap.visible,
                 };
-                match encode_json(&msg) {
+                match encode_msg(&msg) {
                     Ok(bytes) => {
                         if let Err(e) = write_locked(writer, FrameKind::CursorPosition, &bytes) {
                             log::debug!("发送远端光标位置失败（连接已断开）: {e}");
@@ -2614,7 +2612,7 @@ fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &Atom
                         rgba: shape.rgba,
                     };
                     if msg.is_valid() {
-                        match encode_json(&msg) {
+                        match encode_msg(&msg) {
                             Ok(bytes) => {
                                 if let Err(e) = write_locked(writer, FrameKind::CursorData, &bytes)
                                 {
@@ -2696,7 +2694,7 @@ fn stream_loop(
                         last_delay: runtime.network_delay,
                         target_bitrate: runtime.qos.bitrate(),
                     };
-                    match encode_json(&msg) {
+                    match encode_msg(&msg) {
                         Ok(bytes) => {
                             runtime.last_test_delay = Some(Instant::now());
                             Some(bytes)
@@ -2991,7 +2989,7 @@ fn clipboard_loop(
                 batch,
                 files: entries,
             };
-            let Ok(payload) = encode_json(&msg) else {
+            let Ok(payload) = encode_msg(&msg) else {
                 continue;
             };
             match write_locked(writer, FrameKind::ClipboardRemoteFiles, &payload) {
@@ -3057,7 +3055,7 @@ fn clipboard_loop(
             if *lock_mutex(last_rich) == sig {
                 continue;
             }
-            let Ok(payload) = encode_json(&rich) else {
+            let Ok(payload) = encode_msg(&rich) else {
                 continue;
             };
             next_clipboard_id = next_clipboard_id.wrapping_add(1);
@@ -3095,7 +3093,7 @@ fn clipboard_loop(
         if lock_mutex(last_clip).as_deref() == Some(text.as_str()) {
             continue;
         }
-        let Ok(payload) = encode_json(&ClipboardMsg { text: text.clone() }) else {
+        let Ok(payload) = encode_msg(&ClipboardMsg { text: text.clone() }) else {
             continue;
         };
         next_clipboard_id = next_clipboard_id.wrapping_add(1);

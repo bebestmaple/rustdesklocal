@@ -13,7 +13,7 @@ use std::time::Duration;
 use restdesk_protocol::frame::FrameKind;
 use restdesk_protocol::message::{
     MAX_PORT_FORWARD_CHUNK, PortForwardClose, PortForwardOpen, PortForwardResult,
-    decode_port_forward_data, encode_json, encode_port_forward_data,
+    decode_port_forward_data, encode_msg, encode_port_forward_data,
 };
 use restdesk_transport::Conn;
 
@@ -63,7 +63,7 @@ impl PortForwardClient {
             id,
             target: target.to_string(),
         };
-        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         if let Err(e) = write_locked(&self.writer, FrameKind::PortForwardOpen, &payload) {
             lock(&self.waiters).remove(&id);
             lock(&self.streams).remove(&id);
@@ -98,7 +98,7 @@ impl PortForwardClient {
     /// 关闭指定转发连接（幂等）。
     pub fn close(&self, id: u32) {
         lock(&self.streams).remove(&id);
-        if let Ok(payload) = encode_json(&PortForwardClose { id }) {
+        if let Ok(payload) = encode_msg(&PortForwardClose { id }) {
             let _ = write_locked(&self.writer, FrameKind::PortForwardClose, &payload);
         }
     }

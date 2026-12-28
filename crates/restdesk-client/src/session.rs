@@ -33,8 +33,8 @@ use restdesk_protocol::message::{
     Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg,
     QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
     SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload,
-    decode_json, decode_video_payload, encode_file_chunk, encode_image_payload, encode_json,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload, decode_msg,
+    decode_video_payload, encode_file_chunk, encode_image_payload, encode_msg,
     is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
@@ -534,11 +534,11 @@ impl ClientSession {
         let (kind, payload) = conn.read_frame()?;
         let challenge: Challenge = match kind {
             FrameKind::Challenge => {
-                decode_json(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?
+                decode_msg(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?
             }
             FrameKind::AuthResult => {
                 let result: AuthResult =
-                    decode_json(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?;
+                    decode_msg(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?;
                 return Err(ConnectError::Auth(
                     result.reason.unwrap_or(AuthFail::BadPassword),
                 ));
@@ -595,7 +595,7 @@ impl ClientSession {
             conn.set_read_timeout(Some(Duration::from_secs(15)))?;
         }
         let request_payload =
-            encode_json(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
+            encode_msg(&request).map_err(|e| ConnectError::Protocol(e.to_string()))?;
         conn.write_frame(FrameKind::Auth, &request_payload)?;
 
         // ---- 3. 读取认证结果 ----
@@ -606,7 +606,7 @@ impl ClientSession {
             )));
         }
         let result: AuthResult =
-            decode_json(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?;
+            decode_msg(&payload).map_err(|e| ConnectError::Protocol(e.to_string()))?;
         if !result.ok {
             return Err(ConnectError::Auth(
                 result.reason.unwrap_or(AuthFail::BadPassword),
@@ -722,7 +722,7 @@ impl ClientSession {
         if !msg.is_valid() {
             return Err("切换控制端参数非法".to_string());
         }
-        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::SwitchSides, &payload).map_err(|e| e.to_string())
     }
 
@@ -784,7 +784,7 @@ impl ClientSession {
         if self.is_file_transfer() {
             return Err("文件传输会话不支持远程输入".to_string());
         }
-        let payload = encode_json(event).map_err(|e| e.to_string())?;
+        let payload = encode_msg(event).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Input, &payload).map_err(|e| e.to_string())
     }
 
@@ -799,7 +799,7 @@ impl ClientSession {
         let msg = ClipboardMsg {
             text: text.to_string(),
         };
-        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         write_clipboard_payload(
@@ -834,7 +834,7 @@ impl ClientSession {
         if msg.is_empty() {
             return Err("富文本内容为空".to_string());
         }
-        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         write_clipboard_payload(
@@ -862,13 +862,13 @@ impl ClientSession {
     /// 请求被控端调整推流参数（帧率 1..=60，JPEG 质量 10..=95，缩放 25..=100%）。
     pub fn send_quality(&self, fps: u8, quality: u8, scale: u8) -> Result<(), String> {
         let msg = QualityMsg::new(fps, quality, scale).sanitized();
-        let payload = encode_json(&msg).map_err(|e| e.to_string())?;
+        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Quality, &payload).map_err(|e| e.to_string())
     }
 
     /// 请求被控端切换当前采集的显示器；被控端回发后产生 [`ClientEvent::Display`]。
     pub fn send_display(&self, index: u32) -> Result<(), String> {
-        let payload = encode_json(&DisplayMsg::request(index)).map_err(|e| e.to_string())?;
+        let payload = encode_msg(&DisplayMsg::request(index)).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Display, &payload).map_err(|e| e.to_string())
     }
 
@@ -880,7 +880,7 @@ impl ClientSession {
         lock_input: bool,
         mode: PrivacyMode,
     ) -> Result<(), String> {
-        let payload = encode_json(&PrivacyMsg::request(enabled, lock_input, mode))
+        let payload = encode_msg(&PrivacyMsg::request(enabled, lock_input, mode))
             .map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Privacy, &payload).map_err(|e| e.to_string())
     }
@@ -891,7 +891,7 @@ impl ClientSession {
         // 移除等待者会让阻塞在等待回复/数据块的传输线程立即返回
         lock_waiters(&self.file_waiters).remove(&id);
         lock_download_waiters(&self.download_waiters).remove(&id);
-        let payload = encode_json(&FileCancel {
+        let payload = encode_msg(&FileCancel {
             id,
             reason: "主控端取消".to_string(),
         })
@@ -1068,7 +1068,7 @@ impl ClientSession {
 
     /// 向被控端发送系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启），结果通过事件返回。
     pub fn send_system_action(&self, action: SystemActionKind) -> Result<(), String> {
-        let payload = encode_json(&SystemActionMsg::request(action))
+        let payload = encode_msg(&SystemActionMsg::request(action))
             .map_err(|e| format!("编码系统动作失败：{e}"))?;
         write_locked(&self.writer, FrameKind::SystemAction, &payload)
             .map_err(|e| format!("发送系统动作失败：{e}"))
@@ -1076,7 +1076,7 @@ impl ClientSession {
 
     /// 通知被控端开启或关闭远程声音（参照 RustDesk 的 `disable-audio` 开关）。
     pub fn send_audio_control(&self, enabled: bool) -> Result<(), String> {
-        let payload = encode_json(&AudioControlMsg { enabled })
+        let payload = encode_msg(&AudioControlMsg { enabled })
             .map_err(|e| format!("编码音频开关失败：{e}"))?;
         write_locked(&self.writer, FrameKind::AudioControl, &payload)
             .map_err(|e| format!("发送音频开关失败：{e}"))
@@ -1088,7 +1088,7 @@ impl ClientSession {
             is_connect: true,
             req_timestamp: now_ms() as i64,
         };
-        let payload = encode_json(&msg).map_err(|e| format!("编码语音通话请求失败：{e}"))?;
+        let payload = encode_msg(&msg).map_err(|e| format!("编码语音通话请求失败：{e}"))?;
         self.voice.request();
         write_locked(&self.writer, FrameKind::VoiceCallRequest, &payload)
             .map_err(|e| format!("发送语音通话请求失败：{e}"))
@@ -1101,7 +1101,7 @@ impl ClientSession {
             is_connect: false,
             req_timestamp: now_ms() as i64,
         };
-        let payload = encode_json(&msg).map_err(|e| format!("编码挂断请求失败：{e}"))?;
+        let payload = encode_msg(&msg).map_err(|e| format!("编码挂断请求失败：{e}"))?;
         write_locked(&self.writer, FrameKind::VoiceCallRequest, &payload)
             .map_err(|e| format!("发送挂断请求失败：{e}"))
     }
@@ -1113,7 +1113,7 @@ impl ClientSession {
 
     /// 通知被控端在会话结束时是否锁定桌面（参照 RustDesk 的 `lock-after-session-end`）。
     pub fn send_lock_after_session_end(&self, enabled: bool) -> Result<(), String> {
-        let payload = encode_json(&SessionOptionMsg {
+        let payload = encode_msg(&SessionOptionMsg {
             lock_after_session_end: Some(enabled),
         })
         .map_err(|e| format!("编码会话选项失败：{e}"))?;
@@ -1125,7 +1125,7 @@ impl ClientSession {
     pub fn send_chat(&self, text: &str) -> Result<(), String> {
         let text = ChatMsg::sanitize(text)?;
         let payload =
-            encode_json(&ChatMsg { text }).map_err(|e| format!("编码聊天消息失败：{e}"))?;
+            encode_msg(&ChatMsg { text }).map_err(|e| format!("编码聊天消息失败：{e}"))?;
         write_locked(&self.writer, FrameKind::Chat, &payload)
             .map_err(|e| format!("发送聊天消息失败：{e}"))
     }
@@ -1150,7 +1150,7 @@ impl ClientSession {
         } else {
             DirRequest::with_target(id, op, path, target)
         };
-        let payload = match encode_json(&req) {
+        let payload = match encode_msg(&req) {
             Ok(p) => p,
             Err(e) => {
                 lock_dir_waiters(&self.dir_waiters).remove(&id);
@@ -1251,7 +1251,7 @@ impl ClientSession {
         lock_download_waiters(&self.download_waiters).clear();
         lock_pf_waiters(&self.pf_waiters).clear();
         lock_pf_streams(&self.pf_streams).clear();
-        if let Ok(payload) = encode_json(&ByeMsg {
+        if let Ok(payload) = encode_msg(&ByeMsg {
             reason: "主控端主动断开".to_string(),
         }) {
             let mut w = lock_conn(&self.writer);
@@ -1534,7 +1534,7 @@ fn send_one_file(
         fingerprint: job.fingerprint.clone(),
         dest_dir: job.dest_dir.clone(),
     };
-    let payload = encode_json(&offer).map_err(|e| (0, format!("编码文件信息失败: {e}")))?;
+    let payload = encode_msg(&offer).map_err(|e| (0, format!("编码文件信息失败: {e}")))?;
     write_locked(writer, FrameKind::FileOffer, &payload)
         .map_err(|e| (0, format!("发送文件信息失败: {e}")))?;
     let _ = tx.send(ClientEvent::FileTransfer(FileTransferUpdate::progress(
@@ -1576,7 +1576,7 @@ fn send_one_file(
 
     // 目录条目没有数据块，直接发送完成通知
     if job.is_dir {
-        let done = encode_json(&FileDone { id: job.id })
+        let done = encode_msg(&FileDone { id: job.id })
             .map_err(|e| (0, format!("编码完成消息失败: {e}")))?;
         write_locked(writer, FrameKind::FileDone, &done)
             .map_err(|e| (0, format!("发送完成消息失败: {e}")))?;
@@ -1656,7 +1656,7 @@ fn send_one_file(
     if is_cancelled(cancelled, job.id) {
         return Err((transferred, "已取消".to_string()));
     }
-    let done = encode_json(&FileDone { id: job.id })
+    let done = encode_msg(&FileDone { id: job.id })
         .map_err(|e| (transferred, format!("编码完成消息失败: {e}")))?;
     write_locked(writer, FrameKind::FileDone, &done)
         .map_err(|e| (transferred, format!("发送完成消息失败: {e}")))?;
@@ -1721,7 +1721,7 @@ fn download_loop(
         guess_part.push(".part");
         let guess_part = PathBuf::from(guess_part);
         req.offset = fs::metadata(&guess_part).map(|m| m.len()).unwrap_or(0);
-        let payload = encode_json(&req).map_err(|e| (0, format!("编码下载请求失败: {e}")))?;
+        let payload = encode_msg(&req).map_err(|e| (0, format!("编码下载请求失败: {e}")))?;
         write_locked(&writer, FrameKind::FilePull, &payload)
             .map_err(|e| (0, format!("发送下载请求失败: {e}")))?;
 
@@ -1820,7 +1820,7 @@ fn download_loop(
         let local_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         if local_len < offset {
             // 本机缺少被控端起始偏移之前的数据，无法拼接
-            let cancel = encode_json(&FileCancel {
+            let cancel = encode_msg(&FileCancel {
                 id,
                 reason: "本机断点数据缺失".to_string(),
             });
@@ -1992,7 +1992,7 @@ fn reader_loop(
                         Err(e) => log::debug!("收到非法的视频帧负载: {e}"),
                     },
                     FrameKind::PortForwardResult => {
-                        if let Ok(msg) = decode_json::<PortForwardResult>(&payload) {
+                        if let Ok(msg) = decode_msg::<PortForwardResult>(&payload) {
                             crate::port_forward::dispatch_result(&pf_waiters, msg);
                         }
                     }
@@ -2000,7 +2000,7 @@ fn reader_loop(
                         crate::port_forward::dispatch_data(&pf_streams, &payload);
                     }
                     FrameKind::PortForwardClose => {
-                        if let Ok(msg) = decode_json::<PortForwardClose>(&payload) {
+                        if let Ok(msg) = decode_msg::<PortForwardClose>(&payload) {
                             crate::port_forward::dispatch_close(&pf_streams, msg);
                         }
                     }
@@ -2016,7 +2016,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::CursorPosition => {
-                        if let Ok(msg) = decode_json::<CursorPositionMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<CursorPositionMsg>(&payload) {
                             if tx
                                 .send(ClientEvent::CursorPosition {
                                     x: msg.x,
@@ -2030,7 +2030,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::CursorData => {
-                        if let Ok(msg) = decode_json::<CursorDataMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<CursorDataMsg>(&payload) {
                             if msg.is_valid() {
                                 if tx.send(ClientEvent::CursorData(msg)).is_err() {
                                     break;
@@ -2041,14 +2041,14 @@ fn reader_loop(
                         }
                     }
                     FrameKind::Chat => {
-                        if let Ok(msg) = decode_json::<ChatMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<ChatMsg>(&payload) {
                             if let Ok(text) = ChatMsg::sanitize(&msg.text) {
                                 let _ = tx.send(ClientEvent::Chat(text));
                             }
                         }
                     }
                     FrameKind::SystemAction => {
-                        if let Ok(msg) = decode_json::<SystemActionMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<SystemActionMsg>(&payload) {
                             let _ = tx.send(ClientEvent::SystemAction {
                                 action: msg.action,
                                 ok: msg.ok,
@@ -2057,7 +2057,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::AudioFormat => {
-                        if let Ok(msg) = decode_json::<AudioFormatMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<AudioFormatMsg>(&payload) {
                             if msg.is_supported() {
                                 if tx
                                     .send(ClientEvent::AudioFormat {
@@ -2086,7 +2086,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::VoiceCallResponse => {
-                        if let Ok(msg) = decode_json::<VoiceCallResponseMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<VoiceCallResponseMsg>(&payload) {
                             if msg.accepted {
                                 voice.accept(&writer);
                             } else {
@@ -2099,7 +2099,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::VoiceCallRequest => {
-                        if let Ok(msg) = decode_json::<VoiceCallRequestMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<VoiceCallRequestMsg>(&payload) {
                             if !msg.is_connect {
                                 let was_active = voice.is_active();
                                 voice.hangup();
@@ -2111,7 +2111,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::Clipboard => {
-                        if let Ok(msg) = decode_json::<ClipboardMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<ClipboardMsg>(&payload) {
                             let _ = tx.send(ClientEvent::Clipboard(msg.text));
                         }
                     }
@@ -2126,7 +2126,7 @@ fn reader_loop(
                         Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
                     },
                     FrameKind::ClipboardRich => {
-                        if let Ok(msg) = decode_json::<ClipboardRichMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<ClipboardRichMsg>(&payload) {
                             if !msg.is_empty() {
                                 let _ = tx.send(ClientEvent::ClipboardRich {
                                     html: msg.html,
@@ -2140,12 +2140,12 @@ fn reader_loop(
                     }
                     FrameKind::ClipboardChunk => match clipboard_chunks.accept(&payload) {
                         Ok(Some((ClipboardChunkKind::Text, data))) => {
-                            if let Ok(msg) = decode_json::<ClipboardMsg>(&data) {
+                            if let Ok(msg) = decode_msg::<ClipboardMsg>(&data) {
                                 let _ = tx.send(ClientEvent::Clipboard(msg.text));
                             }
                         }
                         Ok(Some((ClipboardChunkKind::Rich, data))) => {
-                            if let Ok(msg) = decode_json::<ClipboardRichMsg>(&data) {
+                            if let Ok(msg) = decode_msg::<ClipboardRichMsg>(&data) {
                                 if !msg.is_empty() {
                                     let _ = tx.send(ClientEvent::ClipboardRich {
                                         html: msg.html,
@@ -2161,7 +2161,7 @@ fn reader_loop(
                         Err(e) => log::debug!("丢弃非法剪贴板分块: {e}"),
                     },
                     FrameKind::ClipboardRemoteFiles => {
-                        if let Ok(msg) = decode_json::<RemoteClipboardFiles>(&payload) {
+                        if let Ok(msg) = decode_msg::<RemoteClipboardFiles>(&payload) {
                             let _ = tx.send(ClientEvent::RemoteClipboardFiles {
                                 batch: msg.batch,
                                 files: msg.files,
@@ -2169,23 +2169,23 @@ fn reader_loop(
                         }
                     }
                     FrameKind::Pong => {
-                        if let Ok(pong) = decode_json::<PongMsg>(&payload) {
+                        if let Ok(pong) = decode_msg::<PongMsg>(&payload) {
                             let rtt = now_ms().saturating_sub(pong.ts_ms) as u32;
                             let _ = tx.send(ClientEvent::Latency(rtt));
                         }
                     }
                     FrameKind::TestDelay => {
                         // 被控端发来的延迟探针立即原样回显，使其能测量视频帧之前的队列延迟。
-                        if let Ok(probe) = decode_json::<TestDelayMsg>(&payload) {
+                        if let Ok(probe) = decode_msg::<TestDelayMsg>(&payload) {
                             if !probe.from_client {
-                                if let Ok(bytes) = encode_json(&probe) {
+                                if let Ok(bytes) = encode_msg(&probe) {
                                     let _ = write_locked(&writer, FrameKind::TestDelay, &bytes);
                                 }
                             }
                         }
                     }
                     FrameKind::Privacy => {
-                        if let Ok(msg) = decode_json::<PrivacyMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<PrivacyMsg>(&payload) {
                             let _ = tx.send(ClientEvent::Privacy(msg.enabled));
                             let _ = tx.send(ClientEvent::PrivacyState {
                                 enabled: msg.enabled,
@@ -2195,7 +2195,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::Display => {
-                        if let Ok(msg) = decode_json::<DisplayMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<DisplayMsg>(&payload) {
                             let info = msg.to_info();
                             if info.width > 0 && info.height > 0 {
                                 current_display = info.index;
@@ -2205,7 +2205,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::DisplayList => {
-                        if let Ok(msg) = decode_json::<DisplayListMsg>(&payload) {
+                        if let Ok(msg) = decode_msg::<DisplayListMsg>(&payload) {
                             if !msg.displays.is_empty() {
                                 let list = msg.displays;
                                 let _ = tx.send(ClientEvent::DisplayList(list.clone()));
@@ -2242,7 +2242,7 @@ fn reader_loop(
                                     }
                                 }
                                 if let Some(idx) = request_index {
-                                    if let Ok(bytes) = encode_json(&DisplayMsg::request(idx)) {
+                                    if let Ok(bytes) = encode_msg(&DisplayMsg::request(idx)) {
                                         let _ = write_locked(&writer, FrameKind::Display, &bytes);
                                     }
                                 }
@@ -2250,14 +2250,14 @@ fn reader_loop(
                         }
                     }
                     FrameKind::DirResponse => {
-                        if let Ok(msg) = decode_json::<DirResponse>(&payload) {
+                        if let Ok(msg) = decode_msg::<DirResponse>(&payload) {
                             if let Some(tx_reply) = lock_dir_waiters(&dir_waiters).remove(&msg.id) {
                                 let _ = tx_reply.send(msg);
                             }
                         }
                     }
                     FrameKind::FileAccept => {
-                        if let Ok(msg) = decode_json::<FileAccept>(&payload) {
+                        if let Ok(msg) = decode_msg::<FileAccept>(&payload) {
                             dispatch_file_reply(
                                 &waiters,
                                 msg.id,
@@ -2270,7 +2270,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::FileResult => {
-                        if let Ok(msg) = decode_json::<FileResult>(&payload) {
+                        if let Ok(msg) = decode_msg::<FileResult>(&payload) {
                             let reason = msg.reason.clone();
                             let delivered = {
                                 let map = lock_waiters(&waiters);
@@ -2306,7 +2306,7 @@ fn reader_loop(
                         }
                     }
                     FrameKind::DownloadStart => {
-                        if let Ok(msg) = decode_json::<DownloadStart>(&payload) {
+                        if let Ok(msg) = decode_msg::<DownloadStart>(&payload) {
                             dispatch_download(
                                 &download_waiters,
                                 msg.id,
@@ -2333,12 +2333,12 @@ fn reader_loop(
                         Err(e) => log::debug!("收到非法的下载文件块: {e}"),
                     },
                     FrameKind::FileDone => {
-                        if let Ok(msg) = decode_json::<FileDone>(&payload) {
+                        if let Ok(msg) = decode_msg::<FileDone>(&payload) {
                             dispatch_download(&download_waiters, msg.id, DownloadEvent::Done);
                         }
                     }
                     FrameKind::Bye => {
-                        let reason = decode_json::<ByeMsg>(&payload)
+                        let reason = decode_msg::<ByeMsg>(&payload)
                             .map(|b| b.reason)
                             .unwrap_or_default();
                         let reason = if reason.is_empty() {
@@ -2389,7 +2389,7 @@ fn reader_loop(
         if !stop.load(Ordering::Relaxed) && last_ping.elapsed() >= PING_INTERVAL {
             last_ping = Instant::now();
             let ping = PingMsg { ts_ms: now_ms() };
-            if let Ok(payload) = encode_json(&ping) {
+            if let Ok(payload) = encode_msg(&ping) {
                 if let Err(e) = write_locked(&writer, FrameKind::Ping, &payload) {
                     if !stop.load(Ordering::Relaxed) {
                         let _ = tx.send(ClientEvent::Disconnected(format!(

@@ -7,8 +7,7 @@ description = "RustDeskLocal 公共传输层：TCP 长度前缀分帧读写、UD
 
 [dependencies]
 restdesk-protocol.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+prost = { version = "0.14", features = ["derive"] }
 log.workspace = true
 if-addrs.workspace = true
 chacha20poly1305 = "0.10"

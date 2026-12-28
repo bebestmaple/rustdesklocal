@@ -7,9 +7,12 @@ description = "RustDeskLocal 公共协议：分帧、消息结构、挑战响应
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 hmac.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 rand.workspace = true
 hkdf = "0.12"
+prost = { version = "0.14", features = ["derive"] }
+
+[dev-dependencies]
+serde_json.workspace = true

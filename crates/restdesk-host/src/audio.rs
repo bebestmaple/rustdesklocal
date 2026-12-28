@@ -20,7 +20,7 @@ use restdesk_protocol::FrameKind;
 #[cfg(test)]
 use restdesk_protocol::message::MAX_AUDIO_FRAME_DATA;
 use restdesk_protocol::message::{
-    AudioControlMsg, PermissionKind, Permissions, decode_json, encode_json,
+    AudioControlMsg, PermissionKind, Permissions, decode_msg, encode_msg,
 };
 use restdesk_transport::Conn;
 
@@ -110,7 +110,7 @@ pub fn audio_loop(
                     match AudioEncoder::new(input_format) {
                         Ok(encoder) => {
                             let msg = encoder.format();
-                            let Ok(bytes) = encode_json(&msg) else {
+                            let Ok(bytes) = encode_msg(&msg) else {
                                 next_retry = Instant::now() + CAPTURE_RETRY_INTERVAL;
                                 continue;
                             };
@@ -189,7 +189,7 @@ pub fn audio_loop(
 
 /// 处理主控端下发的音频开关消息，返回是否解析成功。
 pub fn apply_audio_control(payload: &[u8], controller_audio_on: &AtomicBool) -> bool {
-    match decode_json::<AudioControlMsg>(payload) {
+    match decode_msg::<AudioControlMsg>(payload) {
         Ok(msg) => {
             controller_audio_on.store(msg.enabled, Ordering::Relaxed);
             log::info!(
@@ -300,13 +300,13 @@ mod tests {
     #[test]
     fn 音频开关消息可往返解析() {
         let flag = AtomicBool::new(true);
-        let payload = encode_json(&AudioControlMsg { enabled: false }).unwrap();
+        let payload = encode_msg(&AudioControlMsg { enabled: false }).unwrap();
         assert!(apply_audio_control(&payload, &flag));
         assert!(!flag.load(Ordering::Relaxed));
-        let payload = encode_json(&AudioControlMsg { enabled: true }).unwrap();
+        let payload = encode_msg(&AudioControlMsg { enabled: true }).unwrap();
         assert!(apply_audio_control(&payload, &flag));
         assert!(flag.load(Ordering::Relaxed));
-        assert!(!apply_audio_control(b"not-json", &flag));
+        assert!(!apply_audio_control(&[0x80], &flag));
         assert!(flag.load(Ordering::Relaxed));
     }
 }

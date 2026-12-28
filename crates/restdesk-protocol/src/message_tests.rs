@@ -1,0 +1,1277 @@
+//! 控制消息 protobuf 线格式测试。
+
+use super::*;
+use crate::crypto::EncryptionMode;
+use crate::frame::{PROTOCOL_VERSION, ProtocolError};
+use crate::key::KeyCode;
+
+fn varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return out;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn field_varint(tag: u8, value: u64) -> Vec<u8> {
+    let mut out = vec![tag << 3];
+    out.extend(varint(value));
+    out
+}
+
+fn field_sint32(tag: u8, value: i32) -> Vec<u8> {
+    let zigzag = (value.wrapping_shl(1) ^ (value >> 31)) as u32;
+    field_varint(tag, u64::from(zigzag))
+}
+
+fn field_len(tag: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![(tag << 3) | 2];
+    out.extend(varint(data.len() as u64));
+    out.extend_from_slice(data);
+    out
+}
+
+fn sample_session_info() -> SessionInfo {
+    SessionInfo {
+        device_id: "111111111".into(),
+        hostname: "h".into(),
+        screen_width: 1920,
+        screen_height: 1080,
+        fps: 15,
+        quality: 70,
+        display_index: 0,
+        displays: vec![DisplayInfo {
+            index: 0,
+            name: r"\\.\DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+        }],
+        conn_type: ConnType::Desktop,
+    }
+}
+
+#[test]
+fn 挑战消息采用protobuf线格式() {
+    let msg = Challenge {
+        protocol: 1,
+        device_id: "123".into(),
+        hostname: "h".into(),
+        nonce: "n".into(),
+        encryption: EncryptionMode::Preferred,
+        approval_mode: ApprovalMode::Password,
+    };
+    let bytes = encode_msg(&msg).unwrap();
+    let mut expected = Vec::new();
+    expected.extend(field_varint(1, 1));
+    expected.extend(field_len(2, b"123"));
+    expected.extend(field_len(3, b"h"));
+    expected.extend(field_len(4, b"n"));
+    assert_eq!(bytes, expected);
+    let back: Challenge = decode_msg(&bytes).unwrap();
+    assert_eq!(back, msg);
+
+    // 字段缺省时取协议默认值，且默认枚举在线上编码为 0
+    let legacy: Challenge = decode_msg(&[0x08, 0x01]).unwrap();
+    assert_eq!(legacy.protocol, 1);
+    assert_eq!(legacy.encryption, EncryptionMode::Preferred);
+    assert_eq!(legacy.approval_mode, ApprovalMode::Password);
+    assert!(!legacy.approval_mode.requires_click());
+    assert!(legacy.approval_mode.requires_password());
+    assert!(!ApprovalMode::Click.requires_password());
+    assert!(ApprovalMode::Click.requires_click());
+
+    // 枚举按整数编号上线：Click=1，Both=2，Required=2
+    let click = Challenge {
+        approval_mode: ApprovalMode::Click,
+        encryption: EncryptionMode::Required,
+        ..msg.clone()
+    };
+    let click_bytes = encode_msg(&click).unwrap();
+    assert_eq!(decode_msg::<Challenge>(&click_bytes).unwrap(), click);
+    assert!(click_bytes.windows(2).any(|w| w == [0x30, 0x01]));
+    assert!(click_bytes.windows(2).any(|w| w == [0x28, 0x02]));
+}
+
+#[test]
+fn 权限默认值与本地配置验证方式() {
+    let perms = Permissions {
+        keyboard_mouse: true,
+        clipboard: false,
+        file_transfer: true,
+        privacy_mode: false,
+        audio: true,
+        recording: false,
+        camera: true,
+    };
+    let back: AuthResult = decode_msg(
+        &encode_msg(&AuthResult::success_with(
+            sample_session_info(),
+            false,
+            perms.clone(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(back.permissions, perms);
+    // 结果里没有 permissions 子消息时按全部允许处理
+    let legacy: AuthResult = decode_msg(&[0x08, 0x01]).unwrap();
+    assert_eq!(legacy.permissions, Permissions::all());
+
+    let mut p = Permissions::all();
+    for kind in PermissionKind::ALL {
+        assert!(p.get(kind));
+        p.set(kind, false);
+        assert!(!p.get(kind));
+    }
+    assert!(
+        !p.keyboard_mouse
+            && !p.clipboard
+            && !p.file_transfer
+            && !p.privacy_mode
+            && !p.audio
+            && !p.recording
+            && !p.camera
+    );
+
+    // 验证方式属性保持不变；本地配置仍通过 serde 持久化这些本地枚举
+    assert!(VerificationMethod::Both.allows_one_time());
+    assert!(VerificationMethod::Both.allows_permanent());
+    assert!(VerificationMethod::OneTime.allows_one_time());
+    assert!(!VerificationMethod::OneTime.allows_permanent());
+    assert!(VerificationMethod::Permanent.allows_permanent());
+    assert!(!VerificationMethod::Permanent.allows_one_time());
+    for v in [
+        VerificationMethod::OneTime,
+        VerificationMethod::Permanent,
+        VerificationMethod::Both,
+    ] {
+        let text = serde_json::to_string(&v).unwrap();
+        let back: VerificationMethod = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, v);
+        assert!(!v.zh_name().is_empty());
+    }
+    for m in [
+        ApprovalMode::Password,
+        ApprovalMode::Click,
+        ApprovalMode::Both,
+    ] {
+        let text = serde_json::to_string(&m).unwrap();
+        let back: ApprovalMode = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, m);
+        assert!(!m.zh_name().is_empty());
+    }
+}
+
+#[test]
+fn 认证请求采用protobuf且缺省字段符合协议默认值() {
+    let req = AuthRequest {
+        client_name: "pc".into(),
+        hmac: "abcd".into(),
+        want_control: true,
+        client_nonce: "0f1e".into(),
+        encryption: EncryptionMode::Required,
+        totp_code: "123456".into(),
+        client_device_id: "dev-1".into(),
+        trust_token: "tok".into(),
+        remember_device: true,
+        switch_uuid: "0123456789abcdef0123456789abcdef".into(),
+        conn_type: ConnType::Desktop,
+    };
+    let bytes = encode_msg(&req).unwrap();
+    assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
+    assert!(!bytes.windows(11).any(|w| w == b"switch_uuid"));
+    assert!(!bytes.windows(9).any(|w| w == b"conn_type"));
+    assert_eq!(decode_msg::<AuthRequest>(&bytes).unwrap(), req);
+
+    // 空报文等价于所有字段取默认值
+    let back: AuthRequest = decode_msg(&[]).unwrap();
+    assert!(!back.want_control);
+    assert_eq!(back.client_name, "");
+    assert_eq!(back.client_nonce, "");
+    assert_eq!(back.switch_uuid, "");
+    assert_eq!(back.encryption, EncryptionMode::Preferred);
+    assert_eq!(back.client_device_id, "");
+    assert_eq!(back.trust_token, "");
+    assert!(!back.remember_device);
+    assert_eq!(back.conn_type, ConnType::Desktop);
+
+    // 切换控制端 UUID 与消息校验
+    let uuid = generate_switch_uuid();
+    assert!(is_valid_switch_uuid(&uuid));
+    assert_eq!(uuid.len(), SWITCH_UUID_LEN);
+    assert!(!is_valid_switch_uuid("ABCDEF0123456789abcdef0123456789"));
+    assert!(!is_valid_switch_uuid("short"));
+    assert!(!is_valid_switch_uuid("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+    let msg = SwitchSidesMsg {
+        uuid: uuid.clone(),
+        control_port: 21118,
+    };
+    assert!(msg.is_valid());
+    let decoded: SwitchSidesMsg = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
+    assert_eq!(decoded, msg);
+    assert!(
+        !SwitchSidesMsg {
+            uuid,
+            control_port: 0
+        }
+        .is_valid()
+    );
+    // 端口超出 u16 时拒绝
+    let too_large_port = field_varint(2, 70_000);
+    assert!(matches!(
+        decode_msg::<SwitchSidesMsg>(&too_large_port),
+        Err(ProtocolError::Protobuf(_))
+    ));
+    assert_eq!(
+        AuthFail::SwitchRejected.zh_message(),
+        "切换控制端授权无效、已使用或已过期"
+    );
+
+    // 摄像头与文件传输连接类型可往返
+    for conn_type in [ConnType::ViewCamera, ConnType::FileTransfer] {
+        let m = AuthRequest {
+            conn_type,
+            ..req.clone()
+        };
+        let back: AuthRequest = decode_msg(&encode_msg(&m).unwrap()).unwrap();
+        assert_eq!(back.conn_type, conn_type);
+    }
+    assert_eq!(
+        AuthFail::FileTransferNotAllowed.zh_message(),
+        "被控端未允许文件传输"
+    );
+}
+
+#[test]
+fn 摄像头权限与失败原因() {
+    let mut p = Permissions::default();
+    assert!(p.camera);
+    assert!(p.get(PermissionKind::Camera));
+    p.set(PermissionKind::Camera, false);
+    assert!(!p.camera);
+    assert!(!p.get(PermissionKind::Camera));
+    assert_eq!(PermissionKind::Camera.zh_name(), "查看摄像头");
+    assert_eq!(
+        AuthFail::CameraNotAllowed.zh_message(),
+        "被控端未允许查看摄像头"
+    );
+    assert_eq!(
+        AuthFail::CameraUnavailable.zh_message(),
+        "被控端没有可用的摄像头"
+    );
+}
+
+#[test]
+fn 认证结果携带受信任设备授权与缺省值() {
+    let r = AuthResult::success_with(sample_session_info(), false, Permissions::default())
+        .with_trust_grant(Some(TrustGrant {
+            token: "abc".into(),
+            expires_at: 123,
+        }));
+    let back: AuthResult = decode_msg(&encode_msg(&r).unwrap()).unwrap();
+    let g = back.trust_grant.unwrap();
+    assert_eq!(g.token, "abc");
+    assert_eq!(g.expires_at, 123);
+    // 缺省字段可解析且未授权时为 None
+    let old: AuthResult = decode_msg(&[0x08, 0x01]).unwrap();
+    assert!(old.trust_grant.is_none());
+    assert!(old.reason.is_none());
+    assert_eq!(old.permissions, Permissions::all());
+}
+
+#[test]
+fn 认证结果成功与失败结构正确且枚举编号稳定() {
+    let info = sample_session_info();
+    let ok = AuthResult::success(info.clone());
+    assert!(ok.ok && ok.reason.is_none() && ok.info.as_ref() == Some(&info));
+    assert!(!ok.encryption);
+    let enc = AuthResult::success_with_encryption(info.clone(), true);
+    assert!(enc.encryption);
+    assert_eq!(
+        decode_msg::<AuthResult>(&encode_msg(&ok).unwrap()).unwrap(),
+        ok
+    );
+    // 显示器列表、连接类型与字节字段在嵌套消息中完整往返
+    assert_eq!(
+        decode_msg::<AuthResult>(&encode_msg(&enc).unwrap()).unwrap(),
+        enc
+    );
+
+    // fps 超出 u8 范围时解码报错
+    let bad_fps = field_len(3, &field_varint(5, 300));
+    assert!(matches!(
+        decode_msg::<AuthResult>(&bad_fps),
+        Err(ProtocolError::Protobuf(_))
+    ));
+
+    let fail = AuthResult::failure(AuthFail::BadPassword);
+    assert!(!fail.ok && fail.info.is_none());
+    let back: AuthResult = decode_msg(&encode_msg(&fail).unwrap()).unwrap();
+    assert_eq!(back.reason, Some(AuthFail::BadPassword));
+    // 未知枚举编号被拒绝
+    let unknown_reason = field_varint(2, 99);
+    assert!(matches!(
+        decode_msg::<AuthResult>(&unknown_reason),
+        Err(ProtocolError::Protobuf(_))
+    ));
+}
+
+#[test]
+fn 认证失败原因中文说明齐全且枚举往返一致() {
+    let all = [
+        AuthFail::BadPassword,
+        AuthFail::Busy,
+        AuthFail::Paused,
+        AuthFail::NotLan,
+        AuthFail::ProtocolMismatch,
+        AuthFail::EncryptionMismatch,
+        AuthFail::Internal,
+        AuthFail::NotAllowed,
+        AuthFail::ApprovalDenied,
+        AuthFail::ApprovalTimeout,
+        AuthFail::TotpRequired,
+        AuthFail::BadTotp,
+        AuthFail::SwitchRejected,
+        AuthFail::CameraNotAllowed,
+        AuthFail::CameraUnavailable,
+        AuthFail::FileTransferNotAllowed,
+    ];
+    for r in all {
+        assert!(!r.zh_message().is_empty());
+        let msg = AuthResult::failure(r);
+        let back: AuthResult = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
+        assert_eq!(back.reason, Some(r));
+    }
+    let all = [
+        EncryptionMode::Preferred,
+        EncryptionMode::Off,
+        EncryptionMode::Required,
+    ];
+    for mode in all {
+        let m = Challenge {
+            protocol: PROTOCOL_VERSION,
+            device_id: "1".into(),
+            hostname: "h".into(),
+            nonce: "n".into(),
+            encryption: mode,
+            approval_mode: ApprovalMode::Both,
+        };
+        let back: Challenge = decode_msg(&encode_msg(&m).unwrap()).unwrap();
+        assert_eq!(back.encryption, mode);
+        assert_eq!(back.approval_mode, ApprovalMode::Both);
+    }
+    for kind in [
+        ConnType::Desktop,
+        ConnType::ViewCamera,
+        ConnType::FileTransfer,
+    ] {
+        let info = SessionInfo {
+            conn_type: kind,
+            ..sample_session_info()
+        };
+        let back: AuthResult = decode_msg(
+            &encode_msg(&AuthResult::success_with(info, false, Permissions::all())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.info.unwrap().conn_type, kind);
+    }
+}
+
+#[test]
+fn 视频负载往返且头部为大端() {
+    let jpeg = vec![0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9];
+    let payload = encode_video_payload(42, 1234, 1920, 1080, &jpeg);
+    assert_eq!(payload.len(), VIDEO_HEADER_LEN + jpeg.len());
+    assert_eq!(&payload[0..4], &42u32.to_be_bytes());
+    assert_eq!(&payload[4..8], &1234u32.to_be_bytes());
+    assert_eq!(&payload[8..10], &1920u16.to_be_bytes());
+    assert_eq!(&payload[10..12], &1080u16.to_be_bytes());
+
+    let data = decode_video_payload(&payload).unwrap();
+    assert_eq!(data.seq, 42);
+    assert_eq!(data.ts_ms, 1234);
+    assert_eq!(data.width, 1920);
+    assert_eq!(data.height, 1080);
+    assert_eq!(data.jpeg, &jpeg[..]);
+
+    let owned = data.to_owned_frame();
+    assert_eq!(owned.jpeg, jpeg);
+    assert_eq!(owned.seq, 42);
+}
+
+#[test]
+fn 视频负载非法输入被拒绝() {
+    assert_eq!(
+        decode_video_payload(&[0u8; 5]),
+        Err(ProtocolError::InvalidVideoPayload)
+    );
+    let mut p = encode_video_payload(1, 1, 10, 10, &[]);
+    assert_eq!(
+        decode_video_payload(&p),
+        Err(ProtocolError::InvalidVideoPayload)
+    );
+    p = encode_video_payload(1, 1, 0, 10, &[1]);
+    assert_eq!(
+        decode_video_payload(&p),
+        Err(ProtocolError::InvalidVideoPayload)
+    );
+    p = encode_video_payload(1, 1, 10, 0, &[1]);
+    assert_eq!(
+        decode_video_payload(&p),
+        Err(ProtocolError::InvalidVideoPayload)
+    );
+}
+
+#[test]
+fn 输入事件采用protobuf且oneof字段完整往返() {
+    let events = vec![
+        InputEvent::MouseMove { x: 10, y: -20 },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x: 1,
+            y: 2,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Right,
+            pressed: false,
+            x: 3,
+            y: 4,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Middle,
+            pressed: true,
+            x: 5,
+            y: 6,
+        },
+        InputEvent::MouseWheel {
+            delta: 120,
+            x: 7,
+            y: 8,
+        },
+        InputEvent::Key {
+            code: KeyCode::A,
+            pressed: true,
+            mode: KeyboardMode::Map,
+        },
+        InputEvent::Key {
+            code: KeyCode::F11,
+            pressed: false,
+            mode: KeyboardMode::Translate,
+        },
+        InputEvent::Key {
+            code: KeyCode::ArrowLeft,
+            pressed: true,
+            mode: KeyboardMode::Legacy,
+        },
+        InputEvent::Text {
+            text: "你好，RustDeskLocal 😀".into(),
+        },
+        InputEvent::Modifiers {
+            ctrl: false,
+            shift: true,
+            alt: false,
+            meta: true,
+            alt_right: false,
+        },
+        InputEvent::PeerCursor {
+            x: 123,
+            y: -45,
+            visible: true,
+        },
+        InputEvent::PeerCursor {
+            x: 0,
+            y: 0,
+            visible: false,
+        },
+    ];
+    for ev in events {
+        let bytes = encode_msg(&ev).unwrap();
+        let back: InputEvent = decode_msg(&bytes).unwrap();
+        assert_eq!(back, ev);
+    }
+    // 鼠标移动：sint32 负坐标使用 zigzag 编码，零值字段省略
+    let move_bytes = encode_msg(&InputEvent::MouseMove { x: -1, y: 0 }).unwrap();
+    assert_eq!(move_bytes, vec![0x0a, 0x02, 0x08, 0x01]);
+    // 按键事件缺少 mode 字段时按翻译模式解析
+    let key = field_len(4, &[0x10, 0x01]);
+    let legacy: InputEvent = decode_msg(&key).unwrap();
+    assert_eq!(
+        legacy,
+        InputEvent::Key {
+            code: KeyCode::A,
+            pressed: true,
+            mode: KeyboardMode::Translate,
+        }
+    );
+    // 缺少 oneof 类型或枚举非法时报错
+    assert!(matches!(
+        decode_msg::<InputEvent>(&[]),
+        Err(ProtocolError::Protobuf(_))
+    ));
+    let bad_button = field_len(
+        2,
+        &[
+            field_varint(1, 9),
+            field_varint(2, 1),
+            field_varint(3, 2),
+            field_varint(4, 4),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        decode_msg::<InputEvent>(&bad_button),
+        Err(ProtocolError::Protobuf(_))
+    ));
+    // 所有键码均能映射到稳定的 protobuf 编号并还原
+    for code in KeyCode::ALL {
+        let ev = InputEvent::Key {
+            code: *code,
+            pressed: true,
+            mode: KeyboardMode::Map,
+        };
+        let back: InputEvent = decode_msg(&encode_msg(&ev).unwrap()).unwrap();
+        assert_eq!(back, ev);
+    }
+}
+
+#[test]
+fn 其他控制消息采用protobuf且缺省值正确() {
+    let clip = ClipboardMsg {
+        text: "你好，局域网".into(),
+    };
+    assert_eq!(
+        decode_msg::<ClipboardMsg>(&encode_msg(&clip).unwrap()).unwrap(),
+        clip
+    );
+
+    let ping = PingMsg {
+        ts_ms: 1_700_000_000_123,
+    };
+    assert_eq!(
+        decode_msg::<PingMsg>(&encode_msg(&ping).unwrap()).unwrap(),
+        ping
+    );
+
+    let pong = PongMsg {
+        ts_ms: 1,
+        host_ts_ms: 2,
+    };
+    assert_eq!(
+        decode_msg::<PongMsg>(&encode_msg(&pong).unwrap()).unwrap(),
+        pong
+    );
+
+    let bye = ByeMsg {
+        reason: "用户主动断开".into(),
+    };
+    assert_eq!(
+        decode_msg::<ByeMsg>(&encode_msg(&bye).unwrap()).unwrap(),
+        bye
+    );
+    let empty: ByeMsg = decode_msg(&[]).unwrap();
+    assert_eq!(empty.reason, "");
+
+    let q = QualityMsg::new(20, 80, 75);
+    let back: QualityMsg = decode_msg(&encode_msg(&q).unwrap()).unwrap();
+    assert_eq!(back, q);
+    assert_eq!(q.sanitized(), q);
+    // 缺少 scale 字段时取默认 100
+    let legacy: QualityMsg = decode_msg(&[0x08, 10, 0x10, 60]).unwrap();
+    assert_eq!((legacy.fps, legacy.quality, legacy.scale), (10, 60, 100));
+    // 超出 u8 范围的画质参数被拒绝
+    let mut bad_scale = vec![0x08, 0x0a, 0x10, 0x3c];
+    bad_scale.extend(field_varint(3, 300));
+    assert!(matches!(
+        decode_msg::<QualityMsg>(&bad_scale),
+        Err(ProtocolError::Protobuf(_))
+    ));
+    let bad = QualityMsg::new(0, 200, 5).sanitized();
+    assert_eq!((bad.fps, bad.quality, bad.scale), (1, 95, 25));
+    assert_eq!(
+        QualityMsg::new(200, 0, 0).sanitized(),
+        QualityMsg::new(60, 10, 100)
+    );
+}
+
+#[test]
+fn 非法protobuf返回协议错误() {
+    let r: Result<Challenge, _> = decode_msg(b"{not json");
+    assert!(matches!(r, Err(ProtocolError::Protobuf(_))));
+    assert!(r.unwrap_err().to_string().contains("protobuf"));
+    // 截断的字符串字段
+    let r: Result<ClipboardMsg, _> = decode_msg(&[0x0a, 0x05, b'a']);
+    assert!(matches!(r, Err(ProtocolError::Protobuf(_))));
+}
+
+#[test]
+fn 隐私屏与文件传输消息采用protobuf往返() {
+    let p = PrivacyMsg::request(true, true, PrivacyMode::ExcludeFromCapture);
+    let back: PrivacyMsg = decode_msg(&encode_msg(&p).unwrap()).unwrap();
+    assert_eq!(back, p);
+    assert!(back.lock_input);
+    let legacy: PrivacyMsg = decode_msg(&[]).unwrap();
+    assert!(!legacy.lock_input);
+    assert_eq!(legacy.mode, PrivacyMode::Auto);
+    let st = PrivacyMsg::state(true, true, "已开启");
+    assert!(st.enabled && st.input_locked && st.message == "已开启");
+
+    let mag = PrivacyMsg::request(true, false, PrivacyMode::Magnifier);
+    let mag_bytes = encode_msg(&mag).unwrap();
+    assert_eq!(decode_msg::<PrivacyMsg>(&mag_bytes).unwrap(), mag);
+    assert!(mag_bytes.windows(2).any(|w| w == [0x18, 0x02]));
+    let vd = PrivacyMsg::request(true, true, PrivacyMode::VirtualDisplay);
+    let vd_bytes = encode_msg(&vd).unwrap();
+    assert_eq!(decode_msg::<PrivacyMsg>(&vd_bytes).unwrap(), vd);
+    assert!(vd_bytes.windows(2).any(|w| w == [0x18, 0x03]));
+
+    let offer = FileOffer {
+        id: 7,
+        name: "年度报告.docx".into(),
+        size: 1_234_567_890,
+        to_clipboard: true,
+        relative_path: "报告/年度报告.docx".into(),
+        is_dir: false,
+        fingerprint: "abc123".into(),
+        dest_dir: r"D:\接收".into(),
+    };
+    let bytes = encode_msg(&offer).unwrap();
+    assert_eq!(decode_msg::<FileOffer>(&bytes).unwrap(), offer);
+    // 仅编码 id、name、size 的精简报文，其余字段取默认值
+    let mut minimal_offer = field_varint(1, 1);
+    minimal_offer.extend(field_len(2, b"a.txt"));
+    minimal_offer.extend(field_varint(3, 3));
+    let back: FileOffer = decode_msg(&minimal_offer).unwrap();
+    assert_eq!((back.id, back.name.as_str(), back.size), (1, "a.txt", 3));
+    assert!(!back.to_clipboard);
+    assert!(!back.is_dir);
+    assert!(back.relative_path.is_empty());
+    assert!(back.fingerprint.is_empty());
+    assert_eq!(back.effective_relative_path(), "a.txt");
+    assert_eq!(
+        FileOffer::new(1, "x.bin", 9, false).effective_relative_path(),
+        "x.bin"
+    );
+
+    let accept = FileAccept {
+        id: 7,
+        accepted: true,
+        reason: None,
+        offset: 4096,
+    };
+    let back: FileAccept = decode_msg(&encode_msg(&accept).unwrap()).unwrap();
+    assert_eq!(back, accept);
+    let legacy: FileAccept =
+        decode_msg(&[field_varint(1, 1), field_varint(2, 1)].concat()).unwrap();
+    assert!(legacy.accepted);
+    assert_eq!(legacy.offset, 0);
+
+    let reject = FileAccept {
+        id: 7,
+        accepted: false,
+        reason: Some("已有文件正在传输".into()),
+        offset: 0,
+    };
+    assert_eq!(
+        decode_msg::<FileAccept>(&encode_msg(&reject).unwrap()).unwrap(),
+        reject
+    );
+
+    let done = FileDone { id: 7 };
+    assert_eq!(
+        decode_msg::<FileDone>(&encode_msg(&done).unwrap()).unwrap(),
+        done
+    );
+
+    let ok = FileResult {
+        id: 7,
+        ok: true,
+        path: Some(r"C:\Users\me\Downloads\RustDeskLocal\年度报告.docx".into()),
+        reason: None,
+    };
+    let ok_back: FileResult = decode_msg(&encode_msg(&ok).unwrap()).unwrap();
+    assert_eq!(ok_back, ok);
+    assert!(ok_back.reason.is_none());
+    assert!(ok_back.path.is_some());
+
+    let fail = FileResult {
+        id: 7,
+        ok: false,
+        path: None,
+        reason: Some("文件大小不匹配".into()),
+    };
+    let fail_back: FileResult = decode_msg(&encode_msg(&fail).unwrap()).unwrap();
+    assert_eq!(fail_back, fail);
+    assert!(fail_back.path.is_none());
+}
+
+#[test]
+fn 文件块负载编解码() {
+    let payload = encode_file_chunk(0x0102_0304, b"hello");
+    assert_eq!(payload.len(), FILE_CHUNK_HEADER_LEN + 5);
+    assert_eq!(&payload[..4], &[1, 2, 3, 4]);
+    assert_eq!(
+        decode_file_chunk(&payload).unwrap(),
+        (0x0102_0304, &b"hello"[..])
+    );
+
+    assert_eq!(decode_file_chunk(&[0, 0, 0, 9]).unwrap(), (9, &[][..]));
+    assert_eq!(decode_file_chunk(&[]), Err(ProtocolError::InvalidFileChunk));
+    assert_eq!(
+        decode_file_chunk(&[0, 0, 0]),
+        Err(ProtocolError::InvalidFileChunk)
+    );
+    let big = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA + 1]);
+    assert_eq!(
+        decode_file_chunk(&big),
+        Err(ProtocolError::InvalidFileChunk)
+    );
+    let max = encode_file_chunk(1, &vec![0u8; MAX_FILE_CHUNK_DATA]);
+    assert_eq!(
+        decode_file_chunk(&max).unwrap().1.len(),
+        MAX_FILE_CHUNK_DATA
+    );
+}
+
+#[test]
+fn 多显示器与图片负载编解码() {
+    let info = DisplayInfo {
+        index: 1,
+        name: r"\\.\DISPLAY2".into(),
+        width: 2560,
+        height: 1440,
+        origin_x: -1920,
+        origin_y: 0,
+        primary: false,
+    };
+    let msg = DisplayMsg::from_info(&info);
+    assert_eq!(msg.to_info(), info);
+    let back: DisplayMsg = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
+    assert_eq!(back, msg);
+    let req = DisplayMsg::request(2);
+    assert_eq!(req.width, 0);
+    let back: DisplayMsg = decode_msg(&encode_msg(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
+    let list = DisplayListMsg {
+        displays: vec![info.clone()],
+    };
+    let back: DisplayListMsg = decode_msg(&encode_msg(&list).unwrap()).unwrap();
+    assert_eq!(back, list);
+    let empty: DisplayListMsg = decode_msg(&[]).unwrap();
+    assert!(empty.displays.is_empty());
+
+    let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+    let payload = encode_image_payload(1920, 1080, &png);
+    assert_eq!(&payload[..8], &[0, 0, 7, 0x80, 0, 0, 4, 0x38]);
+    let data = decode_image_payload(&payload).unwrap();
+    assert_eq!((data.width, data.height, data.png), (1920, 1080, &png[..]));
+    let owned = data.to_owned_image();
+    assert_eq!(owned.png, png);
+    assert_eq!(
+        decode_image_payload(&[]),
+        Err(ProtocolError::InvalidImagePayload)
+    );
+    assert_eq!(
+        decode_image_payload(&encode_image_payload(0, 0, &[])),
+        Err(ProtocolError::InvalidImagePayload)
+    );
+    assert!(decode_image_payload(&encode_image_payload(0, 0, &[1, 2])).is_ok());
+}
+
+#[test]
+fn 双向文件与远端剪贴板消息采用protobuf往返() {
+    let cancel = FileCancel {
+        id: 5,
+        reason: "用户取消".into(),
+    };
+    assert_eq!(
+        decode_msg::<FileCancel>(&encode_msg(&cancel).unwrap()).unwrap(),
+        cancel
+    );
+    let legacy: FileCancel = decode_msg(&field_varint(1, 9)).unwrap();
+    assert_eq!(legacy.id, 9);
+    assert!(legacy.reason.is_empty());
+
+    let remote = RemoteClipboardFiles {
+        batch: 3,
+        files: vec![
+            RemoteFileEntry {
+                name: "a.txt".into(),
+                size: 10,
+                is_dir: false,
+            },
+            RemoteFileEntry {
+                name: "dir".into(),
+                size: 0,
+                is_dir: true,
+            },
+            RemoteFileEntry {
+                name: "dir/b.bin".into(),
+                size: 20,
+                is_dir: false,
+            },
+        ],
+    };
+    assert_eq!(
+        decode_msg::<RemoteClipboardFiles>(&encode_msg(&remote).unwrap()).unwrap(),
+        remote
+    );
+    let legacy: RemoteClipboardFiles = decode_msg(&[]).unwrap();
+    assert_eq!(legacy.batch, 0);
+    // 精简条目缺少 is_dir 字段时默认为普通文件
+    let mut minimal_remote = field_varint(1, 1);
+    let mut entry = field_len(1, b"a.txt");
+    entry.extend(field_varint(2, 1));
+    minimal_remote.extend(field_len(2, &entry));
+    let legacy: RemoteClipboardFiles = decode_msg(&minimal_remote).unwrap();
+    assert_eq!(legacy.files.len(), 1);
+    assert!(!legacy.files[0].is_dir, "缺少 is_dir 字段时默认不是目录");
+
+    let pull = FilePullRequest {
+        id: 11,
+        batch: 3,
+        index: 1,
+        path: None,
+        offset: 512,
+        to_clipboard: true,
+    };
+    assert_eq!(
+        decode_msg::<FilePullRequest>(&encode_msg(&pull).unwrap()).unwrap(),
+        pull
+    );
+    let mut by_path_raw = field_varint(1, 2);
+    by_path_raw.extend(field_len(4, b"C:/a.txt"));
+    let by_path: FilePullRequest = decode_msg(&by_path_raw).unwrap();
+    assert_eq!(by_path.path.as_deref(), Some("C:/a.txt"));
+    assert_eq!(by_path.batch, 0);
+    assert!(!by_path.to_clipboard);
+
+    let start = DownloadStart {
+        id: 11,
+        ok: true,
+        name: "dir/b.bin".into(),
+        size: 2048,
+        offset: 512,
+        relative_path: "folder/dir/b.bin".into(),
+        is_dir: false,
+        reason: None,
+    };
+    let start_back: DownloadStart = decode_msg(&encode_msg(&start).unwrap()).unwrap();
+    assert_eq!(start_back, start);
+    assert!(start_back.reason.is_none());
+    let dir_start = DownloadStart {
+        id: 12,
+        ok: true,
+        name: "empty".into(),
+        size: 0,
+        offset: 0,
+        relative_path: "folder/empty".into(),
+        is_dir: true,
+        reason: None,
+    };
+    assert_eq!(
+        decode_msg::<DownloadStart>(&encode_msg(&dir_start).unwrap()).unwrap(),
+        dir_start
+    );
+    let legacy_start: DownloadStart = decode_msg(&[]).unwrap();
+    assert!(legacy_start.relative_path.is_empty());
+    assert!(!legacy_start.is_dir);
+    let failed = DownloadStart {
+        id: 11,
+        ok: false,
+        name: String::new(),
+        size: 0,
+        offset: 0,
+        relative_path: String::new(),
+        is_dir: false,
+        reason: Some("文件不存在".into()),
+    };
+    let failed_back: DownloadStart = decode_msg(&encode_msg(&failed).unwrap()).unwrap();
+    assert_eq!(failed_back, failed);
+    assert!(failed_back.relative_path.is_empty());
+}
+
+#[test]
+fn 合并显示器边界支持负坐标与并排布局() {
+    let mk = |i, x, y, w, h| DisplayInfo {
+        index: i,
+        name: format!("D{i}"),
+        width: w,
+        height: h,
+        origin_x: x,
+        origin_y: y,
+        primary: i == 1,
+    };
+    let displays = vec![mk(0, -1920, -200, 1920, 1080), mk(1, 0, 0, 2560, 1440)];
+    let merged = merged_display_info(&displays).unwrap();
+    assert_eq!(merged.index, ALL_DISPLAYS_INDEX);
+    assert_eq!(merged.name, "全部显示器");
+    assert!(!merged.primary);
+    assert_eq!(merged.origin_x, -1920);
+    assert_eq!(merged.origin_y, -200);
+    assert_eq!(merged.width, 4480);
+    assert_eq!(merged.height, 1640);
+
+    assert!(merged_display_info(&[]).is_none());
+    assert!(merged_display_info(&[mk(0, 0, 0, 0, 10)]).is_none());
+    let single = merged_display_info(&[mk(0, 0, 0, 800, 600)]).unwrap();
+    assert_eq!((single.width, single.height), (800, 600));
+}
+
+#[test]
+fn 富文本剪贴板报文采用protobuf并保留可选字段语义() {
+    let msg = ClipboardRichMsg {
+        html: Some("<b>你好</b>".into()),
+        rtf: Some(r"{\rtf1\ansi 你好}".into()),
+        text: Some("你好".into()),
+        svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()),
+        excel_xml: Some("<?xml version=\"1.0\"?><Workbook/>".into()),
+    };
+    assert!(!msg.is_empty());
+    let back: ClipboardRichMsg = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
+    assert_eq!(back, msg);
+    assert!(
+        !ClipboardRichMsg {
+            excel_xml: Some("<Workbook/>".into()),
+            ..Default::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !ClipboardRichMsg {
+            svg: Some("<svg/>".into()),
+            ..Default::default()
+        }
+        .is_empty()
+    );
+
+    let only_html = ClipboardRichMsg {
+        html: Some("<i>x</i>".into()),
+        ..Default::default()
+    };
+    let bytes = encode_msg(&only_html).unwrap();
+    // 仅字段 1（html）上线，其余可选字段完全不写入
+    let expected = field_len(1, b"<i>x</i>");
+    assert_eq!(bytes, expected);
+    let legacy: ClipboardRichMsg = decode_msg(&[]).unwrap();
+    assert!(legacy.html.is_none() && legacy.rtf.is_none() && legacy.text.is_none());
+    assert!(legacy.svg.is_none() && legacy.excel_xml.is_none());
+    // 空字符串作为显式 Some 仍可区分于 None
+    let empty_html = ClipboardRichMsg {
+        html: Some(String::new()),
+        ..Default::default()
+    };
+    let empty_back: ClipboardRichMsg = decode_msg(&encode_msg(&empty_html).unwrap()).unwrap();
+    assert_eq!(empty_back.html.as_deref(), Some(""));
+    assert!(empty_back.rtf.is_none());
+    assert!(empty_back.is_empty());
+    assert!(ClipboardRichMsg::default().is_empty());
+}
+
+#[test]
+fn 文件管理器请求响应报文采用protobuf往返() {
+    let req = DirRequest::new(7, DirOp::List, r"C:\Users\Public");
+    assert_eq!(
+        decode_msg::<DirRequest>(&encode_msg(&req).unwrap()).unwrap(),
+        req
+    );
+    for (op, wire_value) in [
+        (DirOp::Home, 0u64),
+        (DirOp::List, 1),
+        (DirOp::CreateDir, 2),
+        (DirOp::Delete, 3),
+        (DirOp::Rename, 4),
+    ] {
+        let r = DirRequest::new(1, op, "");
+        let bytes = encode_msg(&r).unwrap();
+        if wire_value > 0 {
+            assert!(
+                bytes.windows(2).any(|w| w == [0x10, wire_value as u8]),
+                "{op:?}"
+            );
+        }
+        assert_eq!(decode_msg::<DirRequest>(&bytes).unwrap().op, op);
+    }
+    let bad_op = [field_varint(2, 9)].concat();
+    assert!(matches!(
+        decode_msg::<DirRequest>(&bad_op),
+        Err(ProtocolError::Protobuf(_))
+    ));
+
+    let resp = DirResponse {
+        id: 7,
+        ok: true,
+        path: r"C:\Users\Public".into(),
+        home: r"C:\Users\test".into(),
+        parent: Some(r"C:\Users".into()),
+        entries: vec![DirEntryInfo {
+            name: "a.txt".into(),
+            path: r"C:\Users\Public\a.txt".into(),
+            is_dir: false,
+            size: 12,
+            modified_ms: 1_700_000_000_000,
+            hidden: false,
+        }],
+        error: None,
+    };
+    let back: DirResponse = decode_msg(&encode_msg(&resp).unwrap()).unwrap();
+    assert_eq!(back, resp);
+    let err = DirResponse::failure(9, "没有权限");
+    assert!(!err.ok);
+    assert!(err.entries.is_empty());
+    let err_back: DirResponse = decode_msg(&encode_msg(&err).unwrap()).unwrap();
+    assert!(err_back.parent.is_none());
+    assert_eq!(err_back.error.as_deref(), Some("没有权限"));
+}
+
+#[test]
+fn 聊天消息报文与文本校验() {
+    let msg = ChatMsg {
+        text: "你好，远端".into(),
+    };
+    let back: ChatMsg = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
+    assert_eq!(back, msg);
+    assert_eq!(ChatMsg::sanitize("  hi  ").unwrap(), "hi");
+    assert!(ChatMsg::sanitize("   ").is_err());
+    assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS)).is_ok());
+    assert!(ChatMsg::sanitize(&"字".repeat(ChatMsg::MAX_CHARS + 1)).is_err());
+}
+
+#[test]
+fn 系统动作报文与结果回传编解码() {
+    assert_eq!(
+        crate::frame::FrameKind::from_u8(32),
+        Some(crate::frame::FrameKind::SystemAction)
+    );
+    for action in [
+        SystemActionKind::CtrlAltDel,
+        SystemActionKind::Lock,
+        SystemActionKind::Restart,
+    ] {
+        let req = SystemActionMsg::request(action);
+        let back: SystemActionMsg = decode_msg(&encode_msg(&req).unwrap()).unwrap();
+        assert_eq!(back, req);
+    }
+    let ok = SystemActionMsg::result(SystemActionKind::Lock, Ok(()));
+    assert!(ok.ok && ok.error.is_none());
+    let err = SystemActionMsg::result(SystemActionKind::CtrlAltDel, Err("需要后台服务".into()));
+    let back: SystemActionMsg = decode_msg(&encode_msg(&err).unwrap()).unwrap();
+    assert_eq!(back.error.as_deref(), Some("需要后台服务"));
+    assert_eq!(SystemActionKind::CtrlAltDel.label(), "Ctrl+Alt+Del");
+    assert!(matches!(
+        decode_msg::<SystemActionMsg>(&[0x08, 9]),
+        Err(ProtocolError::Protobuf(_))
+    ));
+}
+
+#[test]
+fn 端口转发报文与数据帧编解码() {
+    let open = PortForwardOpen {
+        id: 7,
+        target: "127.0.0.1:3389".into(),
+    };
+    assert_eq!(
+        decode_msg::<PortForwardOpen>(&encode_msg(&open).unwrap()).unwrap(),
+        open
+    );
+    let result = PortForwardResult {
+        id: 7,
+        ok: false,
+        error: Some("目标不可达".into()),
+    };
+    assert_eq!(
+        decode_msg::<PortForwardResult>(&encode_msg(&result).unwrap()).unwrap(),
+        result
+    );
+    let close = PortForwardClose { id: 7 };
+    assert_eq!(
+        decode_msg::<PortForwardClose>(&encode_msg(&close).unwrap()).unwrap(),
+        close
+    );
+    let payload = encode_port_forward_data(7, b"hello");
+    assert_eq!(&payload[..4], &[0, 0, 0, 7]);
+    assert_eq!(decode_port_forward_data(&payload), Some((7, &b"hello"[..])));
+    assert!(decode_port_forward_data(&[0, 1, 2]).is_none());
+    let too_big = vec![0u8; 4 + MAX_PORT_FORWARD_CHUNK + 1];
+    assert!(decode_port_forward_data(&too_big).is_none());
+}
+
+#[test]
+fn 音频格式与音频开关报文编解码() {
+    for rate in SUPPORTED_AUDIO_SAMPLE_RATES {
+        for channels in 1..=2 {
+            let fmt = AudioFormatMsg {
+                sample_rate: rate,
+                channels,
+            };
+            assert!(fmt.is_supported());
+            let back: AudioFormatMsg = decode_msg(&encode_msg(&fmt).unwrap()).unwrap();
+            assert_eq!(back, fmt);
+        }
+    }
+    assert!(
+        !AudioFormatMsg {
+            sample_rate: 44100,
+            channels: 2
+        }
+        .is_supported()
+    );
+    assert!(
+        !AudioFormatMsg {
+            sample_rate: 48000,
+            channels: 6
+        }
+        .is_supported()
+    );
+    for enabled in [true, false] {
+        let msg = AudioControlMsg { enabled };
+        let back: AudioControlMsg = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+    }
+    assert_eq!(PermissionKind::Audio.zh_name(), "远程音频");
+    assert_eq!(PermissionKind::Recording.zh_name(), "会话录制");
+    assert!(Permissions::all().recording);
+    assert_eq!(Permissions::default(), Permissions::all());
+}
+
+#[test]
+fn 会话选项报文保留未设置语义() {
+    let msg = SessionOptionMsg {
+        lock_after_session_end: Some(true),
+    };
+    assert_eq!(
+        decode_msg::<SessionOptionMsg>(&encode_msg(&msg).unwrap()).unwrap(),
+        msg
+    );
+    let empty = SessionOptionMsg::default();
+    assert_eq!(
+        decode_msg::<SessionOptionMsg>(&encode_msg(&empty).unwrap()).unwrap(),
+        empty
+    );
+    // 未携带字段表示未设置（None），显式 false 与未设置可区分
+    let unset: SessionOptionMsg = decode_msg(&[]).unwrap();
+    assert_eq!(unset.lock_after_session_end, None);
+    let explicit_false: SessionOptionMsg = decode_msg(&[0x08, 0x00]).unwrap();
+    assert_eq!(explicit_false.lock_after_session_end, Some(false));
+    let explicit_true: SessionOptionMsg = decode_msg(&[0x08, 0x01]).unwrap();
+    assert_eq!(explicit_true.lock_after_session_end, Some(true));
+}
+
+#[test]
+fn 语音通话请求与应答报文编解码() {
+    let req = VoiceCallRequestMsg {
+        is_connect: true,
+        req_timestamp: 1_700_000_000_000,
+    };
+    assert_eq!(
+        decode_msg::<VoiceCallRequestMsg>(&encode_msg(&req).unwrap()).unwrap(),
+        req
+    );
+    let close = VoiceCallRequestMsg {
+        is_connect: false,
+        req_timestamp: 0,
+    };
+    assert_eq!(
+        decode_msg::<VoiceCallRequestMsg>(&encode_msg(&close).unwrap()).unwrap(),
+        close
+    );
+    let resp = VoiceCallResponseMsg {
+        accepted: true,
+        req_timestamp: req.req_timestamp,
+        ack_timestamp: req.req_timestamp + 25,
+    };
+    assert_eq!(
+        decode_msg::<VoiceCallResponseMsg>(&encode_msg(&resp).unwrap()).unwrap(),
+        resp
+    );
+    let legacy: VoiceCallRequestMsg = decode_msg(&[0x08, 0x01]).unwrap();
+    assert!(legacy.is_connect);
+    assert_eq!(legacy.req_timestamp, 0);
+}
+
+#[test]
+fn 延迟探针报文编解码且缺省字段取默认值() {
+    let msg = TestDelayMsg {
+        time: 0,
+        from_client: false,
+        last_delay: 35,
+        target_bitrate: 1200,
+    };
+    assert_eq!(
+        decode_msg::<TestDelayMsg>(&encode_msg(&msg).unwrap()).unwrap(),
+        msg
+    );
+    let legacy: TestDelayMsg = decode_msg(&[]).unwrap();
+    assert!(!legacy.from_client);
+    assert_eq!(legacy.last_delay, 0);
+    assert_eq!(legacy.target_bitrate, 0);
+}
+
+#[test]
+fn 远端光标位置与形状报文采用protobuf并校验合法性() {
+    let pos = CursorPositionMsg {
+        x: -120,
+        y: 640,
+        visible: true,
+    };
+    assert_eq!(
+        decode_msg::<CursorPositionMsg>(&encode_msg(&pos).unwrap()).unwrap(),
+        pos
+    );
+    // 缺省 visible 字段按可见处理；sint32 坐标按 zigzag 编码
+    let raw_pos = [field_sint32(1, 10), field_sint32(2, 20)].concat();
+    let legacy: CursorPositionMsg = decode_msg(&raw_pos).unwrap();
+    assert_eq!((legacy.x, legacy.y), (10, 20));
+    assert!(legacy.visible);
+    // 显式 false 与缺省可见可区分
+    let mut hidden_raw = raw_pos.clone();
+    hidden_raw.extend(field_varint(3, 0));
+    let hidden: CursorPositionMsg = decode_msg(&hidden_raw).unwrap();
+    assert!(!hidden.visible);
+
+    let shape = CursorDataMsg {
+        id: 0x1234_5678_9abc_def0,
+        width: 2,
+        height: 2,
+        hot_x: 1,
+        hot_y: 0,
+        rgba: vec![255; 16],
+    };
+    assert!(shape.is_valid());
+    assert_eq!(
+        decode_msg::<CursorDataMsg>(&encode_msg(&shape).unwrap()).unwrap(),
+        shape
+    );
+    let mut bad = shape.clone();
+    bad.width = 0;
+    assert!(!bad.is_valid());
+    let mut bad = shape.clone();
+    bad.width = MAX_CURSOR_DIMENSION + 1;
+    bad.rgba = vec![0; (bad.width as usize) * 4];
+    assert!(!bad.is_valid());
+    let mut bad = shape.clone();
+    bad.hot_x = bad.width + 1;
+    assert!(!bad.is_valid());
+    let mut bad = shape;
+    bad.rgba.pop();
+    assert!(!bad.is_valid());
+
+    assert_eq!(
+        crate::FrameKind::from_u8(42),
+        Some(crate::FrameKind::CursorPosition)
+    );
+    assert_eq!(
+        crate::FrameKind::from_u8(43),
+        Some(crate::FrameKind::CursorData)
+    );
+    assert_eq!(crate::FrameKind::CursorPosition.as_u8(), 42);
+    assert_eq!(crate::FrameKind::CursorData.as_u8(), 43);
+}

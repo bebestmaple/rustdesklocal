@@ -9,12 +9,12 @@
 //! ```
 //!
 //! 长度字段包含 1 字节的帧类型字节，不包含长度字段自身（4 字节）。
-//! 视频帧的负载是二进制结构，其余控制消息的负载均为 UTF-8 JSON。
+//! 视频帧的负载是二进制结构，其余控制消息的负载均为 protobuf 二进制消息。
 
 use std::fmt;
 
 /// 协议版本号（主控端与被控端必须一致）。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// 默认控制端口（TCP）。
 pub const DEFAULT_CONTROL_PORT: u16 = 21118;
 /// 默认局域网发现端口（UDP）。
@@ -190,8 +190,8 @@ pub enum ProtocolError {
     EmptyFrame,
     /// 数据不完整
     Truncated,
-    /// JSON 编解码失败
-    Json(String),
+    /// protobuf 编解码失败
+    Protobuf(String),
     /// 十六进制字符串非法
     InvalidHex,
     /// 视频帧负载格式不正确
@@ -211,7 +211,7 @@ impl fmt::Display for ProtocolError {
             Self::FrameTooLarge(n) => write!(f, "帧长度超出上限: {n} 字节"),
             Self::EmptyFrame => write!(f, "帧长度为 0"),
             Self::Truncated => write!(f, "帧数据不完整"),
-            Self::Json(msg) => write!(f, "JSON 编解码失败: {msg}"),
+            Self::Protobuf(msg) => write!(f, "protobuf 编解码失败: {msg}"),
             Self::InvalidHex => write!(f, "非法的小写十六进制字符串"),
             Self::InvalidVideoPayload => write!(f, "视频帧负载不完整或格式错误"),
             Self::InvalidFileChunk => write!(f, "文件块负载不完整或格式错误"),
@@ -222,12 +222,6 @@ impl fmt::Display for ProtocolError {
 }
 
 impl std::error::Error for ProtocolError {}
-
-impl From<serde_json::Error> for ProtocolError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Json(e.to_string())
-    }
-}
 
 /// 将一帧编码为线上字节（长度前缀 + 类型 + 负载）。
 pub fn encode_frame(kind: FrameKind, payload: &[u8]) -> Vec<u8> {
@@ -496,7 +490,7 @@ mod tests {
             ProtocolError::FrameTooLarge(10),
             ProtocolError::EmptyFrame,
             ProtocolError::Truncated,
-            ProtocolError::Json("x".into()),
+            ProtocolError::Protobuf("x".into()),
             ProtocolError::InvalidHex,
             ProtocolError::InvalidVideoPayload,
             ProtocolError::InvalidFileChunk,

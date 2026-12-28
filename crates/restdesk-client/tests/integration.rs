@@ -396,7 +396,7 @@ fn 握手阶段收到非认证帧时服务端主动断开() {
     // 首帧应为挑战
     let (kind, payload) = conn.read_frame().unwrap();
     assert_eq!(kind, FrameKind::Challenge);
-    let challenge: restdesk_protocol::Challenge = restdesk_protocol::decode_json(&payload).unwrap();
+    let challenge: restdesk_protocol::Challenge = restdesk_protocol::decode_msg(&payload).unwrap();
     assert_eq!(challenge.protocol, restdesk_protocol::PROTOCOL_VERSION);
     assert_eq!(challenge.device_id, "123456789");
     assert_eq!(challenge.hostname, "TEST-HOST");
@@ -414,7 +414,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     // 用协议层手工拼接整个握手，验证协议本身可被第三方实现（非 Rust 客户端也能对接）
     use restdesk_protocol::auth::compute_hmac_hex;
     use restdesk_protocol::{
-        AuthRequest, AuthResult, Challenge, PROTOCOL_VERSION, decode_json, encode_json,
+        AuthRequest, AuthResult, Challenge, PROTOCOL_VERSION, decode_msg, encode_msg,
     };
 
     let backend = TestBackend::new(64, 48);
@@ -424,7 +424,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let (kind, payload) = conn.read_frame().unwrap();
     assert_eq!(kind, FrameKind::Challenge);
-    let challenge: Challenge = decode_json(&payload).unwrap();
+    let challenge: Challenge = decode_msg(&payload).unwrap();
     assert_eq!(challenge.protocol, PROTOCOL_VERSION);
 
     let hmac = compute_hmac_hex("880012", &challenge.nonce);
@@ -441,12 +441,12 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         switch_uuid: String::new(),
         conn_type: restdesk_protocol::ConnType::Desktop,
     };
-    conn.write_frame(FrameKind::Auth, &encode_json(&req).unwrap())
+    conn.write_frame(FrameKind::Auth, &encode_msg(&req).unwrap())
         .unwrap();
 
     let (kind, payload) = conn.read_frame().unwrap();
     assert_eq!(kind, FrameKind::AuthResult);
-    let result: AuthResult = decode_json(&payload).unwrap();
+    let result: AuthResult = decode_msg(&payload).unwrap();
     assert!(result.ok);
     assert!(!result.encryption, "手工客户端关闭加密时应使用明文");
     let info = result.info.unwrap();
@@ -465,7 +465,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     let bye = restdesk_protocol::ByeMsg {
         reason: "测试结束".into(),
     };
-    conn.write_frame(FrameKind::Bye, &encode_json(&bye).unwrap())
+    conn.write_frame(FrameKind::Bye, &encode_msg(&bye).unwrap())
         .unwrap();
     host.stop();
 }

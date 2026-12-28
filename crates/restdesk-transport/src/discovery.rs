@@ -15,12 +15,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use prost::{Message as _, Oneof};
 
 use restdesk_protocol::DEFAULT_DISCOVERY_PORT;
 
 /// 发现报文的魔数，用于过滤无关的 UDP 数据。
-pub const DISCOVERY_MAGIC: &str = "RESTDESK-LAN/1";
+///
+/// 发现报文采用 protobuf 二进制格式，与旧版 JSON 报文不互通，故魔数升级到 `/2`。
+pub const DISCOVERY_MAGIC: &str = "RESTDESK-LAN/2";
 /// 默认公告周期。
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
 /// 超过该时长未收到公告的设备视为离线。
@@ -29,8 +31,7 @@ pub const DEVICE_TIMEOUT: Duration = Duration::from_secs(6);
 const READ_POLL: Duration = Duration::from_millis(50);
 
 /// 发现报文。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryPacket {
     /// 设备公告（定时广播 / 查询回复）
     Announce(Announce),
@@ -39,7 +40,7 @@ pub enum DiscoveryPacket {
 }
 
 /// 设备公告内容。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announce {
     /// 报文魔数，必须等于 [`DISCOVERY_MAGIC`]
     pub magic: String,
@@ -57,13 +58,80 @@ pub struct Announce {
     pub paused: bool,
 }
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct AnnounceWire {
+    #[prost(string, tag = "1")]
+    magic: String,
+    #[prost(string, tag = "2")]
+    device_id: String,
+    #[prost(string, tag = "3")]
+    hostname: String,
+    #[prost(uint32, tag = "4")]
+    port: u32,
+    #[prost(string, tag = "5")]
+    version: String,
+    #[prost(bool, tag = "6")]
+    busy: bool,
+    #[prost(bool, tag = "7")]
+    paused: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct EmptyWire {}
+
+#[derive(Clone, PartialEq, Oneof)]
+enum DiscoveryKindWire {
+    #[prost(message, tag = "1")]
+    Announce(AnnounceWire),
+    #[prost(message, tag = "2")]
+    Query(EmptyWire),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct DiscoveryPacketWire {
+    #[prost(oneof = "DiscoveryKindWire", tags = "1, 2")]
+    kind: Option<DiscoveryKindWire>,
+}
+
+/// 将发现报文编码为 protobuf 二进制数据。
+pub fn encode_packet(packet: &DiscoveryPacket) -> Vec<u8> {
+    let wire = DiscoveryPacketWire {
+        kind: Some(match packet {
+            DiscoveryPacket::Announce(a) => DiscoveryKindWire::Announce(AnnounceWire {
+                magic: a.magic.clone(),
+                device_id: a.device_id.clone(),
+                hostname: a.hostname.clone(),
+                port: u32::from(a.port),
+                version: a.version.clone(),
+                busy: a.busy,
+                paused: a.paused,
+            }),
+            DiscoveryPacket::Query => DiscoveryKindWire::Query(EmptyWire {}),
+        }),
+    };
+    wire.encode_to_vec()
+}
+
 /// 解析并校验一条发现报文；非法或魔数不匹配返回 `None`。
 pub fn parse_packet(data: &[u8]) -> Option<DiscoveryPacket> {
-    let pkt: DiscoveryPacket = serde_json::from_slice(data).ok()?;
-    match &pkt {
-        DiscoveryPacket::Announce(a) if a.magic == DISCOVERY_MAGIC => Some(pkt),
-        DiscoveryPacket::Query => Some(pkt),
-        _ => None,
+    let pkt = DiscoveryPacketWire::decode(data).ok()?;
+    match pkt.kind? {
+        DiscoveryKindWire::Announce(a) => {
+            if a.magic != DISCOVERY_MAGIC {
+                return None;
+            }
+            let port = u16::try_from(a.port).ok()?;
+            Some(DiscoveryPacket::Announce(Announce {
+                magic: a.magic,
+                device_id: a.device_id,
+                hostname: a.hostname,
+                port,
+                version: a.version,
+                busy: a.busy,
+                paused: a.paused,
+            }))
+        }
+        DiscoveryKindWire::Query(_) => Some(DiscoveryPacket::Query),
     }
 }
 
@@ -263,9 +331,7 @@ impl DiscoveryHandle {
         let Some(socket) = &self.sender else {
             return 0;
         };
-        let Ok(data) = serde_json::to_vec(&DiscoveryPacket::Query) else {
-            return 0;
-        };
+        let data = encode_packet(&DiscoveryPacket::Query);
         let targets = self.targets.lock().unwrap_or_else(|e| e.into_inner());
         let mut sent = 0;
         for target in targets.iter() {
@@ -423,13 +489,12 @@ fn run_loop(
         if due {
             let packet =
                 cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
-            if let Ok(data) = serde_json::to_vec(&packet) {
-                // 目标列表可在运行期通过 DiscoveryHandle::add_target 追加
-                let targets = targets.lock().unwrap_or_else(|e| e.into_inner());
-                for target in targets.iter() {
-                    // 部分网卡不可达时发送会报错，忽略即可
-                    let _ = socket.send_to(&data, target);
-                }
+            let data = encode_packet(&packet);
+            // 目标列表可在运行期通过 DiscoveryHandle::add_target 追加
+            let targets = targets.lock().unwrap_or_else(|e| e.into_inner());
+            for target in targets.iter() {
+                // 部分网卡不可达时发送会报错，忽略即可
+                let _ = socket.send_to(&data, target);
             }
             last_announce = Some(Instant::now());
         }
@@ -489,9 +554,8 @@ fn handle_incoming(
             // 收到查询后立即单播回复自己的公告，主控端刷新更快
             let reply =
                 cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
-            if let Ok(d) = serde_json::to_vec(&reply) {
-                let _ = socket.send_to(&d, src);
-            }
+            let d = encode_packet(&reply);
+            let _ = socket.send_to(&d, src);
         }
     }
 }
@@ -598,24 +662,22 @@ mod tests {
     }
 
     #[test]
-    fn 发现报文_json_往返() {
+    fn 发现报文采用protobuf往返() {
         let pkt = announce("123456789", "PC-A");
-        let data = serde_json::to_vec(&pkt).unwrap();
+        let data = encode_packet(&pkt);
         let back = parse_packet(&data).unwrap();
         assert_eq!(back, pkt);
-        // 校验标签
-        let text = String::from_utf8(data).unwrap();
-        assert!(text.contains("\"kind\":\"announce\""));
-        assert!(text.contains("\"magic\":\"RESTDESK-LAN/1\""));
+        // protobuf 二进制布局：字段 1（announce 子消息）内依次为 magic/device_id 等字段
+        assert_eq!(data[0], 0x0a);
+        assert!(!data.windows(5).any(|w| w == b"kind" || w == b"json"));
+        let legacy_json = br#"{"kind":"announce","magic":"RESTDESK-LAN/2"}"#;
+        assert_eq!(parse_packet(legacy_json), None);
 
         let q = DiscoveryPacket::Query;
-        let data = serde_json::to_vec(&q).unwrap();
+        let data = encode_packet(&q);
         assert_eq!(parse_packet(&data).unwrap(), DiscoveryPacket::Query);
-        assert!(
-            String::from_utf8(data)
-                .unwrap()
-                .contains("\"kind\":\"query\"")
-        );
+        // 空子消息也需要保留存在性：字段 2、长度 0
+        assert_eq!(data, vec![0x12, 0x00]);
     }
 
     #[test]
@@ -629,8 +691,25 @@ mod tests {
         if let DiscoveryPacket::Announce(a) = &mut pkt {
             a.magic = "OTHER".into();
         }
-        let data = serde_json::to_vec(&pkt).unwrap();
+        let data = encode_packet(&pkt);
         assert_eq!(parse_packet(&data), None);
+        // 端口超出 u16 范围被拒绝
+        let bad_port = AnnounceWire {
+            magic: DISCOVERY_MAGIC.into(),
+            device_id: "111111111".into(),
+            hostname: "PC".into(),
+            port: 70_000,
+            version: "0.1.0".into(),
+            busy: false,
+            paused: false,
+        };
+        let bad_packet = DiscoveryPacketWire {
+            kind: Some(DiscoveryKindWire::Announce(bad_port)),
+        };
+        assert_eq!(parse_packet(&bad_packet.encode_to_vec()), None);
+        // 截断数据被拒绝
+        let truncated = [0x0a, 0x05, 0x0a];
+        assert_eq!(parse_packet(&truncated), None);
     }
 
     #[test]

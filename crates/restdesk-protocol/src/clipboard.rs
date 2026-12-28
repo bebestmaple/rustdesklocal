@@ -16,16 +16,16 @@ pub const MAX_CLIPBOARD_CHUNKS: usize =
     MAX_CLIPBOARD_TOTAL_BYTES.div_ceil(MAX_CLIPBOARD_CHUNK_DATA);
 /// 分块二进制帧头长度：`id(4,BE) + seq(4,BE) + total(4,BE) + kind(1)`。
 pub const CLIPBOARD_CHUNK_HEADER_LEN: usize = 13;
-/// 超过该长度（留 1 KiB 余量）的 JSON 负载改用分块传输，否则继续走原有单帧消息保持兼容。
+/// 超过该长度（留 1 KiB 余量）的控制消息负载改用分块传输，否则继续走原有单帧消息。
 pub const CLIPBOARD_SINGLE_FRAME_THRESHOLD: usize = MAX_FRAME_LEN - 1024;
 
 /// 分块承载的剪贴板消息类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ClipboardChunkKind {
-    /// `ClipboardMsg`（纯文本 JSON）
+    /// `ClipboardMsg`（纯文本 protobuf 负载）
     Text = 0,
-    /// `ClipboardRichMsg`（HTML/RTF/SVG/Excel XML JSON）
+    /// `ClipboardRichMsg`（HTML/RTF/SVG/Excel XML protobuf 负载）
     Rich = 1,
 }
 
@@ -191,7 +191,7 @@ impl ClipboardChunkReassembler {
     /// 接收一个分块负载。
     ///
     /// - 返回 `Ok(None)` 表示已接收但尚未拼完；
-    /// - 返回 `Ok(Some((kind, data)))` 表示一组分块已完成，`data` 为完整 JSON 负载；
+    /// - 返回 `Ok(Some((kind, data)))` 表示一组分块已完成，`data` 为完整控制消息负载；
     /// - 返回 `Err(说明)` 表示分块非法或乱序，同时已丢弃当前未完成状态；
     ///   调用方可记录日志并继续等待下一组从 `seq = 0` 开始的分块。
     pub fn accept(
