@@ -63,12 +63,24 @@ jobs:
         run: |
           $url = "https://www.amyuni.com/downloads/usbmmidd_v2.zip"
           $zip = Join-Path $env:RUNNER_TEMP "usbmmidd_v2.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           $expected = "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51"
-          if ($hash -ne $expected) {
-            throw "usbmmidd_v2.zip 校验失败：$hash"
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+              if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
+              $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($hash -eq $expected) {
+                $downloaded = $true
+                break
+              }
+              Write-Warning "第 $attempt 次下载校验失败：$hash"
+            } catch {
+              Write-Warning "第 $attempt 次下载失败：$($_.Exception.Message)"
+            }
+            if ($attempt -lt 5) { Start-Sleep -Seconds (5 * $attempt) }
           }
+          if (-not $downloaded) { throw "usbmmidd_v2.zip 下载或 SHA256 校验失败（已重试 5 次）" }
           $extract = Join-Path $env:RUNNER_TEMP "usbmmidd_v2_extract"
           Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
           $dir = Join-Path $extract "usbmmidd_v2"
