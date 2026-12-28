@@ -90,6 +90,7 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             | Ok(ClientEvent::PrivacyState { .. })
             | Ok(ClientEvent::Display(_))
             | Ok(ClientEvent::DisplayList(_))
+            | Ok(ClientEvent::PermissionsChanged(_))
             | Ok(ClientEvent::Chat(_))
             | Ok(ClientEvent::SystemAction { .. })
             | Ok(ClientEvent::AudioFormat { .. })

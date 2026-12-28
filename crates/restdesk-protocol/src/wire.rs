@@ -11,11 +11,11 @@ use crate::message::{
     Challenge, ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
     DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg,
     DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, KeyboardMode, MouseButton, Permissions, PingMsg, PongMsg, PortForwardClose,
-    PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, WireMessage,
+    InputEvent, KeyboardMode, MouseButton, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
+    PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
 };
 
 fn encode_proto<M: prost::Message>(msg: &M) -> Result<Vec<u8>, ProtocolError> {
@@ -472,6 +472,30 @@ impl WireMessage for AuthResult {
                 .map(PermissionsWire::into_permissions)
                 .unwrap_or_default(),
             trust_grant: wire.trust_grant.map(TrustGrant::from_wire),
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PermissionInfoWire {
+    #[prost(message, optional, tag = "1")]
+    permissions: Option<PermissionsWire>,
+}
+
+impl WireMessage for PermissionInfoMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_proto(&PermissionInfoWire {
+            permissions: Some(PermissionsWire::from_permissions(&self.permissions)),
+        })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire: PermissionInfoWire = decode_proto(bytes)?;
+        Ok(Self {
+            permissions: wire
+                .permissions
+                .map(PermissionsWire::into_permissions)
+                .unwrap_or_default(),
         })
     }
 }

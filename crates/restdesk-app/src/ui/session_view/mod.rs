@@ -1452,6 +1452,36 @@ impl SessionView {
                         ));
                     }
                 }
+                Ok(ClientEvent::PermissionsChanged(perms)) => {
+                    let was_recording_allowed = self.recording_allowed;
+                    self.recording_allowed = !self.file_transfer && perms.recording;
+                    self.clipboard_sync =
+                        !self.view_camera && !self.file_transfer && perms.clipboard;
+                    let was_audio_allowed = self.audio_allowed;
+                    self.audio_allowed = !self.view_camera && !self.file_transfer && perms.audio;
+                    if !self.audio_allowed {
+                        self.audio_enabled = false;
+                        self.audio.clear();
+                        if self.voice_calling || self.voice_pending {
+                            let _ = self.session.stop_voice_call();
+                            self.voice_calling = false;
+                            self.voice_pending = false;
+                        }
+                    } else if !was_audio_allowed {
+                        self.audio_enabled = true;
+                    }
+                    if !perms.recording && self.recording {
+                        // 被控端已收回录制权限，读线程已停止录制，这里同步按钮与提示
+                        self.recording = self.session.is_recording();
+                        self.set_notice("被控端已收回会话录制权限，录制已停止");
+                    } else if was_recording_allowed != self.recording_allowed {
+                        self.set_notice(if self.recording_allowed {
+                            "被控端已授予会话录制权限"
+                        } else {
+                            "被控端已收回会话录制权限"
+                        });
+                    }
+                }
                 Ok(ClientEvent::FileTransfer(update)) => {
                     if update.finished {
                         match (update.ok, update.direction) {

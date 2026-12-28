@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,9 +30,9 @@ use restdesk_protocol::message::{
     CursorDataMsg, CursorPositionMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg,
     DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
     FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, OwnedVideoFrame,
-    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg,
-    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
+    PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
+    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
     VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_image_payload, decode_msg,
     decode_video_payload, encode_file_chunk, encode_image_payload, encode_msg,
     is_valid_switch_uuid,
@@ -394,6 +394,8 @@ pub enum ClientEvent {
     Display(DisplayInfo),
     /// 被控端显示器/摄像头列表因热插拔或几何变化而更新
     DisplayList(Vec<DisplayInfo>),
+    /// 被控端实时变更了本次会话的权限（参照 RustDesk 的 PermissionInfo）
+    PermissionsChanged(Permissions),
     /// 收到被控端发送的聊天消息（参照 RustDesk 文字聊天）
     Chat(String),
     /// 远端鼠标光标位置与可见性（虚拟桌面绝对坐标，参照 RustDesk CursorPosition）
@@ -484,7 +486,7 @@ pub struct ClientSession {
     events_tx: Sender<ClientEvent>,
     info: SessionInfo,
     encrypted: bool,
-    permissions: Permissions,
+    permissions: Arc<RwLock<Permissions>>,
     /// 本次认证通过后新授予的受信任设备令牌（勾选记住设备且通过 2FA 时存在）
     trust_grant: Option<TrustGrant>,
     stop: Arc<AtomicBool>,
@@ -617,7 +619,7 @@ impl ClientSession {
             .info
             .ok_or_else(|| ConnectError::Protocol("认证成功但缺少会话信息".to_string()))?;
         let encrypted = result.encryption;
-        let permissions = result.permissions;
+        let permissions = Arc::new(RwLock::new(result.permissions));
         let trust_grant = result.trust_grant.clone();
         if encrypted && !use_encryption {
             return Err(ConnectError::Protocol(
@@ -663,6 +665,7 @@ impl ClientSession {
         let thread_recorder = recorder.clone();
         let voice = Arc::new(VoiceCallState::new());
         let thread_voice = Arc::clone(&voice);
+        let thread_permissions = Arc::clone(&permissions);
         let initial_display = info.display_index;
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
@@ -680,6 +683,7 @@ impl ClientSession {
                     thread_switch_back,
                     thread_recorder,
                     thread_voice,
+                    thread_permissions,
                     initial_display,
                 );
             })?;
@@ -729,7 +733,7 @@ impl ClientSession {
 
     /// 被控端授予本次会话的权限。
     pub fn permissions(&self) -> Permissions {
-        self.permissions
+        *self.permissions.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 认证通过后由被控端下发的会话信息。
@@ -1220,7 +1224,12 @@ impl ClientSession {
 
     /// 开始会话录制并指定保存目录（便于测试或自定义目录）。
     pub fn start_recording_in(&self, dir: impl Into<PathBuf>) -> Result<(), String> {
-        if !self.permissions.recording {
+        if !self
+            .permissions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .recording
+        {
             return Err("被控端未授予会话录制权限".to_string());
         }
         self.recorder.start(
@@ -1968,6 +1977,7 @@ fn reader_loop(
     switch_back_allowed: Arc<AtomicBool>,
     recorder: RecorderSwitch,
     voice: Arc<VoiceCallState>,
+    permissions: Arc<RwLock<Permissions>>,
     mut current_display: u32,
 ) {
     let mut last_data = Instant::now();
@@ -2003,6 +2013,33 @@ fn reader_loop(
                     FrameKind::PortForwardClose => {
                         if let Ok(msg) = decode_msg::<PortForwardClose>(&payload) {
                             crate::port_forward::dispatch_close(&pf_streams, msg);
+                        }
+                    }
+                    FrameKind::PermissionInfo => {
+                        if let Ok(msg) = decode_msg::<PermissionInfoMsg>(&payload) {
+                            let mut guard = permissions.write().unwrap_or_else(|e| e.into_inner());
+                            let changed = *guard != msg.permissions;
+                            *guard = msg.permissions;
+                            drop(guard);
+                            if changed {
+                                // 参照 RustDesk：被控端实时收回录制权限时，立即停止主控端已开启的录制
+                                if !msg.permissions.recording && recorder.is_recording() {
+                                    match recorder.stop() {
+                                        Ok(summary) => log::info!(
+                                            "被控端收回会话录制权限，已停止录制（{} 帧，{} 个文件）",
+                                            summary.frames,
+                                            summary.files.len()
+                                        ),
+                                        Err(e) => log::warn!("收回录制权限后停止录制失败: {e}"),
+                                    }
+                                }
+                                if tx
+                                    .send(ClientEvent::PermissionsChanged(msg.permissions))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     FrameKind::SwitchBack => {

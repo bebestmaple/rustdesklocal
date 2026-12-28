@@ -54,7 +54,7 @@ pub enum FrameKind {
     FileOffer = 12,
     /// 服务端 -> 客户端：是否接受本次文件传输
     FileAccept = 13,
-    /// 客户端 -> 服务端：文件数据块（二进制：`id(4,BE) + 数据`）
+    /// 客户端 -> 服务端 / 服务端 -> 客户端：文件数据块（二进制：`id(4,BE) + flags(1) + 数据`，128 KiB 分块）
     FileChunk = 14,
     /// 客户端 -> 服务端：文件数据发送完毕
     FileDone = 15,
@@ -118,6 +118,8 @@ pub enum FrameKind {
     ClipboardChunk = 44,
     /// 服务端 -> 客户端：显示器/摄像头列表变化推送（热插拔自动刷新）
     DisplayList = 45,
+    /// 服务端 -> 客户端：会话权限实时变更推送（参照 RustDesk 的 PermissionInfo）
+    PermissionInfo = 46,
 }
 
 impl FrameKind {
@@ -169,6 +171,7 @@ impl FrameKind {
             43 => Some(Self::CursorData),
             44 => Some(Self::ClipboardChunk),
             45 => Some(Self::DisplayList),
+            46 => Some(Self::PermissionInfo),
             _ => None,
         }
     }
@@ -356,11 +359,12 @@ mod tests {
             FrameKind::CursorData,
             FrameKind::ClipboardChunk,
             FrameKind::DisplayList,
+            FrameKind::PermissionInfo,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(46), None);
+        assert_eq!(FrameKind::from_u8(47), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

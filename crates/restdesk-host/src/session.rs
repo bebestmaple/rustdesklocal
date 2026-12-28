@@ -35,12 +35,13 @@ use restdesk_protocol::message::{
     ChatMsg, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
     DirRequest, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel,
     FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_PORT_FORWARD_CHUNK,
-    PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen,
-    PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk,
-    decode_image_payload, decode_msg, decode_port_forward_data, encode_file_chunk,
-    encode_image_payload, encode_msg, encode_port_forward_data, encode_video_payload,
+    PermissionInfoMsg, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
+    PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
+    decode_file_chunk, decode_image_payload, decode_msg, decode_port_forward_data,
+    encode_file_chunk, encode_image_payload, encode_msg, encode_port_forward_data,
+    encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -66,6 +67,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
 /// 隐私屏状态监视线程的轮询间隔。
 const PRIVACY_POLL: Duration = Duration::from_millis(200);
+/// 会话权限变更监视线程的轮询间隔（参照 RustDesk 的 PermissionInfo 实时下发）。
+const PERMISSION_POLL: Duration = Duration::from_millis(100);
 /// 画面无变化时的最小休眠切片。
 const IDLE_SLICE: Duration = Duration::from_millis(20);
 /// 下载时单块最大字节数（与协议文件块上限一致）。
@@ -898,6 +901,19 @@ pub fn handle_connection(
                 }
             })
             .map_err(|e| log::warn!("启动被控端聊天线程失败: {e}"))
+            .ok()
+    };
+    // 会话权限变更监视线程：被控端本机切换任意权限开关后立即向主控端推送完整权限快照
+    let permission_thread: Option<thread::JoinHandle<()>> = {
+        let writer = Arc::clone(&writer);
+        let stop = Arc::clone(&stop);
+        let permissions = Arc::clone(&permissions_handle);
+        thread::Builder::new()
+            .name("restdesk-host-permission".to_string())
+            .spawn(move || {
+                permission_monitor_loop(&permissions, &writer, &stop);
+            })
+            .map_err(|e| log::warn!("启动被控端权限监视线程失败: {e}"))
             .ok()
     };
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -1892,6 +1908,9 @@ pub fn handle_connection(
     if let Some(h) = display_list_thread {
         let _ = h.join();
     }
+    if let Some(h) = permission_thread {
+        let _ = h.join();
+    }
     state.stop_voice_call();
     state.set_chat_sender(None);
     state.set_switch_back_sender(None);
@@ -2118,6 +2137,43 @@ fn download_worker(
 }
 
 /// 隐私屏监视线程：轮询遮罩状态，本机按 Ctrl+P 解除后同步给主控端。
+/// 监视会话权限变化并实时推送给主控端（参照 RustDesk：被控端收回权限后主控端立即生效）。
+fn permission_monitor_loop(
+    permissions: &Arc<RwLock<Permissions>>,
+    writer: &Mutex<Conn>,
+    stop: &AtomicBool,
+) {
+    let mut last = *permissions.read().unwrap_or_else(|e| e.into_inner());
+    while !stop.load(Ordering::Relaxed) {
+        sleep_interruptible(PERMISSION_POLL, stop);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let current = *permissions.read().unwrap_or_else(|e| e.into_inner());
+        if current == last {
+            continue;
+        }
+        let Ok(payload) = encode_msg(&PermissionInfoMsg {
+            permissions: current,
+        }) else {
+            continue;
+        };
+        if write_locked(writer, FrameKind::PermissionInfo, &payload).is_err() {
+            log::debug!("发送权限变更失败（连接已断开）");
+            break;
+        }
+        log::info!(
+            "已向主控端推送权限变更：录制={} 音频={} 剪贴板={} 文件={} 键鼠={}",
+            current.recording,
+            current.audio,
+            current.clipboard,
+            current.file_transfer,
+            current.keyboard_mouse
+        );
+        last = current;
+    }
+}
+
 fn privacy_monitor_loop(
     privacy: &Mutex<Box<dyn PrivacyShield>>,
     writer: &Mutex<Conn>,

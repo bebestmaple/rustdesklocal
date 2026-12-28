@@ -2823,6 +2823,69 @@ fn 会话录制将远端画面写入_mjpeg_avi_并在停止时收尾() {
 }
 
 #[test]
+fn 被控端实时收回录制权限时主控端立即停止录制并更新权限快照() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880031");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880031", "录制主控端")).unwrap();
+    assert!(session.permissions().recording);
+    let tmp = TempDir::new("recording-revoke");
+    let dir = tmp.path().join("rec");
+    session.start_recording_in(&dir).unwrap();
+    assert!(session.is_recording());
+    // 至少收到两帧再收回权限，确保录制线程已实际收到画面
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut frames = 0;
+    while frames < 2 && Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Frame(_)) => frames += 1,
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(frames >= 2, "录制期间应收到画面帧，实际 {frames}");
+
+    // 被控端在会话进行中关闭“会话录制”权限
+    assert!(state.set_active_permission(PermissionKind::Recording, false));
+    let revoked = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |ev| matches!(ev, ClientEvent::PermissionsChanged(p) if !p.recording),
+    );
+    assert!(revoked.is_some(), "主控端应实时收到权限变更推送");
+    assert!(!session.permissions().recording);
+    assert!(
+        !session.is_recording(),
+        "被控端收回录制权限后主控端应立即停止录制"
+    );
+    // 权限收回后不可再开启录制
+    assert!(
+        session
+            .start_recording_in(&dir)
+            .unwrap_err()
+            .contains("未授予")
+    );
+
+    // 重新授予权限后应再次推送权限快照，并允许重新开始录制
+    assert!(state.set_active_permission(PermissionKind::Recording, true));
+    let restored = wait_for(
+        &session,
+        Duration::from_secs(4),
+        |ev| matches!(ev, ClientEvent::PermissionsChanged(p) if p.recording),
+    );
+    assert!(restored.is_some(), "重新授予权限后应收到权限变更推送");
+    assert!(session.permissions().recording);
+    session.start_recording_in(&dir).unwrap();
+    assert!(session.is_recording());
+    session.stop_recording().unwrap();
+
+    session.close();
+    wait_until(Duration::from_secs(4), || !state.is_busy());
+    host.stop();
+}
+
+#[test]
 fn 断开会话时自动收尾正在进行的录像() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880014");

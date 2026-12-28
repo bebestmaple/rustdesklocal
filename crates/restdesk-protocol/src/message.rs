@@ -133,6 +133,16 @@ pub struct Permissions {
     pub camera: bool,
 }
 
+/// 会话期间被控端实时下发的权限快照（参照 RustDesk 的 `PermissionInfo`）。
+///
+/// 被控端切换任意权限开关后主动推送，主控端据此立即更新界面状态并收回已失效的能力
+/// （例如回收录制权限时立即停止正在进行的本地录制）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionInfoMsg {
+    /// 当前生效的完整权限集合
+    pub permissions: Permissions,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1149,8 +1159,7 @@ pub fn encode_file_chunk(id: u32, data: &[u8]) -> Vec<u8> {
     let mut wire = data.to_vec();
     if !data.is_empty() {
         use std::io::Write;
-        let mut encoder =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         if encoder.write_all(data).is_ok()
             && let Ok(compressed) = encoder.finish()
             && compressed.len() < data.len()

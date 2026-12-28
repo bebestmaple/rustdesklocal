@@ -755,8 +755,7 @@ fn 文件块负载编解码() {
     // 压缩数据超长（解压后超过 128 KiB）必须拒绝（解压炸弹防护）
     use std::io::Write;
     let over = vec![0u8; MAX_FILE_CHUNK_DATA + 1];
-    let mut encoder =
-        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(&over).unwrap();
     let compressed = encoder.finish().unwrap();
     let mut bomb = vec![0, 0, 0, 1, FILE_CHUNK_FLAG_COMPRESSED];
@@ -1307,4 +1306,31 @@ fn 远端光标位置与形状报文采用protobuf并校验合法性() {
     );
     assert_eq!(crate::FrameKind::CursorPosition.as_u8(), 42);
     assert_eq!(crate::FrameKind::CursorData.as_u8(), 43);
+}
+
+#[test]
+fn 权限实时推送消息_protobuf_往返与缺省语义() {
+    use crate::message::{PermissionInfoMsg, Permissions};
+
+    let mut permissions = Permissions::all();
+    permissions.recording = false;
+    permissions.audio = false;
+    permissions.clipboard = false;
+    let msg = PermissionInfoMsg { permissions };
+    let encoded = encode_msg(&msg).unwrap();
+    let decoded: PermissionInfoMsg = decode_msg(&encoded).unwrap();
+    assert_eq!(decoded, msg);
+    assert!(!decoded.permissions.recording);
+    assert!(!decoded.permissions.audio);
+    assert!(!decoded.permissions.clipboard);
+    assert!(decoded.permissions.keyboard_mouse);
+
+    // 旧端或异常端省略 permissions 字段时按全部允许处理，与 Permissions 默认语义一致
+    let decoded: PermissionInfoMsg = decode_msg(&[]).unwrap();
+    assert_eq!(decoded.permissions, Permissions::all());
+    assert_eq!(
+        crate::FrameKind::from_u8(46),
+        Some(crate::FrameKind::PermissionInfo)
+    );
+    assert_eq!(crate::FrameKind::PermissionInfo.as_u8(), 46);
 }
