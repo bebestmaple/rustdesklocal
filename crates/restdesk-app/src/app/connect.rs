@@ -257,6 +257,8 @@ impl RustDeskLocalApp {
                 opts.trust_tokens = trust_tokens;
                 opts.remember_device = remember_device;
                 opts.pinned_host_identities = pinned_host_identities;
+                // 桌面端默认启用硬件 H.264/H.265 协商；被控端不支持编码时自动回退 JPEG
+                opts.hardware_video = true;
                 opts.conn_type = if view_camera {
                     restdesk_protocol::ConnType::ViewCamera
                 } else if file_transfer {

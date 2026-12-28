@@ -249,6 +249,8 @@ struct AuthRequestWire {
     conn_type: i32,
     #[prost(string, tag = "12")]
     client_ephemeral_pub: String,
+    #[prost(int32, repeated, tag = "13")]
+    video_codecs: Vec<i32>,
 }
 
 impl WireMessage for AuthRequest {
@@ -266,6 +268,11 @@ impl WireMessage for AuthRequest {
             switch_uuid: self.switch_uuid.clone(),
             conn_type: self.conn_type.into(),
             client_ephemeral_pub: self.client_ephemeral_pub.clone(),
+            video_codecs: self
+                .video_codecs
+                .iter()
+                .map(|c| i32::from(c.code()))
+                .collect(),
         })
     }
 
@@ -284,6 +291,12 @@ impl WireMessage for AuthRequest {
             switch_uuid: wire.switch_uuid,
             conn_type: enum_from_i32(wire.conn_type, "conn_type")?,
             client_ephemeral_pub: wire.client_ephemeral_pub,
+            video_codecs: wire
+                .video_codecs
+                .into_iter()
+                .filter_map(|c| u8::try_from(c).ok())
+                .filter_map(crate::message::VideoCodecKind::from_code_opt)
+                .collect(),
         })
     }
 }
@@ -472,6 +485,8 @@ struct AuthResultWire {
     trust_grant: Option<TrustGrantWire>,
     #[prost(string, tag = "7")]
     host_signature: String,
+    #[prost(int32, tag = "8")]
+    video_codec: i32,
 }
 
 impl WireMessage for AuthResult {
@@ -484,6 +499,7 @@ impl WireMessage for AuthResult {
             permissions: Some(PermissionsWire::from_permissions(&self.permissions)),
             trust_grant: self.trust_grant.as_ref().map(TrustGrant::to_wire),
             host_signature: self.host_signature.clone(),
+            video_codec: i32::from(self.video_codec.code()),
         })
     }
 
@@ -500,6 +516,10 @@ impl WireMessage for AuthResult {
                 .unwrap_or_default(),
             trust_grant: wire.trust_grant.map(TrustGrant::from_wire),
             host_signature: wire.host_signature,
+            video_codec: u8::try_from(wire.video_codec)
+                .ok()
+                .and_then(crate::message::VideoCodecKind::from_code_opt)
+                .unwrap_or(crate::message::VideoCodecKind::Jpeg),
         })
     }
 }

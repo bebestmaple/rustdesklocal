@@ -15,7 +15,7 @@ use restdesk_client::{ClientEvent, ClientSession, ConnectOptions};
 use restdesk_host::{HostBackend, HostConfig, HostService, SystemBackend};
 use restdesk_protocol::OwnedVideoFrame;
 
-use crate::session::manager::decode_jpeg_frame;
+use crate::session::manager::decode_frame;
 
 /// 自检使用的被控端设备码。
 pub const SELFTEST_DEVICE_ID: &str = "900000001";
@@ -30,11 +30,15 @@ pub struct SelfTestReport {
     pub encrypted: bool,
     /// 被控端上报的显示器数量
     pub display_count: usize,
+    /// 握手协商后的视频编码（JPEG / H.264 / H.265）
+    pub negotiated_codec: String,
     /// 自检期间收到的画面帧数
     pub frames_received: usize,
+    /// 其中经硬件解码得到 RGB 的帧数
+    pub hardware_frames: usize,
     /// 已保存为证据文件的帧数
     pub frames_saved: usize,
-    /// 收到的 JPEG 总字节数
+    /// 收到的压缩视频负载总字节数
     pub total_bytes: u64,
     /// 解码成功 / 失败的帧数
     pub decoded_ok: usize,
@@ -62,16 +66,20 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
     let port = host.local_addr().port();
     // Windows 上不能连接 0.0.0.0，使用回环地址连接
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut session = ClientSession::connect(ConnectOptions::new(
-        addr,
-        password,
-        "RustDeskLocal 自检主控端",
-    ))
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, password, "RustDeskLocal 自检主控端").with_hardware_video(true),
+    )
     .map_err(|e| format!("连接本机被控端失败: {e}"))?;
 
     let info = session.info().clone();
     let encrypted = session.is_encrypted();
     let display_count = info.displays.len();
+    let negotiated_codec = match session.video_codec() {
+        restdesk_protocol::VideoCodecKind::Jpeg => "JPEG",
+        restdesk_protocol::VideoCodecKind::H264 => "H.264 硬件",
+        restdesk_protocol::VideoCodecKind::Hevc => "H.265 硬件",
+    }
+    .to_string();
     let started = Instant::now();
 
     // 等待屏幕帧：画面静止时被控端不会重新推送，因此“收到若干帧”或“等待超时”都视为正常结束
@@ -130,12 +138,16 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
 
     // 解码校验 + 保存前几帧作为证据
     let mut total_bytes = 0u64;
+    let mut hardware_frames = 0usize;
     let mut decoded_ok = 0usize;
     let mut decode_failed = 0usize;
     let mut frames_saved = 0usize;
     for (i, frame) in frames.iter().enumerate() {
-        total_bytes += frame.jpeg.len() as u64;
-        match decode_jpeg_frame(frame) {
+        total_bytes += frame.payload_len() as u64;
+        if frame.rgb.is_some() {
+            hardware_frames += 1;
+        }
+        match decode_frame(frame) {
             Ok(decoded) => {
                 decoded_ok += 1;
                 if decoded.width != frame.width as u32 || decoded.height != frame.height as u32 {
@@ -156,7 +168,15 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
         }
         if i < 3 {
             let path = out_dir.join(format!("selftest-frame-{:02}.jpg", i + 1));
-            match fs::write(&path, &frame.jpeg) {
+            let jpeg = if let Some(jpeg) = frame.jpeg() {
+                jpeg.to_vec()
+            } else if let Some(rgb) = &frame.rgb {
+                crate::session::manager::encode_rgb_as_jpeg(rgb, frame.width, frame.height)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            match fs::write(&path, &jpeg) {
                 Ok(()) => frames_saved += 1,
                 Err(e) => log::warn!("保存证据帧 {} 失败: {e}", path.display()),
             }
@@ -178,7 +198,9 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
         screen_height: info.screen_height,
         encrypted,
         display_count,
+        negotiated_codec,
         frames_received: frames.len(),
+        hardware_frames,
         frames_saved,
         total_bytes,
         decoded_ok,

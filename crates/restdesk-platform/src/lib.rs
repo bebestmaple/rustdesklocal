@@ -22,6 +22,7 @@ pub mod keymap;
 pub mod privacy;
 pub mod screen;
 pub mod system;
+pub mod video_codec;
 pub mod virtual_display;
 
 #[cfg(windows)]
@@ -36,6 +37,13 @@ mod windows_cursor;
 mod windows_dxgi;
 #[cfg(windows)]
 mod windows_mag;
+#[cfg(windows)]
+mod windows_video;
+
+pub use video_codec::{
+    DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder, create_hardware_decoder,
+    create_hardware_encoder, supported_hardware_decode_codecs, supported_hardware_encode_codecs,
+};
 
 use std::fmt;
 

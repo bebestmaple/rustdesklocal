@@ -585,13 +585,30 @@ impl RecorderSwitch {
 
     /// 向后台线程投递一帧（未录制时直接忽略；不阻塞视频线程）。
     pub fn write_frame(&self, frame: &OwnedVideoFrame, display_idx: u32) {
-        self.write_frame_data(
-            frame.ts_ms,
-            frame.width,
-            frame.height,
-            display_idx,
-            &frame.jpeg,
-        );
+        if let Some(jpeg) = frame.jpeg() {
+            self.write_frame_data(frame.ts_ms, frame.width, frame.height, display_idx, jpeg);
+            return;
+        }
+        // 硬件编码帧（H.264/H.265）没有现成 JPEG：仅在录制开启时把主控端解码出的 RGB 转成 JPEG
+        let Some(rgb) = &frame.rgb else {
+            return;
+        };
+        if !self.is_recording() {
+            return;
+        }
+        let width = frame.width;
+        let height = frame.height;
+        if width == 0 || height == 0 || rgb.len() != usize::from(width) * usize::from(height) * 3 {
+            log::warn!("录像帧 RGB 数据尺寸不匹配，已跳过");
+            return;
+        }
+        let mut jpeg = Vec::new();
+        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
+        if let Err(e) = encoder.encode(rgb, width, height, jpeg_encoder::ColorType::Rgb) {
+            log::warn!("录像帧 JPEG 转码失败: {e}");
+            return;
+        }
+        self.write_frame_data(frame.ts_ms, width, height, display_idx, &jpeg);
     }
 
     /// 向后台线程投递一帧原始 JPEG 数据（被控端推流线程直接写入编码结果时使用）。

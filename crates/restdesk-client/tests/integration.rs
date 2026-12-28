@@ -189,8 +189,9 @@ fn 正确密码连接并完成完整会话流程() {
     assert!(frames.len() >= 2, "应收至少 2 帧，实际 {}", frames.len());
     assert_eq!(frames[0].width, 320);
     assert_eq!(frames[0].height, 240);
-    assert_eq!(&frames[0].jpeg[..2], &[0xFF, 0xD8], "视频帧应为 JPEG");
-    assert_eq!(&frames[0].jpeg[frames[0].jpeg.len() - 2..], &[0xFF, 0xD9]);
+    let jpeg = frames[0].jpeg().expect("视频帧应为 JPEG");
+    assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+    assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
     assert!(frames[1].seq > frames[0].seq, "帧序号应递增");
 
     // ---- 被控端状态：忙碌、客户端名称、采集源创建一次 ----
@@ -453,6 +454,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         switch_uuid: String::new(),
         conn_type: restdesk_protocol::ConnType::Desktop,
         client_ephemeral_pub: client_ephemeral.public_hex(),
+        video_codecs: Vec::new(),
     };
     conn.write_frame(FrameKind::Auth, &encode_msg(&req).unwrap())
         .unwrap();
@@ -497,7 +499,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
     let frame = restdesk_protocol::decode_video_payload(&payload).unwrap();
     assert_eq!(frame.width, 64);
     assert_eq!(frame.height, 48);
-    assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
+    assert_eq!(&frame.data[..2], &[0xFF, 0xD8]);
 
     // 发 Bye 正常结束
     let bye = restdesk_protocol::ByeMsg {
@@ -3224,8 +3226,10 @@ fn 查看摄像头会话仅授予摄像头权限并可切换摄像头() {
         _ => panic!("应收到摄像头画面"),
     };
     assert_eq!((frame.width, frame.height), (160, 120));
-    assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
-    assert_eq!(&frame.jpeg[frame.jpeg.len() - 2..], &[0xFF, 0xD9]);
+    assert_eq!(frame.codec, restdesk_protocol::VideoCodecKind::Jpeg);
+    let frame_jpeg = frame.jpeg().expect("视频帧应为 JPEG");
+    assert_eq!(&frame_jpeg[..2], &[0xFF, 0xD8]);
+    assert_eq!(&frame_jpeg[frame_jpeg.len() - 2..], &[0xFF, 0xD9]);
 
     // 主控端侧拒绝发送输入，被控端也不产生输入事件
     let input_err = session
@@ -3731,4 +3735,84 @@ fn 被控端长期身份可持久化且主控端按设备码固定指纹() {
     assert_ne!(session.host_identity_pub(), host_pub);
     session.close();
     svc.stop();
+}
+
+#[test]
+fn 硬件视频编解码协商成功后主控端收到经硬件解码的rgb帧() {
+    use restdesk_platform::{
+        VideoCodec, supported_hardware_decode_codecs, supported_hardware_encode_codecs,
+    };
+    let dec = supported_hardware_decode_codecs();
+    let enc = supported_hardware_encode_codecs();
+    let expected_platform = [VideoCodec::H264, VideoCodec::Hevc]
+        .into_iter()
+        .find(|c| dec.contains(c) && enc.contains(c));
+    let expected = match expected_platform {
+        Some(VideoCodec::H264) => restdesk_protocol::VideoCodecKind::H264,
+        Some(VideoCodec::Hevc) => restdesk_protocol::VideoCodecKind::Hevc,
+        _ => {
+            // 无硬件编码/解码能力时，主控端即使请求硬件也必须安全回退 JPEG
+            let backend = TestBackend::new(64, 48);
+            let (mut host, _state, addr) = start_test_host(&backend, "880012");
+            let mut session = ClientSession::connect(
+                ConnectOptions::new(addr, "880012", "回退主控端").with_hardware_video(true),
+            )
+            .unwrap();
+            assert_eq!(
+                session.video_codec(),
+                restdesk_protocol::VideoCodecKind::Jpeg
+            );
+            let frame = wait_for(&session, Duration::from_secs(5), |ev| {
+                matches!(ev, ClientEvent::Frame(_))
+            });
+            match frame {
+                Some(ClientEvent::Frame(frame)) => {
+                    assert_eq!(frame.codec, restdesk_protocol::VideoCodecKind::Jpeg);
+                    assert!(frame.jpeg().is_some());
+                    assert!(frame.rgb.is_none());
+                }
+                _ => panic!("回退 JPEG 后应收到画面"),
+            }
+            session.close();
+            host.stop();
+            return;
+        }
+    };
+
+    let backend = TestBackend::new(320, 240);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "硬件主控端").with_hardware_video(true),
+    )
+    .expect("硬件协商连接应成功");
+    assert_eq!(
+        session.video_codec(),
+        expected,
+        "双方共有硬件格式时应协商为硬件编码"
+    );
+
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(8),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == expected && frame.rgb.is_some()),
+    );
+    let Some(ClientEvent::Frame(frame)) = frame else {
+        panic!(
+            "应收到由硬件解码后的 RGB 画面，协商编码={:?}，已收帧统计={}",
+            session.video_codec(),
+            state
+                .active()
+                .map_or(0, |a| a.frames.load(Ordering::Relaxed))
+        );
+    };
+    assert_eq!(frame.codec, expected);
+    assert_eq!((frame.width, frame.height), (320, 240));
+    assert!(frame.jpeg().is_none());
+    let rgb = frame.rgb.expect("硬件编码帧应带主控端解码出的 RGB");
+    assert_eq!(rgb.len(), 320 * 240 * 3);
+    assert!(frame.data.len() > 4, "原始压缩码流应非空");
+    // 颜色不应全黑/全白（测试源是渐变色合成画面）
+    assert!(rgb.iter().any(|&v| v > 30 && v < 230));
+    session.close();
+    host.stop();
 }

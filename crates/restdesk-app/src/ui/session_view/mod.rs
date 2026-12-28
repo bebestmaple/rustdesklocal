@@ -1249,7 +1249,7 @@ impl SessionView {
         loop {
             match self.session.events().try_recv() {
                 Ok(ClientEvent::Frame(frame)) => {
-                    self.stats.on_frame(frame.jpeg.len() as u64);
+                    self.stats.on_frame(frame.payload_len() as u64);
                     self.pipeline.submit(frame);
                 }
                 Ok(ClientEvent::Chat(text)) => {

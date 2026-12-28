@@ -303,6 +303,8 @@ pub struct AuthRequest {
     pub conn_type: ConnType,
     /// 主控端本次连接临时生成的 X25519 公钥（十六进制，前向保密）
     pub client_ephemeral_pub: String,
+    /// 主控端支持的硬件视频编码格式（按偏好排序；JPEG 始终作为回退，无需列出）
+    pub video_codecs: Vec<VideoCodecKind>,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
@@ -484,6 +486,8 @@ pub struct AuthResult {
     pub trust_grant: Option<TrustGrant>,
     /// 被控端长期身份对握手 transcript 的 Ed25519 签名（十六进制，64 字节）
     pub host_signature: String,
+    /// 本次会话协商使用的视频编码格式（JPEG 表示回退软件编码）
+    pub video_codec: VideoCodecKind,
 }
 
 impl AuthResult {
@@ -507,12 +511,19 @@ impl AuthResult {
             permissions,
             trust_grant: None,
             host_signature: String::new(),
+            video_codec: VideoCodecKind::Jpeg,
         }
     }
 
     /// 附带被控端握手签名。
     pub fn with_host_signature(mut self, signature: impl Into<String>) -> Self {
         self.host_signature = signature.into();
+        self
+    }
+
+    /// 附带协商确定的视频编码格式。
+    pub fn with_video_codec(mut self, codec: VideoCodecKind) -> Self {
+        self.video_codec = codec;
         self
     }
 
@@ -532,7 +543,43 @@ impl AuthResult {
             permissions: Permissions::all(),
             trust_grant: None,
             host_signature: String::new(),
+            video_codec: VideoCodecKind::Jpeg,
         }
+    }
+}
+
+/// 视频帧编码格式（与 RustDesk 类似：优先硬件 H.264/H.265，不可用时回退 JPEG）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum VideoCodecKind {
+    /// 软件 JPEG（兼容回退路径）
+    #[default]
+    Jpeg = 0,
+    /// H.264（Windows Media Foundation 硬件编解码）
+    H264 = 1,
+    /// H.265 / HEVC（Windows Media Foundation 硬件编解码）
+    Hevc = 2,
+}
+
+impl VideoCodecKind {
+    /// 转为协议中传递的编码编号。
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// 从编码编号解析，未知值返回错误。
+    pub fn from_code(code: u8) -> Result<Self, ProtocolError> {
+        match code {
+            0 => Ok(Self::Jpeg),
+            1 => Ok(Self::H264),
+            2 => Ok(Self::Hevc),
+            _ => Err(ProtocolError::InvalidVideoPayload),
+        }
+    }
+
+    /// 从编码编号解析，未知值返回 None（用于握手能力列表的向前兼容）。
+    pub fn from_code_opt(code: u8) -> Option<Self> {
+        Self::from_code(code).ok()
     }
 }
 
@@ -649,8 +696,8 @@ pub fn decode_image_payload(payload: &[u8]) -> Result<ImagePayloadData<'_>, Prot
 }
 
 /// 视频帧二进制负载头长度：
-/// `seq(4) + ts_ms(4) + width(2) + height(2)`。
-pub const VIDEO_HEADER_LEN: usize = 12;
+/// `seq(4) + ts_ms(4) + width(2) + height(2) + codec(1)`。
+pub const VIDEO_HEADER_LEN: usize = 13;
 
 /// 视频帧负载的只读视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,8 +708,10 @@ pub struct VideoFrameData<'a> {
     pub ts_ms: u32,
     pub width: u16,
     pub height: u16,
-    /// JPEG 压缩数据
-    pub jpeg: &'a [u8],
+    /// 本帧压缩数据采用的编码格式
+    pub codec: VideoCodecKind,
+    /// 压缩视频数据（JPEG 字节流或 H.264/H.265 Annex B 码流）
+    pub data: &'a [u8],
 }
 
 impl<'a> VideoFrameData<'a> {
@@ -673,7 +722,9 @@ impl<'a> VideoFrameData<'a> {
             ts_ms: self.ts_ms,
             width: self.width,
             height: self.height,
-            jpeg: self.jpeg.to_vec(),
+            codec: self.codec,
+            data: self.data.to_vec(),
+            rgb: None,
         }
     }
 }
@@ -685,32 +736,62 @@ pub struct OwnedVideoFrame {
     pub ts_ms: u32,
     pub width: u16,
     pub height: u16,
-    pub jpeg: Vec<u8>,
+    /// 原始压缩编码格式
+    pub codec: VideoCodecKind,
+    /// 原始压缩负载（JPEG 或 H.264/H.265 码流）
+    pub data: Vec<u8>,
+    /// 主控端硬件解码后的 RGB 像素（仅 H.264/H.265 帧由主控端回填）
+    pub rgb: Option<Vec<u8>>,
+}
+
+impl OwnedVideoFrame {
+    /// 若为 JPEG 帧则返回 JPEG 字节流。
+    pub fn jpeg(&self) -> Option<&[u8]> {
+        (self.codec == VideoCodecKind::Jpeg).then_some(self.data.as_slice())
+    }
+
+    /// 帧负载字节数（优先使用压缩数据大小，回退到解码后 RGB 大小）。
+    pub fn payload_len(&self) -> usize {
+        if self.data.is_empty() {
+            self.rgb.as_ref().map_or(0, Vec::len)
+        } else {
+            self.data.len()
+        }
+    }
 }
 
 /// 编码视频帧负载：
-/// `seq(4,BE) + ts_ms(4,BE) + width(2,BE) + height(2,BE) + jpeg`。
-pub fn encode_video_payload(seq: u32, ts_ms: u32, width: u16, height: u16, jpeg: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(VIDEO_HEADER_LEN + jpeg.len());
+/// `seq(4,BE) + ts_ms(4,BE) + width(2,BE) + height(2,BE) + codec(1) + data`。
+pub fn encode_video_payload(
+    codec: VideoCodecKind,
+    seq: u32,
+    ts_ms: u32,
+    width: u16,
+    height: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VIDEO_HEADER_LEN + data.len());
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&ts_ms.to_be_bytes());
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
-    out.extend_from_slice(jpeg);
+    out.push(codec.code());
+    out.extend_from_slice(data);
     out
 }
 
 /// 解析视频帧负载。
 pub fn decode_video_payload(payload: &[u8]) -> Result<VideoFrameData<'_>, ProtocolError> {
-    if payload.len() < VIDEO_HEADER_LEN {
+    if payload.len() <= VIDEO_HEADER_LEN {
         return Err(ProtocolError::InvalidVideoPayload);
     }
     let seq = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let ts_ms = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let width = u16::from_be_bytes([payload[8], payload[9]]);
     let height = u16::from_be_bytes([payload[10], payload[11]]);
-    let jpeg = &payload[VIDEO_HEADER_LEN..];
-    if width == 0 || height == 0 || jpeg.is_empty() {
+    let codec = VideoCodecKind::from_code(payload[12])?;
+    let data = &payload[VIDEO_HEADER_LEN..];
+    if width == 0 || height == 0 || data.is_empty() {
         return Err(ProtocolError::InvalidVideoPayload);
     }
     Ok(VideoFrameData {
@@ -718,7 +799,8 @@ pub fn decode_video_payload(payload: &[u8]) -> Result<VideoFrameData<'_>, Protoc
         ts_ms,
         width,
         height,
-        jpeg,
+        codec,
+        data,
     })
 }
 

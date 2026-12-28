@@ -1,4 +1,4 @@
-//! 远程会话的帧解码管线：UI 线程投递 JPEG 帧 -> 后台线程解码为 egui 图像 -> 写入“最新帧槽”。
+//! 远程会话的帧解码管线：UI 线程投递视频帧 -> 后台线程还原为 egui 图像 -> 写入“最新帧槽”。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -21,7 +21,10 @@ pub struct DecodedFrame {
 
 /// 把一帧原始 JPEG 解码为 [`DecodedFrame`]。
 pub fn decode_jpeg_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String> {
-    let img = image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg)
+    let jpeg = frame
+        .jpeg()
+        .ok_or_else(|| format!("帧编码为 {:?}，不是 JPEG", frame.codec))?;
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
         .map_err(|e| format!("JPEG 解码失败: {e}"))?;
     let rgb = img.to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
@@ -31,6 +34,49 @@ pub fn decode_jpeg_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String
         height: h as u32,
         image,
     })
+}
+
+/// 把一帧视频还原为 [`DecodedFrame`]：JPEG 走软件解码，硬件编码帧直接使用主控端已解码的 RGB。
+pub fn decode_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String> {
+    if let Some(rgb) = &frame.rgb {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if rgb.len() != w * h * 3 {
+            return Err(format!(
+                "RGB 帧长度不匹配：{}x{} 期望 {} 字节，实际 {} 字节",
+                w,
+                h,
+                w * h * 3,
+                rgb.len()
+            ));
+        }
+        return Ok(DecodedFrame {
+            width: frame.width as u32,
+            height: frame.height as u32,
+            image: ColorImage::from_rgb([w, h], rgb),
+        });
+    }
+    decode_jpeg_frame(frame)
+}
+
+/// 把 RGB24 像素编码为 JPEG（硬件编码帧没有现成 JPEG 时，用于截图与录像）。
+pub fn encode_rgb_as_jpeg(rgb: &[u8], width: u16, height: u16) -> Result<Vec<u8>, String> {
+    let expected = usize::from(width) * usize::from(height) * 3;
+    if width == 0 || height == 0 || rgb.len() != expected {
+        return Err(format!(
+            "RGB 帧参数无效：{}x{} 期望 {} 字节，实际 {} 字节",
+            width,
+            height,
+            expected,
+            rgb.len()
+        ));
+    }
+    let mut out = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut out, 80);
+    encoder
+        .encode(rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+    Ok(out)
 }
 
 /// 把远端 JPEG 帧保存为 PNG 文件（截图功能；按需重新解码，不常驻整帧位图）。
@@ -144,9 +190,21 @@ fn decoder_loop(
 ) {
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(frame) => match decode_jpeg_frame(&frame) {
+            Ok(frame) => match decode_frame(&frame) {
                 Ok(decoded) => {
-                    *latest_jpeg.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.jpeg);
+                    // 截图功能统一缓存 JPEG：硬件编码帧（RGB）按需转码，JPEG 帧直接复用
+                    let jpeg = if let Some(jpeg) = frame.jpeg() {
+                        Some(jpeg.to_vec())
+                    } else if let Some(rgb) = &frame.rgb {
+                        encode_rgb_as_jpeg(rgb, frame.width, frame.height)
+                            .map_err(|e| log::debug!("最新帧转 JPEG 失败: {e}"))
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(jpeg) = jpeg {
+                        *latest_jpeg.lock().unwrap_or_else(|e| e.into_inner()) = Some(jpeg);
+                    }
                     *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(decoded);
                     repaint_ctx.request_repaint();
                 }
@@ -177,7 +235,9 @@ mod tests {
             ts_ms: 1,
             width: w,
             height: h,
-            jpeg,
+            codec: restdesk_protocol::VideoCodecKind::Jpeg,
+            data: jpeg,
+            rgb: None,
         }
     }
 
@@ -213,9 +273,12 @@ mod tests {
             ts_ms: 0,
             width: 10,
             height: 10,
-            jpeg: vec![1, 2, 3, 4],
+            codec: restdesk_protocol::VideoCodecKind::Jpeg,
+            data: vec![1, 2, 3, 4],
+            rgb: None,
         };
         assert!(decode_jpeg_frame(&bad).is_err());
+        assert!(decode_frame(&bad).is_err());
     }
 
     #[test]
@@ -260,7 +323,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        save_jpeg_as_png(&frame.jpeg, &path).expect("应保存 PNG 截图");
+        save_jpeg_as_png(frame.jpeg().expect("JPEG 帧"), &path).expect("应保存 PNG 截图");
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
@@ -283,6 +346,47 @@ mod tests {
         let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
         assert_eq!((img.width(), img.height()), (32, 24));
         pipeline.stop();
+    }
+
+    #[test]
+    fn 硬件帧直接使用rgb并可按需生成截图jpeg() {
+        let (w, h) = (16u16, 8u16);
+        let rgb = vec![200u8; usize::from(w) * usize::from(h) * 3];
+        let frame = OwnedVideoFrame {
+            seq: 9,
+            ts_ms: 5,
+            width: w,
+            height: h,
+            codec: restdesk_protocol::VideoCodecKind::H264,
+            data: vec![0, 0, 0, 1, 0x27],
+            rgb: Some(rgb.clone()),
+        };
+        let decoded = decode_frame(&frame).unwrap();
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 8);
+        assert_eq!(decoded.image.pixels().len(), 128);
+        assert!(decode_jpeg_frame(&frame).is_err());
+        let jpeg = encode_rgb_as_jpeg(&rgb, w, h).unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+
+        let ctx = eframe::egui::Context::default();
+        let mut pipeline = FramePipeline::start(ctx);
+        pipeline.submit(frame);
+        let got = wait_take(&pipeline, Duration::from_secs(3)).expect("应解码硬件帧");
+        assert_eq!(got.image.resolution(), [16, 8]);
+        assert!(pipeline.latest_jpeg().is_some(), "硬件帧应生成截图用 JPEG");
+        pipeline.stop();
+
+        let wrong = OwnedVideoFrame {
+            seq: 1,
+            ts_ms: 0,
+            width: 16,
+            height: 8,
+            codec: restdesk_protocol::VideoCodecKind::H264,
+            data: vec![1],
+            rgb: Some(vec![0; 10]),
+        };
+        assert!(decode_frame(&wrong).is_err());
     }
 
     fn wait_take(pipeline: &FramePipeline, timeout: Duration) -> Option<DecodedFrame> {

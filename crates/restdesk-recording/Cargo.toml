@@ -8,4 +8,5 @@ description = "RustDeskLocal 会话录制公共实现：MJPEG AVI 写入器、�
 [dependencies]
 restdesk-protocol.workspace = true
 restdesk-platform.workspace = true
+jpeg-encoder.workspace = true
 log.workspace = true

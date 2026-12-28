@@ -122,6 +122,8 @@ pub enum FrameKind {
     PermissionInfo = 46,
     /// 双向：一次同步剪贴板中同时存在的全部格式（参照 RustDesk 的 MultiClipboards）
     MultiClipboards = 47,
+    /// 客户端 -> 服务端：请求后续视频帧回退到 JPEG（主控端硬件解码失败时发送，空负载）
+    VideoCodecRequest = 48,
 }
 
 impl FrameKind {
@@ -175,6 +177,7 @@ impl FrameKind {
             45 => Some(Self::DisplayList),
             46 => Some(Self::PermissionInfo),
             47 => Some(Self::MultiClipboards),
+            48 => Some(Self::VideoCodecRequest),
             _ => None,
         }
     }
@@ -364,11 +367,12 @@ mod tests {
             FrameKind::DisplayList,
             FrameKind::PermissionInfo,
             FrameKind::MultiClipboards,
+            FrameKind::VideoCodecRequest,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
-        assert_eq!(FrameKind::from_u8(48), None);
+        assert_eq!(FrameKind::from_u8(49), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

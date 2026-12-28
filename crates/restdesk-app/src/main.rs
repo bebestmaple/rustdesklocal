@@ -358,7 +358,11 @@ fn run_selftest_cli(out_dir: &Path) -> ExitCode {
                 report.total_bytes as f64 / 1024.0
             ));
             lines.push(format!(
-                "  JPEG 解码校验: 成功 {} 帧，失败 {} 帧",
+                "  视频编码: 协商为 {}，其中硬件解码帧 {} 帧",
+                report.negotiated_codec, report.hardware_frames
+            ));
+            lines.push(format!(
+                "  帧解码校验: 成功 {} 帧，失败 {} 帧",
                 report.decoded_ok, report.decode_failed
             ));
             lines.push(format!(

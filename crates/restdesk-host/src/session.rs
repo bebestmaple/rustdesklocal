@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
     AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
-    ScreenSource, rgba_to_png,
+    ScreenSource, VideoCodec, VideoEncoder, create_hardware_encoder, rgba_to_png,
+    supported_hardware_encode_codecs,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex, to_hex};
 use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
@@ -42,8 +43,8 @@ use restdesk_protocol::message::{
     PermissionInfoMsg, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
-    decode_file_chunk, decode_image_payload, decode_msg, decode_port_forward_data,
+    SystemActionMsg, TestDelayMsg, VideoCodecKind, VoiceCallRequestMsg, VoiceCallResponseMsg,
+    WireMessage, decode_file_chunk, decode_image_payload, decode_msg, decode_port_forward_data,
     encode_file_chunk, encode_msg, encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
@@ -133,6 +134,8 @@ struct StreamControl {
     fps: AtomicU8,
     quality: AtomicU8,
     scale: AtomicU8,
+    /// 主控端硬件解码失败后置位，推流线程立即永久回退 JPEG
+    force_jpeg: AtomicBool,
 }
 
 impl StreamControl {
@@ -141,6 +144,7 @@ impl StreamControl {
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
             scale: AtomicU8::new(100),
+            force_jpeg: AtomicBool::new(false),
         }
     }
 
@@ -671,6 +675,9 @@ pub fn handle_connection(
         encryption: encrypted,
     });
     let host_signature = to_hex(&host_identity.sign(&transcript));
+    // 与被控端硬件编码能力协商视频编码；双方无共同硬件格式时回退 JPEG（参照 RustDesk HwRamEncoder 回退策略）
+    let negotiated_codec = negotiate_video_codec(&req.video_codecs);
+    let negotiated_kind = video_codec_kind(negotiated_codec);
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
     client_info.set_encrypted(encrypted);
     if write_msg(
@@ -678,7 +685,8 @@ pub fn handle_connection(
         FrameKind::AuthResult,
         &AuthResult::success_with(info, encrypted, client_info.permissions())
             .with_trust_grant(trust_grant)
-            .with_host_signature(host_signature),
+            .with_host_signature(host_signature)
+            .with_video_codec(negotiated_kind),
     )
     .is_err()
     {
@@ -808,6 +816,7 @@ pub fn handle_connection(
                     &privacy,
                     &peer_cursor,
                     view_camera,
+                    negotiated_codec,
                 );
             })
             .map_err(|e| log::warn!("启动被控端推流线程失败: {e}"))
@@ -1382,6 +1391,12 @@ pub fn handle_connection(
                 FrameKind::Quality => {
                     if let Ok(q) = decode_msg::<QualityMsg>(&payload) {
                         ctl.apply(&q);
+                    }
+                }
+                FrameKind::VideoCodecRequest => {
+                    // 主控端硬件解码失败，后续帧统一回退 JPEG（只升不降，避免反复抖动）
+                    if !ctl.force_jpeg.swap(true, Ordering::Relaxed) {
+                        log::warn!("主控端请求回退 JPEG 视频编码");
                     }
                 }
                 FrameKind::Privacy => {
@@ -2758,7 +2773,40 @@ fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &Atom
     }
 }
 
-/// 推流线程主循环（支持显示器切换、缩放与视频 QoS 自适应）。
+/// 把平台视频编码格式映射为协议枚举。
+fn video_codec_kind(codec: VideoCodec) -> VideoCodecKind {
+    match codec {
+        VideoCodec::Jpeg => VideoCodecKind::Jpeg,
+        VideoCodec::H264 => VideoCodecKind::H264,
+        VideoCodec::Hevc => VideoCodecKind::Hevc,
+    }
+}
+
+/// 把协议视频编码格式映射为平台枚举。
+fn platform_video_codec(kind: VideoCodecKind) -> VideoCodec {
+    match kind {
+        VideoCodecKind::Jpeg => VideoCodec::Jpeg,
+        VideoCodecKind::H264 => VideoCodec::H264,
+        VideoCodecKind::Hevc => VideoCodec::Hevc,
+    }
+}
+
+/// 按主控端偏好顺序选择双方都支持的硬件视频编码，无共同格式时回退 JPEG。
+fn negotiate_video_codec(requested: &[VideoCodecKind]) -> VideoCodec {
+    if requested.is_empty() {
+        return VideoCodec::Jpeg;
+    }
+    let supported = supported_hardware_encode_codecs();
+    for kind in requested {
+        let codec = platform_video_codec(*kind);
+        if codec != VideoCodec::Jpeg && supported.contains(&codec) {
+            return codec;
+        }
+    }
+    VideoCodec::Jpeg
+}
+
+/// 推流线程主循环（支持显示器切换、缩放、硬件 H.264/H.265 编码与视频 QoS 自适应）。
 fn stream_loop(
     slot: &Mutex<ScreenSlot>,
     writer: &Mutex<Conn>,
@@ -2772,6 +2820,7 @@ fn stream_loop(
     privacy: &Mutex<Box<dyn PrivacyShield>>,
     peer_cursor: &Mutex<Option<(i32, i32)>>,
     view_camera: bool,
+    negotiated_codec: VideoCodec,
 ) {
     let mut frame = ScreenFrame::default();
     let mut jpeg: Vec<u8> = Vec::with_capacity(512 * 1024);
@@ -2789,8 +2838,19 @@ fn stream_loop(
     let mut qos_bytes: u64 = 0;
     let mut last_qos_tick = Instant::now();
     let mut last_privacy_sync = Instant::now() - Duration::from_millis(200);
+    // 本次协商的硬件编码器：分辨率变化时重建；创建/编码失败时回退 JPEG
+    let mut active_codec = negotiated_codec;
+    let mut hw_encoder: Option<(u16, u16, Box<dyn VideoEncoder>)> = None;
+    let mut force_keyframe = true;
 
     while !stop.load(Ordering::Relaxed) {
+        if ctl.force_jpeg.load(Ordering::Relaxed) && active_codec != VideoCodec::Jpeg {
+            active_codec = VideoCodec::Jpeg;
+            hw_encoder = None;
+            last_hash = None;
+            force_keyframe = true;
+            log::info!("按主控端请求回退 JPEG 视频编码");
+        }
         // 0.1 隐私屏状态同步：本机 Ctrl+P 退出或放大镜降级切换后恢复对应采集源
         // 摄像头会话不涉及隐私屏，跳过采集源重建
         if !view_camera && last_privacy_sync.elapsed() >= Duration::from_millis(200) {
@@ -2905,6 +2965,7 @@ fn stream_loop(
             last_gen = Some(slot_gen);
             last_hash = None;
             last_scale = 0;
+            force_keyframe = true;
         }
 
         // 2. 画面未变化且缩放设置未变：跳过编码与发送（主控端依靠 Ping/Pong 保活）
@@ -2914,40 +2975,122 @@ fn stream_loop(
             continue;
         }
 
-        // 3. 可选缩小后 JPEG 编码
-        let encode_result = if scale < 100 {
+        // 3. 可选缩小，然后按协商结果走硬件 H.264/H.265 或回退软件 JPEG
+        let (scaled_rgb, src_w, src_h) = if scale < 100 {
             match downscale_rgb(&frame.rgb, frame.width, frame.height, scale) {
-                Ok((scaled, w, h)) => {
-                    encode_jpeg(&scaled, w, h, quality, &mut jpeg).map(|()| (w, h))
+                Ok((scaled, w, h)) => (Some(scaled), w as u16, h as u16),
+                Err(e) => {
+                    log::warn!("画面缩放失败: {e}");
+                    sleep_interruptible(Duration::from_millis(100), stop);
+                    continue;
                 }
-                Err(e) => Err(e),
             }
         } else {
-            encode_jpeg(
-                &frame.rgb,
-                frame.width as u16,
-                frame.height as u16,
-                quality,
-                &mut jpeg,
-            )
-            .map(|()| (frame.width as u16, frame.height as u16))
+            (None, frame.width as u16, frame.height as u16)
         };
-        let (enc_w, enc_h) = match encode_result {
-            Ok(dims) => dims,
-            Err(e) => {
-                log::warn!("JPEG 编码失败: {e}");
-                sleep_interruptible(Duration::from_millis(100), stop);
-                continue;
+        let rgb_slice: &[u8] = scaled_rgb.as_deref().unwrap_or(&frame.rgb);
+        let ts_ms = start.elapsed().as_millis() as u32;
+
+        let mut encoded: Option<(u16, u16, VideoCodec, Vec<u8>)> = None;
+        if active_codec != VideoCodec::Jpeg {
+            // 硬件编码器要求偶数宽高，奇数尺寸向下取偶（采集/缩放通常已是偶数）
+            let out_w = (src_w & !1).max(2);
+            let out_h = (src_h & !1).max(2);
+            let need_recreate = hw_encoder
+                .as_ref()
+                .map(|(w, h, _)| *w != out_w || *h != out_h)
+                .unwrap_or(true);
+            if need_recreate {
+                hw_encoder = None;
+                // 与 RustDesk 自适应码率思路一致：按分辨率推算码率，范围 1~20 Mbps
+                let bitrate_kbps = ((u64::from(out_w) * u64::from(out_h) * u64::from(fps)) / 8000)
+                    .clamp(1000, 20_000) as u32;
+                match create_hardware_encoder(
+                    active_codec,
+                    u32::from(out_w),
+                    u32::from(out_h),
+                    fps,
+                    bitrate_kbps,
+                ) {
+                    Ok(enc) => {
+                        log::info!(
+                            "启用{}，分辨率 {}x{}@{}fps，码率 {}kbps",
+                            enc.description(),
+                            out_w,
+                            out_h,
+                            fps,
+                            bitrate_kbps
+                        );
+                        hw_encoder = Some((out_w, out_h, enc));
+                        force_keyframe = true;
+                    }
+                    Err(e) => {
+                        log::warn!("创建硬件视频编码器失败，回退 JPEG: {e}");
+                        active_codec = VideoCodec::Jpeg;
+                    }
+                }
             }
-        };
+            if let Some((w, h, enc)) = hw_encoder.as_mut() {
+                match enc.encode_rgb(
+                    rgb_slice,
+                    u32::from(src_w),
+                    u32::from(src_h),
+                    ts_ms,
+                    force_keyframe,
+                ) {
+                    Ok(data) if data.is_empty() => {
+                        // 部分硬件编码器首帧只完成内部初始化，不产出码流；保持去重状态以便重试同一帧
+                        sleep_interruptible(Duration::from_millis(1000 / u64::from(fps)), stop);
+                        continue;
+                    }
+                    Ok(data) => {
+                        force_keyframe = false;
+                        encoded = Some((*w, *h, active_codec, data));
+                    }
+                    Err(e) => {
+                        log::warn!("硬件视频编码失败，回退 JPEG: {e}");
+                        hw_encoder = None;
+                        active_codec = VideoCodec::Jpeg;
+                    }
+                }
+            }
+        }
+        if encoded.is_none() {
+            match encode_jpeg(rgb_slice, src_w, src_h, quality, &mut jpeg).map(|()| (src_w, src_h))
+            {
+                Ok((w, h)) => encoded = Some((w, h, VideoCodec::Jpeg, jpeg.clone())),
+                Err(e) => {
+                    log::warn!("JPEG 编码失败: {e}");
+                    sleep_interruptible(Duration::from_millis(100), stop);
+                    continue;
+                }
+            }
+        }
+        let (enc_w, enc_h, frame_codec, frame_data) = encoded.expect("编码结果已在上方填充");
 
         // 4. 组装并发送视频帧（开启传入会话自动录制时先写入本机录像，与 RustDesk 一致在发送前落盘）
-        let ts_ms = start.elapsed().as_millis() as u32;
         if let Some(rec) = recorder {
-            rec.write_frame_data(ts_ms, enc_w, enc_h, slot_display, &jpeg);
+            if frame_codec == VideoCodec::Jpeg {
+                rec.write_frame_data(ts_ms, enc_w, enc_h, slot_display, &frame_data);
+            } else if rec.is_recording() {
+                // 硬件编码帧写入 MJPEG AVI 录像前转成 JPEG，仅在录制开启时产生额外编码开销
+                let mut record_jpeg = Vec::new();
+                if let Err(e) = encode_jpeg(rgb_slice, src_w, src_h, 80, &mut record_jpeg) {
+                    log::warn!("传入会话录像 JPEG 转码失败: {e}");
+                } else {
+                    rec.write_frame_data(ts_ms, src_w, src_h, slot_display, &record_jpeg);
+                }
+            }
         }
         seq = seq.wrapping_add(1);
-        let payload = encode_video_payload(seq, ts_ms, enc_w, enc_h, &jpeg);
+        let payload = encode_video_payload(
+            video_codec_kind(frame_codec),
+            seq,
+            ts_ms,
+            enc_w,
+            enc_h,
+            &frame_data,
+        );
         if let Err(e) = write_locked(writer, FrameKind::VideoFrame, &payload) {
             log::info!("推流写入失败（主控端已断开）: {e}");
             stop.store(true, Ordering::Relaxed);
@@ -3566,5 +3709,39 @@ mod tests {
         };
         assert!(r.enabled && r.input_locked);
         assert_eq!(r.message, "ok");
+    }
+
+    #[test]
+    fn 视频编码协商按主控端偏好并回退jpeg() {
+        assert_eq!(negotiate_video_codec(&[]), VideoCodec::Jpeg);
+        assert_eq!(
+            negotiate_video_codec(&[VideoCodecKind::Jpeg]),
+            VideoCodec::Jpeg
+        );
+        let supported = supported_hardware_encode_codecs();
+        for kind in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+            let codec = platform_video_codec(kind);
+            let chosen = negotiate_video_codec(&[kind]);
+            if supported.contains(&codec) {
+                assert_eq!(chosen, codec, "本机支持 {kind:?} 时应协商为该格式");
+                assert_eq!(video_codec_kind(chosen), kind);
+            } else {
+                assert_eq!(
+                    chosen,
+                    VideoCodec::Jpeg,
+                    "本机不支持 {kind:?} 时应回退 JPEG"
+                );
+            }
+        }
+        if supported.contains(&VideoCodec::H264) && supported.contains(&VideoCodec::Hevc) {
+            assert_eq!(
+                negotiate_video_codec(&[VideoCodecKind::Hevc, VideoCodecKind::H264]),
+                VideoCodec::Hevc
+            );
+            assert_eq!(
+                negotiate_video_codec(&[VideoCodecKind::H264, VideoCodecKind::Hevc]),
+                VideoCodec::H264
+            );
+        }
     }
 }

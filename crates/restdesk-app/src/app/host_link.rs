@@ -500,5 +500,6 @@ pub(crate) fn build_switch_connect_options(
     opts.client_device_id = device_id.to_string();
     opts.switch_uuid = req.uuid.clone();
     opts.pinned_host_identities = pinned_host_identities;
+    opts.hardware_video = true;
     Ok(opts)
 }

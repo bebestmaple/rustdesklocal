@@ -2778,6 +2778,7 @@ dependencies = [
 name = "restdesk-recording"
 version = "0.1.0"
 dependencies = [
+ "jpeg-encoder",
  "log",
  "restdesk-platform",
  "restdesk-protocol",

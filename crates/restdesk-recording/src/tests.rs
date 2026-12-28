@@ -17,7 +17,9 @@ fn owned(ts_ms: u32, width: u16, height: u16, jpeg: Vec<u8>) -> OwnedVideoFrame 
         ts_ms,
         width,
         height,
-        jpeg,
+        codec: restdesk_protocol::VideoCodecKind::Jpeg,
+        data: jpeg,
+        rgb: None,
     }
 }
 
@@ -481,4 +483,48 @@ fn 不足一秒的录像在停止时自动删除() {
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "avi"))
         .count();
     assert_eq!(avi_count, 0, "不足 1 秒的录像文件应已删除");
+}
+
+#[test]
+fn 硬件编码帧在录制开启时自动转成jpeg写入录像() {
+    let tmp = TempDir::new("hw-rgb");
+    let switch = RecorderSwitch::new();
+    // 未开启录制时投递硬件帧不应产生任何文件
+    let rgb: Vec<u8> = (0..16 * 8 * 3).map(|i| (i * 7) as u8).collect();
+    let hw_frame = OwnedVideoFrame {
+        seq: 1,
+        ts_ms: 0,
+        width: 16,
+        height: 8,
+        codec: restdesk_protocol::VideoCodecKind::H264,
+        data: vec![0, 0, 0, 1, 0x27],
+        rgb: Some(rgb.clone()),
+    };
+    switch.write_frame(&hw_frame, 0);
+    assert!(!switch.is_recording());
+
+    switch
+        .start(
+            tmp.0.clone(),
+            "123456789".to_string(),
+            RecordingDirection::Outgoing,
+        )
+        .unwrap();
+    switch.write_frame(&hw_frame, 0);
+    let mut second = hw_frame.clone();
+    second.seq = 2;
+    second.ts_ms = 33;
+    switch.write_frame(&second, 0);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    let summary = switch.stop().unwrap();
+    assert_eq!(summary.frames, 2);
+    assert_eq!(summary.files.len(), 1);
+    assert!(summary.errors.is_empty(), "错误: {:?}", summary.errors);
+    let bytes = std::fs::read(&summary.files[0]).unwrap();
+    let has_jpeg_soi = bytes.windows(2).any(|w| w == [0xFF, 0xD8]);
+    let has_jpeg_eoi = bytes.windows(2).any(|w| w == [0xFF, 0xD9]);
+    assert!(
+        has_jpeg_soi && has_jpeg_eoi,
+        "RGB 帧应转码为完整 JPEG 写入 AVI"
+    );
 }

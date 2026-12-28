@@ -181,6 +181,7 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         switch_uuid: "0123456789abcdef0123456789abcdef".into(),
         conn_type: ConnType::Desktop,
         client_ephemeral_pub: "ab".repeat(32),
+        video_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
     };
     let bytes = encode_msg(&req).unwrap();
     assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
@@ -199,8 +200,15 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
     assert_eq!(back.trust_token, "");
     assert!(!back.remember_device);
     assert_eq!(back.conn_type, ConnType::Desktop);
+    assert!(back.video_codecs.is_empty());
+    assert_eq!(
+        decode_msg::<AuthRequest>(&encode_msg(&req).unwrap())
+            .unwrap()
+            .video_codecs,
+        vec![VideoCodecKind::H264, VideoCodecKind::Hevc]
+    );
 
-    // 切换控制端 UUID 与消息校验
+    // 递归包含控制端 UUID 与消息校验
     let uuid = generate_switch_uuid();
     assert!(is_valid_switch_uuid(&uuid));
     assert_eq!(uuid.len(), SWITCH_UUID_LEN);
@@ -274,6 +282,10 @@ fn 认证结果携带受信任设备授权与缺省值() {
             expires_at: 123,
         }));
     let back: AuthResult = decode_msg(&encode_msg(&r).unwrap()).unwrap();
+    assert_eq!(back.video_codec, VideoCodecKind::Jpeg);
+    let r_hw = r.clone().with_video_codec(VideoCodecKind::Hevc);
+    let back_hw: AuthResult = decode_msg(&encode_msg(&r_hw).unwrap()).unwrap();
+    assert_eq!(back_hw.video_codec, VideoCodecKind::Hevc);
     let g = back.trust_grant.unwrap();
     assert_eq!(g.token, "abc");
     assert_eq!(g.expires_at, 123);
@@ -387,23 +399,44 @@ fn 认证失败原因中文说明齐全且枚举往返一致() {
 #[test]
 fn 视频负载往返且头部为大端() {
     let jpeg = vec![0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9];
-    let payload = encode_video_payload(42, 1234, 1920, 1080, &jpeg);
+    let payload = encode_video_payload(VideoCodecKind::Jpeg, 42, 1234, 1920, 1080, &jpeg);
     assert_eq!(payload.len(), VIDEO_HEADER_LEN + jpeg.len());
     assert_eq!(&payload[0..4], &42u32.to_be_bytes());
     assert_eq!(&payload[4..8], &1234u32.to_be_bytes());
     assert_eq!(&payload[8..10], &1920u16.to_be_bytes());
     assert_eq!(&payload[10..12], &1080u16.to_be_bytes());
+    assert_eq!(payload[12], VideoCodecKind::Jpeg.code());
 
     let data = decode_video_payload(&payload).unwrap();
     assert_eq!(data.seq, 42);
     assert_eq!(data.ts_ms, 1234);
     assert_eq!(data.width, 1920);
     assert_eq!(data.height, 1080);
-    assert_eq!(data.jpeg, &jpeg[..]);
+    assert_eq!(data.codec, VideoCodecKind::Jpeg);
+    assert_eq!(data.data, &jpeg[..]);
 
     let owned = data.to_owned_frame();
-    assert_eq!(owned.jpeg, jpeg);
+    assert_eq!(owned.data, jpeg);
+    assert_eq!(owned.jpeg(), Some(jpeg.as_slice()));
+    assert_eq!(owned.codec, VideoCodecKind::Jpeg);
     assert_eq!(owned.seq, 42);
+    assert!(owned.rgb.is_none());
+
+    // 硬件编码帧：协议头携带 codec 字节，负载为 Annex B 码流
+    let annex_b = vec![0, 0, 0, 1, 0x27, 0x64];
+    let hw_payload = encode_video_payload(VideoCodecKind::H264, 7, 88, 640, 480, &annex_b);
+    let hw = decode_video_payload(&hw_payload).unwrap();
+    assert_eq!(hw.codec, VideoCodecKind::H264);
+    assert_eq!(hw.data, &annex_b[..]);
+    assert!(hw.to_owned_frame().jpeg().is_none());
+
+    // 未知编码字节被拒绝
+    let mut bad = payload.clone();
+    bad[12] = 99;
+    assert_eq!(
+        decode_video_payload(&bad),
+        Err(ProtocolError::InvalidVideoPayload)
+    );
 }
 
 #[test]
@@ -412,17 +445,17 @@ fn 视频负载非法输入被拒绝() {
         decode_video_payload(&[0u8; 5]),
         Err(ProtocolError::InvalidVideoPayload)
     );
-    let mut p = encode_video_payload(1, 1, 10, 10, &[]);
+    let mut p = encode_video_payload(VideoCodecKind::Jpeg, 1, 1, 10, 10, &[]);
     assert_eq!(
         decode_video_payload(&p),
         Err(ProtocolError::InvalidVideoPayload)
     );
-    p = encode_video_payload(1, 1, 0, 10, &[1]);
+    p = encode_video_payload(VideoCodecKind::Jpeg, 1, 1, 0, 10, &[1]);
     assert_eq!(
         decode_video_payload(&p),
         Err(ProtocolError::InvalidVideoPayload)
     );
-    p = encode_video_payload(1, 1, 10, 0, &[1]);
+    p = encode_video_payload(VideoCodecKind::Jpeg, 1, 1, 10, 0, &[1]);
     assert_eq!(
         decode_video_payload(&p),
         Err(ProtocolError::InvalidVideoPayload)
