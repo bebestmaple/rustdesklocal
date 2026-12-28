@@ -35,6 +35,14 @@ foreach ($name in @($exeName, "README.md", "LICENSE", "install.ps1", "uninstall.
         Copy-Item -LiteralPath $from -Destination (Join-Path $InstallDir $name) -Force
     }
 }
+$driverSource = Join-Path $source "usbmmidd_v2"
+if (Test-Path -LiteralPath $driverSource) {
+    $driverTarget = Join-Path $InstallDir "usbmmidd_v2"
+    if (Test-Path -LiteralPath $driverTarget) {
+        Remove-Item -LiteralPath $driverTarget -Recurse -Force
+    }
+    Copy-Item -LiteralPath $driverSource -Destination $driverTarget -Recurse -Force
+}
 Set-Content -LiteralPath (Join-Path $InstallDir ".rustdesklocal-offline-install") -Value "offline" -Encoding ascii
 
 $targetExe = Join-Path $InstallDir $exeName

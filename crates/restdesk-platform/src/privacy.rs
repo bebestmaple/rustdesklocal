@@ -79,7 +79,7 @@ pub trait PrivacyShield: Send {
     ///
     /// 被控端在创建遮罩前调用，避免切到放大镜采集前有一帧把遮罩画面推给主控端。
     fn planned_magnifier_capture(&self, mode: PrivacyMode) -> bool {
-        mode == PrivacyMode::Magnifier
+        matches!(mode, PrivacyMode::Magnifier)
     }
 
     /// 当前生效的隐私屏是否依赖放大镜采集（抓屏排除不可用时的兼容降级）。
@@ -94,6 +94,7 @@ pub fn list_privacy_modes() -> Vec<PrivacyMode> {
         PrivacyMode::Auto,
         PrivacyMode::ExcludeFromCapture,
         PrivacyMode::Magnifier,
+        PrivacyMode::VirtualDisplay,
     ]
 }
 
@@ -170,11 +171,46 @@ mod win {
     use crate::privacy::{
         PRIVACY_OVERLAY_CLASS, PRIVACY_OVERLAY_TITLE, PrivacyOptions, PrivacyReport, PrivacyShield,
     };
+    use crate::virtual_display::{VirtualDisplayPrivacySession, virtual_display_privacy_supported};
     use crate::windows::INJECT_EXTRA_INFO;
 
     const TITLE_TEXT: &str = "RustDeskLocal 隐私屏已开启";
     const SUBTITLE_TEXT: &str = "远程会话进行中，本机屏幕已遮蔽；远端关闭隐私屏或断开后自动恢复";
     const LOCK_SUBTITLE_TEXT: &str = "本机键鼠已锁定，按 Ctrl+P 可退出隐私屏；远端控制不受影响";
+
+    /// 隐私屏实际采用的实现路线。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PrivacyRoute {
+        Exclude,
+        Magnifier,
+        Virtual,
+    }
+
+    /// 按能力开关选择自动路线：抓屏排除 -> 放大镜 -> 虚拟显示。
+    pub(super) fn choose_auto_route(
+        exclude_supported: bool,
+        magnifier_supported: bool,
+        virtual_display_supported: bool,
+    ) -> Option<PrivacyRoute> {
+        if exclude_supported {
+            Some(PrivacyRoute::Exclude)
+        } else if magnifier_supported {
+            Some(PrivacyRoute::Magnifier)
+        } else if virtual_display_supported {
+            Some(PrivacyRoute::Virtual)
+        } else {
+            None
+        }
+    }
+
+    /// 自动模式下的首选路线。
+    fn auto_route() -> Option<PrivacyRoute> {
+        choose_auto_route(
+            exclude_from_capture_supported(),
+            magnifier_supported(),
+            virtual_display_privacy_supported(),
+        )
+    }
 
     /// 当前遮罩是否提示“键鼠已锁定”。
     static HINT_LOCK_INPUT: AtomicBool = AtomicBool::new(false);
@@ -650,6 +686,10 @@ mod win {
         last_hwnds: Arc<Mutex<Vec<isize>>>,
         /// 当前遮罩是否依赖放大镜采集（未使用抓屏排除）
         magnifier: bool,
+        /// 虚拟显示隐私屏会话（非空表示当前处于虚拟显示隐私屏模式）
+        virtual_session: Option<VirtualDisplayPrivacySession>,
+        /// 当前开启的是否为虚拟显示隐私屏
+        virtual_display_mode: bool,
     }
 
     impl Default for WindowsPrivacyShield {
@@ -669,6 +709,8 @@ mod win {
                 last_lock_input: false,
                 last_hwnds: Arc::new(Mutex::new(Vec::new())),
                 magnifier: false,
+                virtual_session: None,
+                virtual_display_mode: false,
             }
         }
 
@@ -694,8 +736,57 @@ mod win {
                     list.clear();
                 }
             }
+            if let Some(mut session) = self.virtual_session.take() {
+                session.restore();
+            }
             self.last_lock_input = false;
             self.magnifier = false;
+            self.virtual_display_mode = false;
+        }
+
+        /// 启动本机键鼠锁定钩子；失败时调用方负责回滚。
+        fn start_input_hook(&mut self, hwnds: Arc<Mutex<Vec<isize>>>) -> Result<(), PlatformError> {
+            let (htx, hrx) = mpsc::channel();
+            let active = Arc::clone(&self.active);
+            let lock_active = Arc::clone(&self.lock_active);
+            let hjoin = match thread::Builder::new()
+                .name("restdesk-privacy-input".to_string())
+                .spawn(move || hook_thread(active, lock_active, hwnds, htx))
+            {
+                Ok(j) => j,
+                Err(e) => return Err(PlatformError::Api(format!("创建输入锁定线程失败: {e}"))),
+            };
+            match hrx.recv_timeout(Duration::from_secs(3)) {
+                Ok(Ok(tid)) => {
+                    self.lock_active.store(true, Ordering::SeqCst);
+                    self.hook = Some(ActiveHook { tid, join: hjoin });
+                    Ok(())
+                }
+                Ok(Err(msg)) => {
+                    let _ = hjoin.join();
+                    Err(PlatformError::Api(format!("锁定本机键鼠失败：{msg}")))
+                }
+                Err(_) => Err(PlatformError::Api("锁定本机键鼠超时".into())),
+            }
+        }
+
+        /// 虚拟显示隐私屏：切到虚拟显示器并停用物理显示器，不创建遮罩窗口。
+        fn show_virtual(&mut self, lock_input: bool) -> Result<(), PlatformError> {
+            let session = VirtualDisplayPrivacySession::activate()?;
+            self.active.store(true, Ordering::SeqCst);
+            self.virtual_session = Some(session);
+            self.virtual_display_mode = true;
+            self.magnifier = false;
+            let hwnds: Arc<Mutex<Vec<isize>>> = Arc::new(Mutex::new(Vec::new()));
+            self.last_hwnds = Arc::clone(&hwnds);
+            if lock_input {
+                if let Err(e) = self.start_input_hook(hwnds) {
+                    self.hide();
+                    return Err(e);
+                }
+            }
+            self.last_lock_input = lock_input;
+            Ok(())
         }
 
         fn show(&mut self, lock_input: bool, exclude_capture: bool) -> Result<(), PlatformError> {
@@ -730,36 +821,12 @@ mod win {
             }
             self.active.store(true, Ordering::SeqCst);
             self.magnifier = !exclude_capture;
+            self.virtual_display_mode = false;
             if lock_input {
                 // 安装键鼠钩子；失败则整体回滚，避免“显示已锁定但实际未锁定”
-                let (htx, hrx) = mpsc::channel();
-                let active = Arc::clone(&self.active);
-                let lock_active = Arc::clone(&self.lock_active);
-                let hook_hwnds = Arc::clone(&hwnds);
-                let hjoin = match thread::Builder::new()
-                    .name("restdesk-privacy-input".to_string())
-                    .spawn(move || hook_thread(active, lock_active, hook_hwnds, htx))
-                {
-                    Ok(j) => j,
-                    Err(e) => {
-                        self.hide();
-                        return Err(PlatformError::Api(format!("创建输入锁定线程失败: {e}")));
-                    }
-                };
-                match hrx.recv_timeout(Duration::from_secs(3)) {
-                    Ok(Ok(tid)) => {
-                        self.lock_active.store(true, Ordering::SeqCst);
-                        self.hook = Some(ActiveHook { tid, join: hjoin });
-                    }
-                    Ok(Err(msg)) => {
-                        let _ = hjoin.join();
-                        self.hide();
-                        return Err(PlatformError::Api(format!("锁定本机键鼠失败：{msg}")));
-                    }
-                    Err(_) => {
-                        self.hide();
-                        return Err(PlatformError::Api("锁定本机键鼠超时".into()));
-                    }
+                if let Err(e) = self.start_input_hook(Arc::clone(&hwnds)) {
+                    self.hide();
+                    return Err(e);
                 }
             }
             self.last_lock_input = lock_input;
@@ -811,57 +878,117 @@ mod win {
             // 参照 RustDesk 的实现优先级：
             // - ExcludeFromCapture：强制抓屏排除；
             // - Magnifier：强制放大镜采集并排除遮罩窗口；
-            // - Auto：Win10 2004+ 优先抓屏排除，旧系统或不支持时降级放大镜。
+            // - VirtualDisplay：强制切到虚拟显示器并停用物理显示器；
+            // - Auto：Win10 2004+ 优先抓屏排除，不支持时降级放大镜，再不可用时降级虚拟显示。
             let want_lock = options.lock_input;
-            let planned_magnifier = match options.mode {
-                PrivacyMode::ExcludeFromCapture => false,
-                PrivacyMode::Magnifier => true,
-                PrivacyMode::Auto => !exclude_from_capture_supported(),
+            let requested_route = match options.mode {
+                PrivacyMode::ExcludeFromCapture => PrivacyRoute::Exclude,
+                PrivacyMode::Magnifier => {
+                    if !magnifier_supported() {
+                        return Ok(PrivacyReport {
+                            enabled: false,
+                            input_locked: false,
+                            message: "当前系统不支持放大镜隐私屏".to_string(),
+                        });
+                    }
+                    PrivacyRoute::Magnifier
+                }
+                PrivacyMode::VirtualDisplay => {
+                    if !virtual_display_privacy_supported() {
+                        return Ok(PrivacyReport {
+                            enabled: false,
+                            input_locked: false,
+                            message: "当前系统不支持虚拟显示隐私屏（需要 Windows 10 2004 及以上，且已安装或提供虚拟显示驱动）".to_string(),
+                        });
+                    }
+                    PrivacyRoute::Virtual
+                }
+                PrivacyMode::Auto => match auto_route() {
+                    Some(route) => route,
+                    None => {
+                        return Ok(PrivacyReport {
+                            enabled: false,
+                            input_locked: false,
+                            message: "当前系统不支持隐私屏（抓屏排除、放大镜与虚拟显示均不可用）"
+                                .to_string(),
+                        });
+                    }
+                },
             };
-            if planned_magnifier && !magnifier_supported() {
-                return Ok(PrivacyReport {
-                    enabled: false,
-                    input_locked: false,
-                    message: "当前系统不支持隐私屏（抓屏排除与放大镜采集均不可用）".to_string(),
-                });
-            }
-            let success_message = |lock: bool, magnifier: bool| -> &'static str {
-                match (lock, magnifier) {
-                    (true, true) => {
+            let success_message = |lock: bool, route: PrivacyRoute| -> &'static str {
+                match (lock, route) {
+                    (true, PrivacyRoute::Virtual) => {
+                        "已开启隐私屏（虚拟显示模式）并锁定本机键鼠（按 Ctrl+P 可退出）"
+                    }
+                    (false, PrivacyRoute::Virtual) => "已开启隐私屏（虚拟显示模式）",
+                    (true, PrivacyRoute::Magnifier) => {
                         "已开启隐私屏（放大镜兼容模式）并锁定本机键鼠（按 Ctrl+P 可退出）"
                     }
-                    (true, false) => "已开启隐私屏并锁定本机键鼠（按 Ctrl+P 可退出）",
-                    (false, true) => "已开启隐私屏（放大镜兼容模式）",
-                    (false, false) => "已开启隐私屏",
+                    (true, PrivacyRoute::Exclude) => {
+                        "已开启隐私屏并锁定本机键鼠（按 Ctrl+P 可退出）"
+                    }
+                    (false, PrivacyRoute::Magnifier) => "已开启隐私屏（放大镜兼容模式）",
+                    (false, PrivacyRoute::Exclude) => "已开启隐私屏",
                 }
             };
-            if self.is_enabled() && self.overlay.is_some() {
+            let current_route = if !self.is_enabled() {
+                None
+            } else if self.virtual_display_mode {
+                Some(PrivacyRoute::Virtual)
+            } else if self.magnifier {
+                Some(PrivacyRoute::Magnifier)
+            } else {
+                Some(PrivacyRoute::Exclude)
+            };
+            if self.is_enabled() {
                 let cur_lock = self.hook.is_some() && self.lock_active.load(Ordering::SeqCst);
-                if cur_lock == want_lock && self.magnifier == planned_magnifier {
-                    let msg = success_message(want_lock, self.magnifier);
+                if cur_lock == want_lock && current_route == Some(requested_route) {
+                    let msg = success_message(want_lock, requested_route);
                     return Ok(self.report(msg));
                 }
                 self.hide();
             }
-            let mut result = self.show(want_lock, !planned_magnifier);
-            if result.is_err()
-                && options.mode == PrivacyMode::Auto
-                && !planned_magnifier
-                && magnifier_supported()
-            {
-                // 版本满足但实际设置抓屏排除失败：自动降级为放大镜采集
-                match self.show(want_lock, false) {
-                    Ok(()) => result = Ok(()),
-                    Err(e) => {
-                        result = Err(PlatformError::Api(format!(
-                            "抓屏排除失败且放大镜降级失败：{e}"
-                        )));
+            let mut final_route = requested_route;
+            let mut result = match requested_route {
+                PrivacyRoute::Virtual => self.show_virtual(want_lock),
+                PrivacyRoute::Exclude => self.show(want_lock, true),
+                PrivacyRoute::Magnifier => self.show(want_lock, false),
+            };
+            if result.is_err() && options.mode == PrivacyMode::Auto {
+                let mut last_error = result
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                if requested_route == PrivacyRoute::Exclude && magnifier_supported() {
+                    // 版本满足但实际设置抓屏排除失败：自动降级为放大镜采集
+                    final_route = PrivacyRoute::Magnifier;
+                    match self.show(want_lock, false) {
+                        Ok(()) => result = Ok(()),
+                        Err(e) => {
+                            last_error = format!("抓屏排除失败且放大镜降级失败：{e}");
+                            result = Err(PlatformError::Api(last_error.clone()));
+                        }
+                    }
+                }
+                if result.is_err()
+                    && final_route != PrivacyRoute::Virtual
+                    && virtual_display_privacy_supported()
+                {
+                    // 抓屏排除与放大镜均不可用时降级为虚拟显示隐私屏
+                    final_route = PrivacyRoute::Virtual;
+                    match self.show_virtual(want_lock) {
+                        Ok(()) => result = Ok(()),
+                        Err(e) => {
+                            last_error = format!("{last_error}；虚拟显示降级也失败：{e}");
+                            result = Err(PlatformError::Api(last_error));
+                        }
                     }
                 }
             }
             match result {
                 Ok(()) => {
-                    let msg = success_message(want_lock, self.magnifier);
+                    let msg = success_message(want_lock, final_route);
                     Ok(self.report(msg))
                 }
                 Err(e) => Ok(PrivacyReport {
@@ -878,9 +1005,9 @@ mod win {
 
         fn planned_magnifier_capture(&self, mode: PrivacyMode) -> bool {
             match mode {
-                PrivacyMode::ExcludeFromCapture => false,
+                PrivacyMode::ExcludeFromCapture | PrivacyMode::VirtualDisplay => false,
                 PrivacyMode::Magnifier => true,
-                PrivacyMode::Auto => !exclude_from_capture_supported(),
+                PrivacyMode::Auto => !exclude_from_capture_supported() && magnifier_supported(),
             }
         }
 
@@ -974,6 +1101,26 @@ mod tests {
         assert!(modes.contains(&PrivacyMode::Auto));
         assert!(modes.contains(&PrivacyMode::ExcludeFromCapture));
         assert!(modes.contains(&PrivacyMode::Magnifier));
+        assert!(modes.contains(&PrivacyMode::VirtualDisplay));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn 自动隐私屏路线按抓屏排除放大镜虚拟显示顺序降级() {
+        use super::win::{PrivacyRoute, choose_auto_route};
+        assert_eq!(
+            choose_auto_route(true, true, true),
+            Some(PrivacyRoute::Exclude)
+        );
+        assert_eq!(
+            choose_auto_route(false, true, true),
+            Some(PrivacyRoute::Magnifier)
+        );
+        assert_eq!(
+            choose_auto_route(false, false, true),
+            Some(PrivacyRoute::Virtual)
+        );
+        assert_eq!(choose_auto_route(false, false, false), None);
     }
 
     #[test]

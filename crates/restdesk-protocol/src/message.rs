@@ -1061,18 +1061,20 @@ impl QualityMsg {
     }
 }
 
-/// 隐私屏实现方式（参照 RustDesk：抓屏排除优先，Magnifier 兼容降级）。
+/// 隐私屏实现方式（参照 RustDesk：抓屏排除优先，Magnifier / 虚拟显示兼容降级）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
     /// 自动：优先使用 Win10 2004+ 的抓屏排除（WDA_EXCLUDEFROMCAPTURE），
-    /// 不支持时降级为放大镜（Magnification API）采集并排除遮罩窗口
+    /// 不支持时降级为放大镜（Magnification API）采集并排除遮罩窗口，再不可用时降级为虚拟显示
     #[default]
     Auto,
     /// 强制使用抓屏排除（不支持则失败）
     ExcludeFromCapture,
     /// 强制使用放大镜（Magnification API）采集并排除遮罩窗口
     Magnifier,
+    /// 强制使用虚拟显示驱动隐私屏（停用物理显示器并切到虚拟显示器）
+    VirtualDisplay,
 }
 
 /// 双向：隐私屏开关与生效状态。
@@ -2010,6 +2012,12 @@ mod tests {
         assert_eq!(mag_back, mag);
         let mag_json = String::from_utf8(encode_json(&mag).unwrap()).unwrap();
         assert!(mag_json.contains("magnifier"));
+        // VirtualDisplay 虚拟显示隐私屏模式同样可往返
+        let vd = PrivacyMsg::request(true, true, PrivacyMode::VirtualDisplay);
+        let vd_back: PrivacyMsg = decode_json(&encode_json(&vd).unwrap()).unwrap();
+        assert_eq!(vd_back, vd);
+        let vd_json = String::from_utf8(encode_json(&vd).unwrap()).unwrap();
+        assert!(vd_json.contains("virtual_display"));
 
         let offer = FileOffer {
             id: 7,

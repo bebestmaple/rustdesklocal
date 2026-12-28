@@ -170,6 +170,66 @@ pub fn remove_all_virtual_displays() -> Result<(), PlatformError> {
     }
 }
 
+/// 当前系统是否具备使用虚拟显示驱动作为隐私屏降级方案的条件：
+/// Windows 10 2004 及以上（IDD 驱动支持要求），且驱动已安装或可执行文件旁提供驱动包。
+pub fn virtual_display_privacy_supported() -> bool {
+    #[cfg(windows)]
+    {
+        if !win::is_win10_2004_or_newer() {
+            return false;
+        }
+        let status = virtual_display_status();
+        status.driver_installed || status.bundle_present
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 虚拟显示隐私屏会话：把桌面切到虚拟显示器并暂时停用所有物理显示器，
+/// 关闭时恢复原有显示拓扑（含物理主屏与主屏标志），并由 Drop 兜底恢复。
+pub struct VirtualDisplayPrivacySession {
+    #[cfg(windows)]
+    inner: win::PrivacyDisplays,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+impl VirtualDisplayPrivacySession {
+    /// 开启虚拟显示隐私屏：必要时插入一块虚拟显示器，切为主屏并停用物理显示器。
+    pub fn activate() -> Result<Self, PlatformError> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win::PrivacyDisplays::activate()?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(PlatformError::Unsupported("虚拟显示驱动"))
+        }
+    }
+
+    /// 恢复进入虚拟显示隐私屏前的物理显示器布局并拔出本会话插入的虚拟显示器。
+    pub fn restore(&mut self) {
+        #[cfg(windows)]
+        {
+            self.inner.restore();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &mut self._private;
+        }
+    }
+}
+
+impl Drop for VirtualDisplayPrivacySession {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 /// 自动恢复：当本进程期望的虚拟显示器丢失（系统显示拓扑重置、驱动重启、
 /// 休眠唤醒后设备掉线）时重新安装驱动并补齐虚拟显示器。
 pub fn recover_virtual_displays() -> Result<VirtualDisplayRecovery, PlatformError> {
@@ -225,15 +285,23 @@ mod win {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, GetLastError,
-        INVALID_HANDLE_VALUE,
+        INVALID_HANDLE_VALUE, POINTL,
     };
-    use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CDS_NORESET, CDS_RESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
+        DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER,
+        DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
+        ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+        EnumDisplaySettingsW,
+    };
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
     use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
     use super::{
         AMYUNI_DEVICE_STRING, AMYUNI_INTERFACE_GUID, DRIVER_DIR_NAME, DRIVER_INF_NAME, HARDWARE_ID,
         INSTALLER_EXE_NAME, MAX_VIRTUAL_DISPLAYS, PLUG_MONITOR_IOCTL, find_driver_bundle,
+        plug_in_virtual_display, plug_out_virtual_display,
     };
     use crate::PlatformError;
 
@@ -452,6 +520,338 @@ mod win {
         }
     }
 
+    /// 当前系统是否为 Windows 10 2004（build 19041）及以上。
+    pub(super) fn is_win10_2004_or_newer() -> bool {
+        #[repr(C)]
+        struct OsVersionInfoW {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform_id: u32,
+            csd_version: [u16; 128],
+        }
+        unsafe {
+            let ntdll_name = "ntdll.dll".encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+            if ntdll.is_null() {
+                return false;
+            }
+            let Some(proc) = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr() as *const u8) else {
+                return false;
+            };
+            let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 =
+                std::mem::transmute(proc);
+            let mut info = OsVersionInfoW {
+                size: std::mem::size_of::<OsVersionInfoW>() as u32,
+                major: 0,
+                minor: 0,
+                build: 0,
+                platform_id: 0,
+                csd_version: [0; 128],
+            };
+            if rtl_get_version(&mut info) != 0 {
+                return false;
+            }
+            info.major > 10 || (info.major == 10 && info.build >= 19041)
+        }
+    }
+
+    /// 把固定长度的设备名转为以 0 结尾的 UTF-16 名称。
+    fn wide_name(name: &[u16; 32]) -> Vec<u16> {
+        let mut out: Vec<u16> = name.iter().copied().take_while(|c| *c != 0).collect();
+        out.push(0);
+        out
+    }
+
+    fn decode_wide(buf: &[u16]) -> String {
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    /// 枚举当前活动的显示输出及其模式；过滤镜像驱动与未激活设备。
+    fn active_displays() -> Vec<SavedDisplay> {
+        let mut displays = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+            // SAFETY: dd 为合法可写结构体，索引递增直到 API 返回 0。
+            let ok = unsafe { EnumDisplayDevicesW(null(), index, &mut dd, 0) };
+            if ok == 0 {
+                break;
+            }
+            index += 1;
+            if dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0
+                || dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0
+            {
+                continue;
+            }
+            let name = wide_name(&dd.DeviceName);
+            let mut dm = DEVMODEW::default();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            dm.dmDriverExtra = 0;
+            // SAFETY: name、dm 为合法缓冲区。
+            let current =
+                unsafe { EnumDisplaySettingsExW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm, 0) };
+            if current == 0 {
+                dm = DEVMODEW::default();
+                dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                dm.dmDriverExtra = 0;
+                // SAFETY: 同上，回退到注册表中的显示模式。
+                let reg = unsafe {
+                    EnumDisplaySettingsExW(name.as_ptr(), ENUM_REGISTRY_SETTINGS, &mut dm, 0)
+                };
+                if reg == 0 {
+                    continue;
+                }
+            }
+            let device_string = decode_wide(&dd.DeviceString);
+            displays.push(SavedDisplay {
+                name: dd.DeviceName,
+                dm,
+                primary: dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0,
+                virtual_display: device_string.contains(AMYUNI_DEVICE_STRING),
+            });
+        }
+        displays
+    }
+
+    /// 在候选分辨率中挑选与目标最接近且不低于 1920x1080 的模式。
+    pub(super) fn closest_mode_choice(
+        modes: &[(u32, u32)],
+        target: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let target_area = target.0 as u64 * target.1 as u64;
+        modes
+            .iter()
+            .copied()
+            .filter(|&(w, h)| w >= 1920 && h >= 1080)
+            .min_by_key(|&(w, h)| {
+                (
+                    (w as u64 * h as u64).abs_diff(target_area),
+                    w.abs_diff(target.0) + h.abs_diff(target.1),
+                )
+            })
+    }
+
+    /// 为虚拟显示器查找最接近目标分辨率的完整模式。
+    fn find_virtual_mode(name: &[u16; 32], target: (u32, u32)) -> Option<DEVMODEW> {
+        let wide = wide_name(name);
+        let mut candidates: Vec<(u32, u32, DEVMODEW)> = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut dm = DEVMODEW::default();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            dm.dmDriverExtra = 0;
+            // SAFETY: wide 与 dm 合法，索引递增直到枚举结束。
+            let ok = unsafe { EnumDisplaySettingsW(wide.as_ptr(), index, &mut dm) };
+            if ok == 0 {
+                break;
+            }
+            index += 1;
+            if dm.dmPelsWidth >= 1920 && dm.dmPelsHeight >= 1080 {
+                let exists = candidates
+                    .iter()
+                    .any(|(w, h, _)| *w == dm.dmPelsWidth && *h == dm.dmPelsHeight);
+                if !exists {
+                    candidates.push((dm.dmPelsWidth, dm.dmPelsHeight, dm));
+                }
+            }
+        }
+        let sizes: Vec<(u32, u32)> = candidates.iter().map(|(w, h, _)| (*w, *h)).collect();
+        let chosen = closest_mode_choice(&sizes, target)?;
+        candidates
+            .into_iter()
+            .find(|(w, h, _)| (*w, *h) == chosen)
+            .map(|(_, _, dm)| dm)
+    }
+
+    fn apply_display(name: &[u16; 32], dm: &DEVMODEW, flags: u32) -> Result<(), PlatformError> {
+        let wide = wide_name(name);
+        // SAFETY: wide、dm 与 flags 均符合 ChangeDisplaySettingsExW 约定。
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(wide.as_ptr(), dm as *const _, null_mut(), flags, null())
+        };
+        if rc == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else {
+            Err(PlatformError::Api(format!(
+                "切换显示器显示设置失败（错误码 {rc}）"
+            )))
+        }
+    }
+
+    fn commit_display(flags: u32) -> Result<(), PlatformError> {
+        // SAFETY: 传入空设备名与空模式表示应用之前登记的显示拓扑变更。
+        let rc = unsafe { ChangeDisplaySettingsExW(null(), null(), null_mut(), flags, null()) };
+        if rc == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else {
+            Err(PlatformError::Api(format!(
+                "提交显示拓扑变更失败（错误码 {rc}）"
+            )))
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct SavedDisplay {
+        name: [u16; 32],
+        dm: DEVMODEW,
+        primary: bool,
+        virtual_display: bool,
+    }
+
+    /// 虚拟显示隐私屏期间保存的显示拓扑快照。
+    pub(super) struct PrivacyDisplays {
+        physical: Vec<SavedDisplay>,
+        virtual_displays: Vec<SavedDisplay>,
+        added_by_us: bool,
+        active: bool,
+    }
+
+    impl PrivacyDisplays {
+        pub(super) fn activate() -> Result<Self, PlatformError> {
+            let mut displays = active_displays();
+            let mut added_by_us = false;
+            if !displays.iter().any(|d| d.virtual_display) {
+                plug_in_virtual_display()?;
+                added_by_us = true;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    displays = active_displays();
+                    if displays.iter().any(|d| d.virtual_display) {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = plug_out_virtual_display();
+                        return Err(PlatformError::Api(
+                            "虚拟显示器插入后未在 5 秒内出现在系统中".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            let physical: Vec<SavedDisplay> = displays
+                .iter()
+                .filter(|d| !d.virtual_display)
+                .cloned()
+                .collect();
+            let virtual_displays: Vec<SavedDisplay> = displays
+                .iter()
+                .filter(|d| d.virtual_display)
+                .cloned()
+                .collect();
+            if physical.is_empty() {
+                if added_by_us {
+                    let _ = plug_out_virtual_display();
+                }
+                return Err(PlatformError::Api(
+                    "未检测到物理显示器，无需启用虚拟显示隐私屏".to_string(),
+                ));
+            }
+            if virtual_displays.is_empty() {
+                if added_by_us {
+                    let _ = plug_out_virtual_display();
+                }
+                return Err(PlatformError::Api("未检测到可用的虚拟显示器".to_string()));
+            }
+            let mut session = Self {
+                physical,
+                virtual_displays,
+                added_by_us,
+                active: true,
+            };
+            if let Err(e) = session.switch_to_virtual() {
+                session.restore();
+                return Err(e);
+            }
+            Ok(session)
+        }
+
+        fn switch_to_virtual(&mut self) -> Result<(), PlatformError> {
+            let target = self
+                .physical
+                .iter()
+                .find(|d| d.primary)
+                .map(|d| (d.dm.dmPelsWidth, d.dm.dmPelsHeight))
+                .filter(|&(w, h)| w >= 1920 && h >= 1080)
+                .unwrap_or((1920, 1080));
+            let first = &self.virtual_displays[0];
+            let mut primary_dm = find_virtual_mode(&first.name, target).unwrap_or(first.dm);
+            // 记录虚拟屏原位置，并按 RustDesk 的做法把其余显示输出的坐标平移到以虚拟屏为原点
+            let offx = unsafe { primary_dm.Anonymous1.Anonymous2.dmPosition.x };
+            let offy = unsafe { primary_dm.Anonymous1.Anonymous2.dmPosition.y };
+            primary_dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+            primary_dm.dmFields |= DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            apply_display(
+                &first.name,
+                &primary_dm,
+                CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY,
+            )?;
+            for display in self.virtual_displays.iter().skip(1) {
+                let mut dm = display.dm;
+                // SAFETY: 修改 DEVMODEW 的联合体位置字段。
+                unsafe {
+                    dm.Anonymous1.Anonymous2.dmPosition.x -= offx;
+                    dm.Anonymous1.Anonymous2.dmPosition.y -= offy;
+                }
+                dm.dmFields |= DM_POSITION;
+                apply_display(&display.name, &dm, CDS_UPDATEREGISTRY | CDS_NORESET)?;
+            }
+            for display in &self.physical {
+                let mut dm = display.dm;
+                dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 10000, y: 10000 };
+                dm.dmPelsWidth = 0;
+                dm.dmPelsHeight = 0;
+                dm.dmFields |= DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                apply_display(&display.name, &dm, CDS_UPDATEREGISTRY | CDS_NORESET)?;
+            }
+            commit_display(CDS_RESET)
+        }
+
+        pub(super) fn restore(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.active = false;
+            restore_saved_displays(&self.physical);
+            restore_saved_displays(&self.virtual_displays);
+            if let Err(e) = commit_display(0) {
+                log::warn!("恢复显示拓扑失败，尝试强制重置: {e}");
+                if let Err(e2) = commit_display(CDS_RESET) {
+                    log::warn!("强制重置显示拓扑也失败: {e2}");
+                }
+            }
+            if self.added_by_us {
+                if let Err(e) = plug_out_virtual_display() {
+                    log::warn!("拔出隐私屏虚拟显示器失败: {e}");
+                }
+            }
+            self.physical.clear();
+            self.virtual_displays.clear();
+        }
+    }
+
+    impl Drop for PrivacyDisplays {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
+    fn restore_saved_displays(displays: &[SavedDisplay]) {
+        for display in displays {
+            let flags = if display.primary {
+                CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY
+            } else {
+                CDS_UPDATEREGISTRY | CDS_NORESET
+            };
+            if let Err(e) = apply_display(&display.name, &display.dm, flags) {
+                log::warn!("恢复显示器显示模式失败: {e}");
+            }
+        }
+    }
+
     #[allow(dead_code)]
     fn _assert_max() {
         let _ = MAX_VIRTUAL_DISPLAYS;
@@ -469,6 +869,24 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn 虚拟屏模式选择不低于1080p且最接近目标的分辨率() {
+        let modes = [(1024, 768), (1920, 1080), (2560, 1440), (3840, 2160)];
+        assert_eq!(
+            win::closest_mode_choice(&modes, (1920, 1080)),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            win::closest_mode_choice(&modes, (2560, 1600)),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            win::closest_mode_choice(&[(1280, 720), (1600, 900)], (1920, 1080)),
+            None
+        );
+    }
 
     #[test]
     fn 驱动包路径判断要求安装器与_inf_同时存在() {

@@ -17,7 +17,7 @@ use restdesk_client::{
 };
 use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState, SystemBackend};
-use restdesk_platform::{ClipboardAccess, CursorShape, CursorSnapshot};
+use restdesk_platform::{ClipboardAccess, CursorShape, CursorSnapshot, PrivacyShield};
 use restdesk_protocol::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, ConnType, CursorDataMsg, EncryptionMode, FrameKind,
     InputEvent, KeyCode, MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode,
@@ -560,6 +560,56 @@ fn 系统不支持隐私屏时返回关闭状态() {
 
     session.close();
     host.stop();
+}
+
+#[test]
+fn 隐私屏虚拟显示模式请求透传并开启锁定() {
+    let backend = TestBackend::new(64, 48);
+    let (host, state, addr) = start_test_host(&backend, "880013");
+    let session = ClientSession::connect(ConnectOptions::new(addr, "880013", "主控端")).unwrap();
+
+    // 强制 VirtualDisplay 模式：被控端不应切换到放大镜采集，由虚拟显示路线负责遮蔽
+    let magnifier_before = backend.magnifier_screen_created_count();
+    session
+        .send_privacy(true, true, PrivacyMode::VirtualDisplay)
+        .unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Privacy(_))
+    });
+    assert!(
+        matches!(ev, Some(ClientEvent::Privacy(true))),
+        "应收到虚拟显示隐私屏开启确认: {ev:?}"
+    );
+    assert_eq!(
+        backend.privacy().last_mode(),
+        Some(PrivacyMode::VirtualDisplay)
+    );
+    assert!(backend.privacy().is_enabled());
+    assert!(backend.privacy().input_locked());
+    assert_eq!(
+        backend.magnifier_screen_created_count(),
+        magnifier_before,
+        "虚拟显示模式不应创建放大镜采集源"
+    );
+    assert!(wait_until(Duration::from_secs(3), || {
+        state
+            .active()
+            .is_some_and(|a| a.is_privacy_on() && a.is_privacy_locked())
+    }));
+
+    session
+        .send_privacy(false, false, PrivacyMode::VirtualDisplay)
+        .unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |e| {
+        matches!(e, ClientEvent::Privacy(_))
+    });
+    assert!(
+        matches!(ev, Some(ClientEvent::Privacy(false))),
+        "应收到虚拟显示隐私屏关闭确认: {ev:?}"
+    );
+    assert!(!backend.privacy().is_enabled());
+    assert!(!backend.privacy().input_locked());
+    drop(host);
 }
 
 #[test]

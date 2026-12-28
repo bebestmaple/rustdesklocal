@@ -7,11 +7,14 @@
   版本标识，默认依次取 GitHub tag、GitHub SHA 或 git describe。
 .PARAMETER Dist
   输出目录，相对仓库根目录。
+.PARAMETER VirtualDisplayDir
+  可选的虚拟显示驱动目录（usbmmidd_v2）；提供时一并打入发布包用于隐私屏降级。
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
-    [string]$Dist = "dist"
+    [string]$Dist = "dist",
+    [string]$VirtualDisplayDir = ""
 )
 
 Set-StrictMode -Version Latest
@@ -62,6 +65,30 @@ try {
     # 离线完整包附带当前用户安装/卸载脚本，解压后无需联网即可安装
     Copy-Item -LiteralPath (Join-Path $root "scripts/offline/install.ps1") -Destination (Join-Path $stage "install.ps1")
     Copy-Item -LiteralPath (Join-Path $root "scripts/offline/uninstall.ps1") -Destination (Join-Path $stage "uninstall.ps1")
+
+    $driverDir = $VirtualDisplayDir
+    if ([string]::IsNullOrWhiteSpace($driverDir)) {
+        $candidate = Join-Path $root "research/third_party/usbmmidd_v2"
+        if (Test-Path -LiteralPath $candidate) {
+            $driverDir = $candidate
+        }
+    }
+    elseif (-not [System.IO.Path]::IsPathRooted($driverDir)) {
+        $driverDir = Join-Path $root $driverDir
+    }
+    if (-not [string]::IsNullOrWhiteSpace($driverDir)) {
+        $required = @("deviceinstaller64.exe", "usbmmIdd.inf", "License.txt")
+        foreach ($name in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $driverDir $name))) {
+                throw "虚拟显示驱动目录缺少 $name：$driverDir"
+            }
+        }
+        Copy-Item -LiteralPath $driverDir -Destination (Join-Path $stage "usbmmidd_v2") -Recurse -Force
+        Write-Output "已附带虚拟显示驱动：$driverDir"
+    }
+    else {
+        Write-Output "未提供虚拟显示驱动目录，发布包不包含虚拟显示隐私屏降级驱动"
+    }
 
     $zip = Join-Path $distPath "$baseName.zip"
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Force

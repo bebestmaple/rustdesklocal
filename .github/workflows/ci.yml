@@ -57,10 +57,30 @@ jobs:
         if: github.event_name != 'pull_request'
         run: cargo build --release -p restdesk-app --locked
 
+      - name: 下载虚拟显示驱动（隐私屏降级）
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $url = "https://www.amyuni.com/downloads/usbmmidd_v2.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "usbmmidd_v2.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51"
+          if ($hash -ne $expected) {
+            throw "usbmmidd_v2.zip 校验失败：$hash"
+          }
+          $extract = Join-Path $env:RUNNER_TEMP "usbmmidd_v2_extract"
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          $dir = Join-Path $extract "usbmmidd_v2"
+          if (-not (Test-Path -LiteralPath (Join-Path $dir "deviceinstaller64.exe"))) {
+            throw "虚拟显示驱动压缩包结构异常"
+          }
+          "USBMIDD_DIR=$dir" >> $env:GITHUB_ENV
+
       - name: 打包发行产物
         if: github.event_name != 'pull_request'
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/package.ps1
+        run: pwsh -NoProfile -File ./scripts/package.ps1 -VirtualDisplayDir "$env:USBMIDD_DIR"
 
       - name: 生成并校验签名更新元数据
         id: sign_update

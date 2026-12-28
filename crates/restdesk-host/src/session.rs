@@ -2140,6 +2140,8 @@ fn privacy_monitor_loop(
         client.set_privacy_locked(locked);
         if was_on && !on {
             log::info!("本机已解除隐私屏（Ctrl+P 或系统关闭）");
+            // 显式关闭以释放遮罩/放大镜状态并恢复虚拟显示隐私屏切换的显示拓扑
+            let _ = lock_privacy(privacy).set_enabled(false);
             let msg = PrivacyMsg::state(false, false, "本机已按 Ctrl+P 解除隐私屏");
             if let Ok(bytes) = encode_json(&msg) {
                 let _ = write_locked(writer, FrameKind::Privacy, &bytes);
