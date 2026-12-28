@@ -239,14 +239,7 @@ fn 显示器标签包含尺寸与主屏标记() {
 }
 
 #[test]
-fn 图片签名随内容变化() {
-    assert_eq!(image_signature(b"abc"), image_signature(b"abc"));
-    assert_ne!(image_signature(b"abc"), image_signature(b"abd"));
-    assert_ne!(image_signature(b""), image_signature(b"a"));
-}
-
-#[test]
-fn 显示器标签支持全部显示器且富文本签名敏感() {
+fn 显示器标签支持全部显示器() {
     let merged = DisplayInfo {
         index: restdesk_protocol::ALL_DISPLAYS_INDEX,
         name: "全部显示器".into(),
@@ -260,45 +253,6 @@ fn 显示器标签支持全部显示器且富文本签名敏感() {
     assert!(s.contains("全部显示器"));
     assert!(s.contains("4480×1640"));
     assert!(!s.contains("主屏"));
-
-    let base = rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None);
-    assert_eq!(
-        base,
-        rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None)
-    );
-    assert_ne!(
-        base,
-        rich_signature(Some("<b>y</b>"), Some(r"{\rtf1 x}"), Some("x"), None, None)
-    );
-    assert_ne!(
-        base,
-        rich_signature(Some("<b>x</b>"), None, Some("x"), None, None)
-    );
-    assert_ne!(
-        base,
-        rich_signature(Some("<b>x</b>"), Some(r"{\rtf1 x}"), Some("y"), None, None)
-    );
-    // SVG 与 Excel XML 参与签名
-    assert_ne!(
-        base,
-        rich_signature(
-            Some("<b>x</b>"),
-            Some(r"{\rtf1 x}"),
-            Some("x"),
-            Some("<svg/>"),
-            None
-        )
-    );
-    assert_ne!(
-        base,
-        rich_signature(
-            Some("<b>x</b>"),
-            Some(r"{\rtf1 x}"),
-            Some("x"),
-            None,
-            Some("<Workbook/>")
-        )
-    );
 }
 
 #[test]

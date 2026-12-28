@@ -18,9 +18,6 @@ impl SessionView {
                         ids
                     );
                     self.last_synced_files = Some(sig);
-                    self.last_synced_clip = None;
-                    self.last_synced_image = None;
-                    self.last_synced_rich = None;
                     self.last_synced_multi = None;
                     self.set_notice(format!(
                         "检测到复制的 {} 个文件，正在发送到被控端剪贴板（Ctrl+V 可粘贴）…",
@@ -117,15 +114,6 @@ impl SessionView {
                     image_height: image_dims.map(|(_, h)| h).unwrap_or(0),
                 };
                 self.last_synced_multi = Some(sig);
-                self.last_synced_clip = text;
-                self.last_synced_image = png.as_deref().map(image_signature);
-                self.last_synced_rich = Some(rich_signature(
-                    html.as_deref(),
-                    rtf.as_deref(),
-                    self.last_synced_clip.as_deref(),
-                    svg.as_deref(),
-                    excel_xml.as_deref(),
-                ));
                 self.last_synced_files = None;
                 self.clipboard_flash = Some(Instant::now());
                 self.set_notice(clipboard_sync_notice("本机", &content));

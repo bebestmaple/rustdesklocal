@@ -303,30 +303,6 @@ pub fn files_signature(files: &[PathBuf]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// 图片字节签名（用于避免刚写入的远端图片又被传回远端）。
-pub fn image_signature(png: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    png.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// 富文本剪贴板签名（HTML / RTF / 纯文本回退 / SVG / Excel XML），用于避免已同步的富文本又被传回被控端。
-pub fn rich_signature(
-    html: Option<&str>,
-    rtf: Option<&str>,
-    text: Option<&str>,
-    svg: Option<&str>,
-    excel_xml: Option<&str>,
-) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    html.hash(&mut hasher);
-    rtf.hash(&mut hasher);
-    text.hash(&mut hasher);
-    svg.hash(&mut hasher);
-    excel_xml.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// 多格式剪贴板签名：覆盖一次 MultiClipboards 携带的全部格式，避免任一种格式变化漏同步或已同步内容回声。
 pub fn multi_clipboard_signature(
     text: Option<&str>,
@@ -783,12 +759,6 @@ pub struct SessionView {
     local_clipboard: Box<dyn ClipboardAccess>,
     /// 上次观察到的本机剪贴板序列号
     last_clip_seq: u32,
-    /// 最近一次已同步的文本（避免两端来回回写）
-    last_synced_clip: Option<String>,
-    /// 最近一次已同步的图片签名
-    last_synced_image: Option<u64>,
-    /// 最近一次已同步的富文本签名（HTML / RTF / 回退文本）
-    last_synced_rich: Option<u64>,
     /// 最近一次已同步的多格式剪贴板签名（MultiClipboards 全部格式）
     last_synced_multi: Option<u64>,
     /// 最近一次已同步到剪贴板的文件列表签名
@@ -991,9 +961,6 @@ impl SessionView {
             clipboard_sync: !view_camera && !file_transfer,
             local_clipboard,
             last_clip_seq,
-            last_synced_clip: None,
-            last_synced_image: None,
-            last_synced_rich: None,
             last_synced_multi: None,
             last_synced_files: None,
             last_clip_poll: Instant::now(),
@@ -1371,91 +1338,9 @@ impl SessionView {
                         } else {
                             self.last_synced_multi = None;
                         }
-                        self.last_synced_clip = content.text.clone();
                         self.last_synced_files = None;
-                        self.last_synced_image = content.image_png.as_deref().map(image_signature);
-                        self.last_synced_rich = Some(rich_signature(
-                            content.html.as_deref(),
-                            content.rtf.as_deref(),
-                            content.text.as_deref(),
-                            content.svg.as_deref(),
-                            content.excel_xml.as_deref(),
-                        ));
                         self.clipboard_flash = Some(Instant::now());
                         self.set_notice(clipboard_sync_notice("被控端", &content));
-                    }
-                }
-                Ok(ClientEvent::Clipboard(text)) => {
-                    // 后台标签不改写本机剪贴板，避免多会话互相覆盖
-                    if active && self.clipboard_sync {
-                        let ok = self.local_clipboard.set_text(&text);
-                        if ok {
-                            self.last_clip_seq = self.local_clipboard.sequence_number();
-                        }
-                        self.last_synced_clip = Some(text);
-                        self.last_synced_files = None;
-                        self.last_synced_image = None;
-                        self.last_synced_rich = None;
-                        self.last_synced_multi = None;
-                        self.clipboard_flash = Some(Instant::now());
-                    }
-                }
-                Ok(ClientEvent::ClipboardRich {
-                    html,
-                    rtf,
-                    text,
-                    svg,
-                    excel_xml,
-                }) => {
-                    if active && self.clipboard_sync {
-                        let ok = self.local_clipboard.set_rich_ext(
-                            html.as_deref(),
-                            rtf.as_deref(),
-                            text.as_deref(),
-                            svg.as_deref(),
-                            excel_xml.as_deref(),
-                        );
-                        if ok {
-                            self.last_clip_seq = self.local_clipboard.sequence_number();
-                        }
-                        self.last_synced_rich = Some(rich_signature(
-                            html.as_deref(),
-                            rtf.as_deref(),
-                            text.as_deref(),
-                            svg.as_deref(),
-                            excel_xml.as_deref(),
-                        ));
-                        self.last_synced_clip = text;
-                        self.last_synced_files = None;
-                        self.last_synced_image = None;
-                        self.last_synced_multi = None;
-                        self.record_clipboard_seq();
-                        self.clipboard_flash = Some(Instant::now());
-                        self.set_notice(if svg.is_some() {
-                            "已同步被控端剪贴板矢量图（SVG）"
-                        } else if excel_xml.is_some() {
-                            "已同步被控端剪贴板表格（Excel XML）"
-                        } else if html.is_some() {
-                            "已同步被控端剪贴板富文本（HTML）"
-                        } else {
-                            "已同步被控端剪贴板富文本（RTF）"
-                        });
-                    }
-                }
-                Ok(ClientEvent::ClipboardImage { width, height, png }) => {
-                    if active && self.clipboard_sync {
-                        let ok = self.local_clipboard.set_image_png(&png);
-                        if ok {
-                            self.last_clip_seq = self.local_clipboard.sequence_number();
-                        }
-                        self.last_synced_image = Some(image_signature(&png));
-                        self.last_synced_clip = None;
-                        self.last_synced_files = None;
-                        self.last_synced_rich = None;
-                        self.last_synced_multi = None;
-                        self.record_clipboard_seq();
-                        self.clipboard_flash = Some(Instant::now());
-                        self.set_notice(format!("已同步被控端剪贴板图片（{width}×{height}）"));
                     }
                 }
                 Ok(ClientEvent::RemoteClipboardFiles { batch, files }) => {
@@ -1659,9 +1544,7 @@ impl SessionView {
                                 if self.local_clipboard.set_files(&paths) {
                                     self.record_clipboard_seq();
                                     self.last_synced_files = Some(files_signature(&paths));
-                                    self.last_synced_clip = None;
-                                    self.last_synced_image = None;
-                                    self.last_synced_rich = None;
+                                    self.last_synced_multi = None;
                                 }
                                 self.set_notice(format!(
                                     "已从远端剪贴板保存并写入本机剪贴板 {} 个条目（共下载 {} 项）",

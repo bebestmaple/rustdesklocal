@@ -18,7 +18,7 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **会话权限控制**：可分别开关「键鼠控制 / 剪贴板 / 文件传输 / 隐私屏 / 远程音频 / 会话录制 / 查看摄像头」，既可作为新连接的默认权限，也可在已建立的会话中由被控端切换；键鼠、剪贴板、文件、隐私屏、远程音频与会话录制的切换均立即生效（参照 RustDesk 的 `PermissionInfo` 推送：会话中收回「会话录制」权限时主控端立即停止已开启的录制并同步按钮状态），查看摄像头会话中仅允许切换「会话录制」权限。
 - **IP 白名单 / 黑名单**：支持单个 IPv4/IPv6 地址、CIDR（如 `192.168.2.0/24`、`fd00::/8`）与 IPv4 通配符（如 `192.168.1.*`），黑名单优先，白名单留空表示不限制；被拒绝的连接在密码校验前即被拦截。
 - **传输加密可设置**：支持 `关闭（明文）`、`优先加密（默认）`、`强制加密` 三档；在设置页配置被控端策略，在连接对话框选择本次主控端的加密要求。双方支持时启用 **ChaCha20-Poly1305 帧级 AEAD 加密**（所有画面、输入、剪贴板、文件帧）。参照 RustDesk，每次连接使用临时 X25519 密钥交换实现前向保密，会话密钥由共享密钥与完整握手 transcript 经 HKDF-SHA256 派生为方向分离的收发子密钥；被控端使用持久化 Ed25519 长期身份对握手 transcript 签名，主控端校验签名并按设备码固定长期身份公钥（TOFU，指纹不一致直接拒绝连接）；任一方强制、另一方关闭时拒绝连接并给出明确提示。
-- **protobuf 线协议**：TCP 控制消息与 UDP 局域网发现报文统一采用 protobuf 二进制编码（`prost`），视频/音频/文件块/剪贴板图片等大负载仍为原二进制帧；`PROTOCOL_VERSION = 1`、发现魔数 `RESTDESK-LAN/1`，线协议不包含 JSON 编解码。本地配置、后台服务 IPC、诊断包与更新清单仍使用 JSON，不属于远程会话线协议；纯局域网 TCP 直连，不引入 KCP。
+- **protobuf 线协议**：TCP 控制消息与 UDP 局域网发现报文统一采用 protobuf 二进制编码（`prost`），视频/音频/文件块等大负载仍为二进制帧；剪贴板统一走 `MultiClipboards`（大负载再经 `ClipboardChunk` 分块承载）；`PROTOCOL_VERSION = 1`、发现魔数 `RESTDESK-LAN/1`，线协议不包含 JSON 编解码。本地配置、后台服务 IPC、诊断包与更新清单仍使用 JSON，不属于远程会话线协议；纯局域网 TCP 直连，不引入 KCP。
 - **禁止本机连本机**：`127.0.0.1`、`localhost`、`0.0.0.0` 及本机任一网卡 IP 在提交连接前即被拒绝。
 - **单会话互斥、暴力破解限速**：同一时间只允许一个主控端；同一 IP 2 分钟内连续 5 次密码错误锁定 60 秒。
 - **Windows 后台服务（锁屏/登录/UAC 安全桌面控制）**：参照 RustDesk 的常驻服务架构，可在设置页安装后台服务（需管理员授权）。服务以 LocalSystem 在会话 0 运行，负责拉起并看护当前活动控制台会话内的 SYSTEM worker，worker 负责屏幕采集、键鼠注入、文件接收与局域网发现；因此被控端锁屏、登录界面与 UAC 安全桌面均可采集与操作。桌面端通过本地命名管道与 worker 通信，配置与一次性事件统一为快照；安装后桌面端自动切换到服务模式，卸载后自动切回本地模式。
@@ -40,11 +40,11 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **语音通话（Voice Call）**：参照 RustDesk 的 `VoiceCallRequest` / `VoiceCallResponse`，主控端工具条「语音通话」发起请求，被控端本机页弹出接听/拒绝卡片；接听后被控端音频采集切换为默认输入设备（麦克风），主控端也采集默认麦克风，双方通过同一会话的 `AudioFormat` / `AudioFrame` 双向发送 Opus 音频并本地播放；挂断后恢复原音频输入源；受被控端「远程音频」权限约束。
 - **隐私屏增强**：每台显示器一个置顶遮罩，优先使用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 对截屏排除（主控端仍可正常看到并操作桌面）；Windows 10 2004 以下或抓屏排除不可用时，参照 RustDesk 自动降级为 Windows 放大镜（Magnification API）采集，并把遮罩窗口加入放大镜过滤列表排除在画面外；放大镜也不可用时进一步降级为虚拟显示驱动隐私屏（插入虚拟显示器、切为主屏并停用物理显示器，关闭或会话结束时恢复原显示拓扑）；可选同时**锁定被控端本机键鼠**（低级键鼠钩子拦截本机输入，放行带远程注入标记的事件，被控端按 `Ctrl+P` 强制解除）。会话结束自动撤下。
 - **剪贴板扩展（双向）**：
-  - 文本：双向同步，带回环抑制；超过单帧安全阈值的大文本/富文本自动拆分为 `ClipboardChunk` 分块（单块 1 MiB、总上限 64 MiB）并在对端重组，小块仍走原单帧报文；
+  - 文本：双向同步，带回环抑制；超过单帧安全阈值的大文本/富文本自动拆分为 `ClipboardChunk` 分块（单块 1 MiB、总上限 64 MiB）并在对端重组，小块直接走 `MultiClipboards` 单帧；
   - 富文本：双向同步 HTML 与 RTF（参照 RustDesk 的 HTML/RTF 剪贴板格式），同时携带纯文本回退，Windows 下以 `HTML Format`、`Rich Text Format`、`CF_UNICODETEXT` 一次性写入，Office/网页/纯文本编辑器都能按各自支持的格式粘贴；
 - 扩展格式：参照 RustDesk 增加 SVG 矢量图（`image/svg+xml` / `SVG Image`）与 Excel `XML Spreadsheet` 表格数据，双向同步，Excel 复制单元格可保留格式与公式；
   - 图片：双向同步（PNG/CF_DIB 互转）；
-  - **多格式同时复制（MultiClipboards）**：参照 RustDesk 在一次 `MultiClipboards` 消息中同时携带文本、HTML、RTF、SVG、Excel XML、PNG/RGBA 图片等多种格式（Windows 单次写入 `HTML Format`/`Rich Text Format`/`image/svg+xml`+`SVG Image`/`XML Spreadsheet`/`CF_UNICODETEXT`/DIB+PNG），任取一种格式粘贴保持原始排版，避免逐格式同步相互覆盖；大内容仍由 `ClipboardChunk` 分块承载；
+  - **多格式同时复制（MultiClipboards）**：参照 RustDesk 在一次 `MultiClipboards` 消息中同时携带文本、HTML、RTF、SVG、Excel XML、PNG/RGBA 图片等多种格式（Windows 单次写入 `HTML Format`/`Rich Text Format`/`image/svg+xml`+`SVG Image`/`XML Spreadsheet`/`CF_UNICODETEXT`/DIB+PNG），任取一种格式粘贴保持原始排版，避免逐格式同步相互覆盖；大内容由 `ClipboardChunk` 分块承载；已移除旧单格式剪贴板帧与接收分支，收发统一只走 `MultiClipboards`；
   - 文件：主控端复制文件/目录后自动上传并写入被控端剪贴板（被控端 `Ctrl+V` 可粘贴，目录只把顶层目录/文件放入剪贴板）；被控端复制文件或目录后主控端可看到条目列表（含目录与空目录标记），一键递归下载并在本机接收目录保留目录结构，完成后只把成功下载的顶层文件/目录写入本机剪贴板；
   - 优先级：文件 > 图片 > 富文本（HTML/RTF/SVG/Excel XML） > 文本；可随时关闭同步。
 - **文件传输增强**：

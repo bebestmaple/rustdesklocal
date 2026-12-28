@@ -1,8 +1,8 @@
 //! 大剪贴板分块传输的公共协议与重组状态机。
 //!
 //! 参照 RustDesk 支持大体积剪贴板数据的目标，结合本项目单帧 16 MiB 上限，
-//! 把超过单帧安全阈值的纯文本 / 富文本剪贴板负载拆成有序块（`ClipboardChunk` 帧），
-//! 由对端在内存中按顺序重组后再按原消息结构解析；单块与总大小均有明确上限，
+//! 把超过单帧安全阈值的 `MultiClipboards` 剪贴板负载拆成有序块（`ClipboardChunk` 帧），
+//! 由对端在内存中按顺序重组后再解析 `MultiClipboards`；单块与总大小均有明确上限，
 //! 避免为了大剪贴板直接放大单帧上限而引入恶意帧内存风险。
 
 use crate::frame::MAX_FRAME_LEN;
@@ -14,44 +14,15 @@ pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// 一次分块传输最多允许的块数。
 pub const MAX_CLIPBOARD_CHUNKS: usize =
     MAX_CLIPBOARD_TOTAL_BYTES.div_ceil(MAX_CLIPBOARD_CHUNK_DATA);
-/// 分块二进制帧头长度：`id(4,BE) + seq(4,BE) + total(4,BE) + kind(1)`。
-pub const CLIPBOARD_CHUNK_HEADER_LEN: usize = 13;
-/// 超过该长度（留 1 KiB 余量）的控制消息负载改用分块传输，否则继续走原有单帧消息。
+/// 分块二进制帧头长度：`id(4,BE) + seq(4,BE) + total(4,BE)`。
+pub const CLIPBOARD_CHUNK_HEADER_LEN: usize = 12;
+/// 超过该长度（留 1 KiB 余量）的控制消息负载改用分块传输，否则直接走 `MultiClipboards` 单帧。
 pub const CLIPBOARD_SINGLE_FRAME_THRESHOLD: usize = MAX_FRAME_LEN - 1024;
 
-/// 分块承载的剪贴板消息类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ClipboardChunkKind {
-    /// `ClipboardMsg`（纯文本 protobuf 负载）
-    Text = 0,
-    /// `ClipboardRichMsg`（HTML/RTF/SVG/Excel XML protobuf 负载）
-    Rich = 1,
-    /// `MultiClipboardsMsg`（同时携带多种格式的剪贴板 protobuf 负载）
-    Multi = 2,
-}
-
-impl ClipboardChunkKind {
-    /// 从线上字节还原消息类型，未知值返回 `None`。
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Text),
-            1 => Some(Self::Rich),
-            2 => Some(Self::Multi),
-            _ => None,
-        }
-    }
-
-    /// 转为线上字节。
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
-/// 一次剪贴板负载的发送形态：小负载保持单帧，大负载拆分为分块负载。
+/// 一次 `MultiClipboards` 负载的发送形态：小负载单帧，大负载拆分为分块负载。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardTransfer {
-    /// 未超过单帧阈值，直接写入原有 `Clipboard` / `ClipboardRich` 帧。
+    /// 未超过单帧阈值，直接写入 `MultiClipboards` 帧。
     Single(Vec<u8>),
     /// 超过单帧阈值，按顺序写入多个 `ClipboardChunk` 帧负载。
     Chunks(Vec<Vec<u8>>),
@@ -63,18 +34,13 @@ pub struct ClipboardChunk<'a> {
     pub id: u32,
     pub seq: u32,
     pub total: u32,
-    pub kind: ClipboardChunkKind,
     pub data: &'a [u8],
 }
 
 /// 根据负载大小选择单帧或分块传输。
 ///
 /// 超过 [`MAX_CLIPBOARD_TOTAL_BYTES`] 时返回中文错误说明，由调用方上报/记录。
-pub fn encode_clipboard_transfer(
-    payload: &[u8],
-    kind: ClipboardChunkKind,
-    id: u32,
-) -> Result<ClipboardTransfer, String> {
+pub fn encode_clipboard_transfer(payload: &[u8], id: u32) -> Result<ClipboardTransfer, String> {
     if payload.is_empty() {
         return Err("剪贴板负载为空".to_string());
     }
@@ -88,17 +54,13 @@ pub fn encode_clipboard_transfer(
     if payload.len() <= CLIPBOARD_SINGLE_FRAME_THRESHOLD {
         return Ok(ClipboardTransfer::Single(payload.to_vec()));
     }
-    encode_clipboard_chunks(payload, kind, id).map(ClipboardTransfer::Chunks)
+    encode_clipboard_chunks(payload, id).map(ClipboardTransfer::Chunks)
 }
 
 /// 把任意大小（不超过上限）的负载编码为按序号排列的分块负载。
 ///
 /// 除最后一块外，每块数据长度固定为 [`MAX_CLIPBOARD_CHUNK_DATA`]。
-pub fn encode_clipboard_chunks(
-    payload: &[u8],
-    kind: ClipboardChunkKind,
-    id: u32,
-) -> Result<Vec<Vec<u8>>, String> {
+pub fn encode_clipboard_chunks(payload: &[u8], id: u32) -> Result<Vec<Vec<u8>>, String> {
     if payload.is_empty() {
         return Err("剪贴板负载为空".to_string());
     }
@@ -121,7 +83,6 @@ pub fn encode_clipboard_chunks(
         buf.extend_from_slice(&id.to_be_bytes());
         buf.extend_from_slice(&(seq as u32).to_be_bytes());
         buf.extend_from_slice(&(total as u32).to_be_bytes());
-        buf.push(kind.as_u8());
         buf.extend_from_slice(chunk);
         out.push(buf);
     }
@@ -136,8 +97,6 @@ pub fn decode_clipboard_chunk(payload: &[u8]) -> Result<ClipboardChunk<'_>, Stri
     let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let seq = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let total = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
-    let kind = ClipboardChunkKind::from_u8(payload[12])
-        .ok_or_else(|| format!("未知的剪贴板分块类型: {}", payload[12]))?;
     let data = &payload[CLIPBOARD_CHUNK_HEADER_LEN..];
     if total == 0 || total as usize > MAX_CLIPBOARD_CHUNKS {
         return Err(format!("非法的剪贴板分块总数: {total}"));
@@ -155,7 +114,6 @@ pub fn decode_clipboard_chunk(payload: &[u8]) -> Result<ClipboardChunk<'_>, Stri
         id,
         seq,
         total,
-        kind,
         data,
     })
 }
@@ -165,7 +123,6 @@ struct PendingClipboard {
     id: u32,
     seq: u32,
     total: u32,
-    kind: ClipboardChunkKind,
     data: Vec<u8>,
 }
 
@@ -194,13 +151,10 @@ impl ClipboardChunkReassembler {
     /// 接收一个分块负载。
     ///
     /// - 返回 `Ok(None)` 表示已接收但尚未拼完；
-    /// - 返回 `Ok(Some((kind, data)))` 表示一组分块已完成，`data` 为完整控制消息负载；
+    /// - 返回 `Ok(Some(data))` 表示一组分块已完成，`data` 为完整 `MultiClipboards` 控制消息负载；
     /// - 返回 `Err(说明)` 表示分块非法或乱序，同时已丢弃当前未完成状态；
     ///   调用方可记录日志并继续等待下一组从 `seq = 0` 开始的分块。
-    pub fn accept(
-        &mut self,
-        payload: &[u8],
-    ) -> Result<Option<(ClipboardChunkKind, Vec<u8>)>, String> {
+    pub fn accept(&mut self, payload: &[u8]) -> Result<Option<Vec<u8>>, String> {
         let chunk = match decode_clipboard_chunk(payload) {
             Ok(chunk) => chunk,
             Err(e) => {
@@ -216,13 +170,12 @@ impl ClipboardChunkReassembler {
             data.extend_from_slice(chunk.data);
             if chunk.total == 1 {
                 self.pending = None;
-                return Ok(Some((chunk.kind, data)));
+                return Ok(Some(data));
             }
             self.pending = Some(PendingClipboard {
                 id: chunk.id,
                 seq: 1,
                 total: chunk.total,
-                kind: chunk.kind,
                 data,
             });
             return Ok(None);
@@ -231,13 +184,9 @@ impl ClipboardChunkReassembler {
         let Some(pending) = self.pending.as_mut() else {
             return Err("收到缺少起始块的剪贴板分块".to_string());
         };
-        if pending.id != chunk.id
-            || pending.kind != chunk.kind
-            || pending.total != chunk.total
-            || pending.seq != chunk.seq
-        {
+        if pending.id != chunk.id || pending.total != chunk.total || pending.seq != chunk.seq {
             self.pending = None;
-            return Err("剪贴板分块的编号、类型或顺序不匹配".to_string());
+            return Err("剪贴板分块的编号或顺序不匹配".to_string());
         }
         if pending.data.len().saturating_add(chunk.data.len()) > MAX_CLIPBOARD_TOTAL_BYTES {
             self.pending = None;
@@ -247,7 +196,7 @@ impl ClipboardChunkReassembler {
         pending.seq += 1;
         if pending.seq == pending.total {
             let done = self.pending.take().expect("上面已确认存在未完成分块");
-            Ok(Some((done.kind, done.data)))
+            Ok(Some(done.data))
         } else {
             Ok(None)
         }
@@ -262,14 +211,14 @@ mod tests {
     fn 小负载走单帧大负载按块拆分并可完整重组() {
         let small = b"{\"text\":\"hello\"}";
         assert_eq!(
-            encode_clipboard_transfer(small, ClipboardChunkKind::Text, 1).unwrap(),
+            encode_clipboard_transfer(small, 1).unwrap(),
             ClipboardTransfer::Single(small.to_vec())
         );
 
         let payload: Vec<u8> = (0..(MAX_CLIPBOARD_CHUNK_DATA * 2 + 123))
             .map(|i| (i % 251) as u8)
             .collect();
-        let chunks = encode_clipboard_chunks(&payload, ClipboardChunkKind::Rich, 7).unwrap();
+        let chunks = encode_clipboard_chunks(&payload, 7).unwrap();
         assert_eq!(chunks.len(), 3);
         assert_eq!(
             decode_clipboard_chunk(&chunks[0]).unwrap().data.len(),
@@ -288,16 +237,15 @@ mod tests {
                 done = res;
             }
         }
-        let (kind, data) = done.expect("最后一块应完成重组");
-        assert_eq!(kind, ClipboardChunkKind::Rich);
+        let data = done.expect("最后一块应完成重组");
         assert_eq!(data, payload);
         assert!(!reassembler.is_receiving());
     }
 
     #[test]
-    fn 大文本负载选择分块传输() {
+    fn 大剪贴板负载选择分块传输() {
         let payload = vec![b'a'; CLIPBOARD_SINGLE_FRAME_THRESHOLD + 1];
-        let transfer = encode_clipboard_transfer(&payload, ClipboardChunkKind::Text, 9).unwrap();
+        let transfer = encode_clipboard_transfer(&payload, 9).unwrap();
         let ClipboardTransfer::Chunks(chunks) = transfer else {
             panic!("超过单帧阈值应走分块传输");
         };
@@ -311,17 +259,16 @@ mod tests {
         for chunk in &chunks {
             done = reassembler.accept(chunk).unwrap();
         }
-        let (kind, data) = done.expect("最后一块应完成重组");
-        assert_eq!(kind, ClipboardChunkKind::Text);
+        let data = done.expect("最后一块应完成重组");
         assert_eq!(data, payload);
     }
 
     #[test]
     fn 分块总大小与块数超限被拒绝() {
         let too_big = vec![0u8; MAX_CLIPBOARD_TOTAL_BYTES + 1];
-        let err = encode_clipboard_transfer(&too_big, ClipboardChunkKind::Text, 1).unwrap_err();
+        let err = encode_clipboard_transfer(&too_big, 1).unwrap_err();
         assert!(err.contains("剪贴板内容过大"), "err={err}");
-        let err = encode_clipboard_chunks(&[], ClipboardChunkKind::Text, 1).unwrap_err();
+        let err = encode_clipboard_chunks(&[], 1).unwrap_err();
         assert!(err.contains("剪贴板负载为空"), "err={err}");
     }
 
@@ -330,7 +277,7 @@ mod tests {
         let payload: Vec<u8> = (0..(MAX_CLIPBOARD_CHUNK_DATA * 2 + 10))
             .map(|i| (i % 255) as u8)
             .collect();
-        let chunks = encode_clipboard_chunks(&payload, ClipboardChunkKind::Text, 3).unwrap();
+        let chunks = encode_clipboard_chunks(&payload, 3).unwrap();
         assert_eq!(chunks.len(), 3);
         let mut reassembler = ClipboardChunkReassembler::new();
         assert!(reassembler.accept(&chunks[0]).unwrap().is_none());
@@ -340,10 +287,10 @@ mod tests {
         // 缺少起始块
         assert!(reassembler.accept(&chunks[1]).is_err());
 
-        // 非法短负载、未知类型与越界序号
+        // 非法短负载、越界总数与越界序号
         assert!(decode_clipboard_chunk(b"short").is_err());
         let mut bad = chunks[0].clone();
-        bad[12] = 9;
+        bad[8..12].copy_from_slice(&((MAX_CLIPBOARD_CHUNKS as u32) + 1).to_be_bytes());
         assert!(decode_clipboard_chunk(&bad).is_err());
         let mut bad = chunks[0].clone();
         bad[4..8].copy_from_slice(&9u32.to_be_bytes());
@@ -359,14 +306,13 @@ mod tests {
         let payload: Vec<u8> = (0..(MAX_CLIPBOARD_CHUNK_DATA + 10))
             .map(|i| (i % 255) as u8)
             .collect();
-        let first = encode_clipboard_chunks(&payload, ClipboardChunkKind::Text, 1).unwrap();
-        let second = encode_clipboard_chunks(b"small-second", ClipboardChunkKind::Rich, 2).unwrap();
+        let first = encode_clipboard_chunks(&payload, 1).unwrap();
+        let second = encode_clipboard_chunks(b"small-second", 2).unwrap();
         assert_eq!(second.len(), 1);
         let mut reassembler = ClipboardChunkReassembler::new();
         assert!(reassembler.accept(&first[0]).unwrap().is_none());
         // 新传输从 seq=0 开始，应覆盖旧状态
         let done = reassembler.accept(&second[0]).unwrap().unwrap();
-        assert_eq!(done.0, ClipboardChunkKind::Rich);
-        assert_eq!(done.1, b"small-second");
+        assert_eq!(done, b"small-second");
     }
 }

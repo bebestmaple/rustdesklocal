@@ -577,12 +577,12 @@ fn 输入事件采用protobuf且oneof字段完整往返() {
 
 #[test]
 fn 其他控制消息采用protobuf且缺省值正确() {
-    let clip = ClipboardMsg {
+    let chat = ChatMsg {
         text: "你好，局域网".into(),
     };
     assert_eq!(
-        decode_msg::<ClipboardMsg>(&encode_msg(&clip).unwrap()).unwrap(),
-        clip
+        decode_msg::<ChatMsg>(&encode_msg(&chat).unwrap()).unwrap(),
+        chat
     );
 
     let ping = PingMsg {
@@ -643,7 +643,7 @@ fn 非法protobuf返回协议错误() {
     assert!(matches!(r, Err(ProtocolError::Protobuf(_))));
     assert!(r.unwrap_err().to_string().contains("protobuf"));
     // 截断的字符串字段
-    let r: Result<ClipboardMsg, _> = decode_msg(&[0x0a, 0x05, b'a']);
+    let r: Result<ChatMsg, _> = decode_msg(&[0x0a, 0x05, b'a']);
     assert!(matches!(r, Err(ProtocolError::Protobuf(_))));
 }
 
@@ -812,7 +812,7 @@ fn 文件块负载编解码() {
 }
 
 #[test]
-fn 多显示器与图片负载编解码() {
+fn 多显示器与列表消息报文编解码() {
     let info = DisplayInfo {
         index: 1,
         name: r"\\.\DISPLAY2".into(),
@@ -837,23 +837,6 @@ fn 多显示器与图片负载编解码() {
     assert_eq!(back, list);
     let empty: DisplayListMsg = decode_msg(&[]).unwrap();
     assert!(empty.displays.is_empty());
-
-    let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
-    let payload = encode_image_payload(1920, 1080, &png);
-    assert_eq!(&payload[..8], &[0, 0, 7, 0x80, 0, 0, 4, 0x38]);
-    let data = decode_image_payload(&payload).unwrap();
-    assert_eq!((data.width, data.height, data.png), (1920, 1080, &png[..]));
-    let owned = data.to_owned_image();
-    assert_eq!(owned.png, png);
-    assert_eq!(
-        decode_image_payload(&[]),
-        Err(ProtocolError::InvalidImagePayload)
-    );
-    assert_eq!(
-        decode_image_payload(&encode_image_payload(0, 0, &[])),
-        Err(ProtocolError::InvalidImagePayload)
-    );
-    assert!(decode_image_payload(&encode_image_payload(0, 0, &[1, 2])).is_ok());
 }
 
 #[test]
@@ -994,56 +977,6 @@ fn 合并显示器边界支持负坐标与并排布局() {
     assert!(merged_display_info(&[mk(0, 0, 0, 0, 10)]).is_none());
     let single = merged_display_info(&[mk(0, 0, 0, 800, 600)]).unwrap();
     assert_eq!((single.width, single.height), (800, 600));
-}
-
-#[test]
-fn 富文本剪贴板报文采用protobuf并保留可选字段语义() {
-    let msg = ClipboardRichMsg {
-        html: Some("<b>你好</b>".into()),
-        rtf: Some(r"{\rtf1\ansi 你好}".into()),
-        text: Some("你好".into()),
-        svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()),
-        excel_xml: Some("<?xml version=\"1.0\"?><Workbook/>".into()),
-    };
-    assert!(!msg.is_empty());
-    let back: ClipboardRichMsg = decode_msg(&encode_msg(&msg).unwrap()).unwrap();
-    assert_eq!(back, msg);
-    assert!(
-        !ClipboardRichMsg {
-            excel_xml: Some("<Workbook/>".into()),
-            ..Default::default()
-        }
-        .is_empty()
-    );
-    assert!(
-        !ClipboardRichMsg {
-            svg: Some("<svg/>".into()),
-            ..Default::default()
-        }
-        .is_empty()
-    );
-
-    let only_html = ClipboardRichMsg {
-        html: Some("<i>x</i>".into()),
-        ..Default::default()
-    };
-    let bytes = encode_msg(&only_html).unwrap();
-    // 仅字段 1（html）上线，其余可选字段完全不写入
-    let expected = field_len(1, b"<i>x</i>");
-    assert_eq!(bytes, expected);
-    let defaults: ClipboardRichMsg = decode_msg(&[]).unwrap();
-    assert!(defaults.html.is_none() && defaults.rtf.is_none() && defaults.text.is_none());
-    assert!(defaults.svg.is_none() && defaults.excel_xml.is_none());
-    // 空字符串作为显式 Some 仍可区分于 None
-    let empty_html = ClipboardRichMsg {
-        html: Some(String::new()),
-        ..Default::default()
-    };
-    let empty_back: ClipboardRichMsg = decode_msg(&encode_msg(&empty_html).unwrap()).unwrap();
-    assert_eq!(empty_back.html.as_deref(), Some(""));
-    assert!(empty_back.rtf.is_none());
-    assert!(empty_back.is_empty());
-    assert!(ClipboardRichMsg::default().is_empty());
 }
 
 #[test]
@@ -1363,7 +1296,7 @@ fn 权限实时推送消息_protobuf_往返与缺省语义() {
     assert!(!decoded.permissions.clipboard);
     assert!(decoded.permissions.keyboard_mouse);
 
-    // 旧端或异常端省略 permissions 字段时按全部允许处理，与 Permissions 默认语义一致
+    // 异常端省略 permissions 字段时按全部允许处理，与 Permissions 默认语义一致
     let decoded: PermissionInfoMsg = decode_msg(&[]).unwrap();
     assert_eq!(decoded.permissions, Permissions::all());
     assert_eq!(

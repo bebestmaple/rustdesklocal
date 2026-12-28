@@ -38,8 +38,7 @@ pub enum FrameKind {
     VideoFrame = 4,
     /// 客户端 -> 服务端：键鼠输入事件
     Input = 5,
-    /// 双向：剪贴板文本
-    Clipboard = 6,
+    // 原 6/19/24 为已移除的单格式剪贴板帧，编号保留空缺，统一使用 47 MultiClipboards。
     /// 客户端 -> 服务端：心跳探测
     Ping = 7,
     /// 服务端 -> 客户端：心跳应答
@@ -64,8 +63,6 @@ pub enum FrameKind {
     ClipboardFiles = 17,
     /// 双向：多显示器切换请求/当前显示器信息
     Display = 18,
-    /// 双向：剪贴板图片（二进制：`width(4,BE)+height(4,BE)+PNG`）
-    ClipboardImage = 19,
     /// 双向：取消正在进行的文件传输
     FileCancel = 20,
     /// 客户端 -> 服务端：请求下载被控端文件（远端剪贴板文件或指定路径）
@@ -74,8 +71,6 @@ pub enum FrameKind {
     DownloadStart = 22,
     /// 服务端 -> 客户端：被控端剪贴板中出现了文件列表（可用于拉取）
     ClipboardRemoteFiles = 23,
-    /// 双向：剪贴板富文本（HTML / RTF / 纯文本回退）
-    ClipboardRich = 24,
     /// 客户端 -> 服务端：独立文件管理器的目录/文件操作请求
     DirRequest = 25,
     /// 服务端 -> 客户端：目录/文件操作结果
@@ -114,7 +109,7 @@ pub enum FrameKind {
     CursorPosition = 42,
     /// 服务端 -> 客户端：远端鼠标光标形状（按 id 缓存，参照 RustDesk CursorData）
     CursorData = 43,
-    /// 双向：大剪贴板文本/富文本分块（二进制：id+seq+total+kind+数据块）
+    /// 双向：大剪贴板 MultiClipboards 分块（二进制：`id(4,BE)+seq(4,BE)+total(4,BE)+数据块`）
     ClipboardChunk = 44,
     /// 服务端 -> 客户端：显示器/摄像头列表变化推送（热插拔自动刷新）
     DisplayList = 45,
@@ -135,7 +130,6 @@ impl FrameKind {
             3 => Some(Self::AuthResult),
             4 => Some(Self::VideoFrame),
             5 => Some(Self::Input),
-            6 => Some(Self::Clipboard),
             7 => Some(Self::Ping),
             8 => Some(Self::Pong),
             9 => Some(Self::Bye),
@@ -148,12 +142,10 @@ impl FrameKind {
             16 => Some(Self::FileResult),
             17 => Some(Self::ClipboardFiles),
             18 => Some(Self::Display),
-            19 => Some(Self::ClipboardImage),
             20 => Some(Self::FileCancel),
             21 => Some(Self::FilePull),
             22 => Some(Self::DownloadStart),
             23 => Some(Self::ClipboardRemoteFiles),
-            24 => Some(Self::ClipboardRich),
             25 => Some(Self::DirRequest),
             26 => Some(Self::DirResponse),
             27 => Some(Self::Chat),
@@ -207,8 +199,6 @@ pub enum ProtocolError {
     InvalidVideoPayload,
     /// 文件块负载不完整或格式错误
     InvalidFileChunk,
-    /// 剪贴板图片负载格式不正确
-    InvalidImagePayload,
     /// 设备码格式不正确
     InvalidDeviceId(String),
 }
@@ -224,7 +214,6 @@ impl fmt::Display for ProtocolError {
             Self::InvalidHex => write!(f, "非法的小写十六进制字符串"),
             Self::InvalidVideoPayload => write!(f, "视频帧负载不完整或格式错误"),
             Self::InvalidFileChunk => write!(f, "文件块负载不完整或格式错误"),
-            Self::InvalidImagePayload => write!(f, "剪贴板图片负载不完整或格式错误"),
             Self::InvalidDeviceId(s) => write!(f, "设备码格式不正确: {s}"),
         }
     }
@@ -325,7 +314,6 @@ mod tests {
             FrameKind::AuthResult,
             FrameKind::VideoFrame,
             FrameKind::Input,
-            FrameKind::Clipboard,
             FrameKind::Ping,
             FrameKind::Pong,
             FrameKind::Bye,
@@ -338,12 +326,10 @@ mod tests {
             FrameKind::FileResult,
             FrameKind::ClipboardFiles,
             FrameKind::Display,
-            FrameKind::ClipboardImage,
             FrameKind::FileCancel,
             FrameKind::FilePull,
             FrameKind::DownloadStart,
             FrameKind::ClipboardRemoteFiles,
-            FrameKind::ClipboardRich,
             FrameKind::DirRequest,
             FrameKind::DirResponse,
             FrameKind::Chat,
@@ -372,6 +358,10 @@ mod tests {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0), None);
+        // 已删除的旧单格式剪贴板帧类型必须被拒绝
+        assert_eq!(FrameKind::from_u8(6), None);
+        assert_eq!(FrameKind::from_u8(19), None);
+        assert_eq!(FrameKind::from_u8(24), None);
         assert_eq!(FrameKind::from_u8(49), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
@@ -506,7 +496,6 @@ mod tests {
             ProtocolError::InvalidHex,
             ProtocolError::InvalidVideoPayload,
             ProtocolError::InvalidFileChunk,
-            ProtocolError::InvalidImagePayload,
             ProtocolError::InvalidDeviceId("x".into()),
         ];
         for e in errs {

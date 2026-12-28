@@ -19,9 +19,9 @@ mod wire;
 
 pub use clipboard::{
     CLIPBOARD_CHUNK_HEADER_LEN, CLIPBOARD_SINGLE_FRAME_THRESHOLD, ClipboardChunk,
-    ClipboardChunkKind, ClipboardChunkReassembler, ClipboardTransfer, MAX_CLIPBOARD_CHUNK_DATA,
-    MAX_CLIPBOARD_CHUNKS, MAX_CLIPBOARD_TOTAL_BYTES, decode_clipboard_chunk,
-    encode_clipboard_chunks, encode_clipboard_transfer,
+    ClipboardChunkReassembler, ClipboardTransfer, MAX_CLIPBOARD_CHUNK_DATA, MAX_CLIPBOARD_CHUNKS,
+    MAX_CLIPBOARD_TOTAL_BYTES, decode_clipboard_chunk, encode_clipboard_chunks,
+    encode_clipboard_transfer,
 };
 pub use crypto::{
     CryptoError, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN, EncryptionMismatch, EncryptionMode,
@@ -36,22 +36,21 @@ pub use key::KeyCode;
 pub use message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
     AuthResult, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
-    ClipboardFormat, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
-    DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg,
-    DownloadStart, FILE_CHUNK_FLAG_COMPRESSED, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_SIZE, FileAccept,
-    FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, IMAGE_PAYLOAD_HEADER_LEN,
-    ImagePayloadData, InputEvent, KeyboardMode, MAX_AUDIO_FRAME_DATA, MAX_CURSOR_DIMENSION,
-    MAX_FILE_CHUNK_DATA, MAX_MULTI_CLIPBOARD_ENTRIES, MAX_MULTI_CLIPBOARD_ENTRY_BYTES,
-    MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MAX_PORT_FORWARD_CHUNK, MouseButton, MultiClipboardsMsg,
-    OwnedClipboardImage, OwnedVideoFrame, PermissionInfoMsg, PermissionKind, Permissions, PingMsg,
-    PongMsg, PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg,
-    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SUPPORTED_AUDIO_SAMPLE_RATES,
-    SWITCH_UUID_LEN, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, TrustGrant, TrustedClient, VerificationMethod, VideoCodecKind,
-    VideoFrameData, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk,
-    decode_image_payload, decode_msg, decode_port_forward_data, decode_video_payload,
-    encode_file_chunk, encode_image_payload, encode_msg, encode_port_forward_data,
-    encode_video_payload, generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
+    ClipboardFormat, ConnType, CursorDataMsg, CursorPositionMsg, DirEntryInfo, DirOp, DirRequest,
+    DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart,
+    FILE_CHUNK_FLAG_COMPRESSED, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_SIZE, FileAccept, FileCancel,
+    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, KeyboardMode,
+    MAX_AUDIO_FRAME_DATA, MAX_CURSOR_DIMENSION, MAX_FILE_CHUNK_DATA, MAX_MULTI_CLIPBOARD_ENTRIES,
+    MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MAX_PORT_FORWARD_CHUNK,
+    MouseButton, MultiClipboardsMsg, OwnedVideoFrame, PermissionInfoMsg, PermissionKind,
+    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen, PortForwardResult,
+    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
+    SUPPORTED_AUDIO_SAMPLE_RATES, SWITCH_UUID_LEN, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant, TrustedClient, VerificationMethod,
+    VideoCodecKind, VideoFrameData, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
+    decode_file_chunk, decode_msg, decode_port_forward_data, decode_video_payload,
+    encode_file_chunk, encode_msg, encode_port_forward_data, encode_video_payload,
+    generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{

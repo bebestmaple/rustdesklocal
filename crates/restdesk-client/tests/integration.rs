@@ -280,9 +280,6 @@ fn 正确密码连接并完成完整会话流程() {
             {
                 looped_back = true;
             }
-            Ok(ClientEvent::Clipboard(t)) if t == "来自主控端的剪贴板" => {
-                looped_back = true;
-            }
             _ => sleep(Duration::from_millis(5)),
         }
     }
@@ -817,7 +814,9 @@ fn 发送多个文件到被控端并写入被控端剪贴板() {
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
         match session.events().try_recv() {
-            Ok(ClientEvent::Clipboard(t)) => panic!("文件剪贴板不应作为文本回发: {t}"),
+            Ok(ClientEvent::Clipboards(c)) => {
+                panic!("文件剪贴板不应作为多格式内容回发: {c:?}")
+            }
             Ok(_) => {}
             Err(TryRecvError::Empty) => sleep(Duration::from_millis(5)),
             Err(TryRecvError::Disconnected) => break,
@@ -1887,7 +1886,7 @@ fn 富文本剪贴板可双向同步html与rtf() {
             && cb.get_excel_xml().as_deref() == Some(excel)
     }));
 
-    // 被控端 -> 主控端：被控端复制富文本（含 SVG/Excel）后应推送 ClipboardRich 事件
+    // 被控端 -> 主控端：被控端复制富文本（含 SVG/Excel）后应推送 MultiClipboards 事件
     {
         let cb = backend.clipboard();
         let mut cb = cb.lock().unwrap();

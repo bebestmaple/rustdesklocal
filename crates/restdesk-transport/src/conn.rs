@@ -10,9 +10,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::Duration;
 
-use restdesk_protocol::clipboard::{
-    ClipboardChunkKind, ClipboardTransfer, encode_clipboard_transfer,
-};
+use restdesk_protocol::clipboard::{ClipboardTransfer, encode_clipboard_transfer};
 use restdesk_protocol::frame::{FrameKind, MAX_FRAME_LEN};
 
 use crate::cipher::FrameCipher;
@@ -342,7 +340,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             // 直接抓取原始线上字节，确认不是明文
             let (kind, raw) = read_frame_from(&mut stream).unwrap();
-            assert_eq!(kind, FrameKind::Clipboard);
+            assert_eq!(kind, FrameKind::Ping);
             assert_ne!(raw, b"secret-text");
             // 改一个字节后回写同样长度的坏帧
             let mut bad = raw.clone();
@@ -352,8 +350,7 @@ mod tests {
         let mut conn = Conn::connect(addr, Some(Duration::from_secs(5))).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         conn.set_send_cipher(&key);
-        conn.write_frame(FrameKind::Clipboard, b"secret-text")
-            .unwrap();
+        conn.write_frame(FrameKind::Ping, b"secret-text").unwrap();
         let mut reader = conn.try_clone().unwrap();
         reader.set_recv_cipher(&key);
         let err = reader.read_frame().unwrap_err();
@@ -363,18 +360,14 @@ mod tests {
     }
 }
 
-/// 写入一次剪贴板负载：小负载走原有单帧，大负载自动拆分为多个 `ClipboardChunk` 帧。
+/// 写入一次 `MultiClipboards` 负载：小负载走单帧，大负载自动拆分为多个 `ClipboardChunk` 帧。
 ///
 /// 调用方需持有对连接的唯一写锁；所有分块在同一个 `&mut Conn` 上连续写出，避免与其他帧交错。
-pub fn write_clipboard_payload(
-    conn: &mut Conn,
-    single_kind: FrameKind,
-    payload: &[u8],
-    chunk_kind: ClipboardChunkKind,
-    id: u32,
-) -> io::Result<()> {
-    match encode_clipboard_transfer(payload, chunk_kind, id) {
-        Ok(ClipboardTransfer::Single(bytes)) => conn.write_frame(single_kind, &bytes),
+pub fn write_clipboard_payload(conn: &mut Conn, payload: &[u8], id: u32) -> io::Result<()> {
+    match encode_clipboard_transfer(payload, id) {
+        Ok(ClipboardTransfer::Single(bytes)) => {
+            conn.write_frame(FrameKind::MultiClipboards, &bytes)
+        }
         Ok(ClipboardTransfer::Chunks(chunks)) => {
             for chunk in chunks {
                 conn.write_frame(FrameKind::ClipboardChunk, &chunk)?;

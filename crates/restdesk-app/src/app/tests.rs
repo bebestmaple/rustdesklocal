@@ -239,6 +239,11 @@ fn 服务模式快照待回连任务经桌面回连参数完成免密切换与�
     }
     let (pending, snap) = pending.expect("服务模式快照应携带切换回连任务");
     assert!(snap.service_mode);
+    // 等 A 侧原会话收尾释放单会话占位，避免并行测试负载下回连撞上忙碌拒绝/超时
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && state_a.is_busy() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(snap.device_id, "222222222");
     assert_eq!(pending.uuid, uuid);
     assert_eq!(pending.target_addr, addr_a.to_string());

@@ -8,10 +8,10 @@ use crate::frame::ProtocolError;
 use crate::key::KeyCode;
 use crate::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ClipboardMsg, ClipboardRichMsg, ConnType,
-    CursorDataMsg, CursorPositionMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo,
-    DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
-    FilePullRequest, FileResult, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
+    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ConnType, CursorDataMsg,
+    CursorPositionMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg,
+    DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
+    FileResult, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
     MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton,
     MultiClipboardsMsg, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
@@ -909,26 +909,6 @@ impl WireMessage for MultiClipboardsMsg {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-struct ClipboardMsgWire {
-    #[prost(string, tag = "1")]
-    text: String,
-}
-
-impl WireMessage for ClipboardMsg {
-    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
-        encode_proto(&ClipboardMsgWire {
-            text: self.text.clone(),
-        })
-    }
-
-    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        Ok(Self {
-            text: decode_proto::<ClipboardMsgWire>(bytes)?.text,
-        })
-    }
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
 struct ChatMsgWire {
     #[prost(string, tag = "1")]
     text: String,
@@ -944,43 +924,6 @@ impl WireMessage for ChatMsg {
     fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
         Ok(Self {
             text: decode_proto::<ChatMsgWire>(bytes)?.text,
-        })
-    }
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct ClipboardRichMsgWire {
-    #[prost(string, optional, tag = "1")]
-    html: Option<String>,
-    #[prost(string, optional, tag = "2")]
-    rtf: Option<String>,
-    #[prost(string, optional, tag = "3")]
-    text: Option<String>,
-    #[prost(string, optional, tag = "4")]
-    svg: Option<String>,
-    #[prost(string, optional, tag = "5")]
-    excel_xml: Option<String>,
-}
-
-impl WireMessage for ClipboardRichMsg {
-    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
-        encode_proto(&ClipboardRichMsgWire {
-            html: self.html.clone(),
-            rtf: self.rtf.clone(),
-            text: self.text.clone(),
-            svg: self.svg.clone(),
-            excel_xml: self.excel_xml.clone(),
-        })
-    }
-
-    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let wire: ClipboardRichMsgWire = decode_proto(bytes)?;
-        Ok(Self {
-            html: wire.html,
-            rtf: wire.rtf,
-            text: wire.text,
-            svg: wire.svg,
-            excel_xml: wire.excel_xml,
         })
     }
 }

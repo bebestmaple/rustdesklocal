@@ -91,9 +91,6 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             Ok(ClientEvent::Frame(f)) => frames.push(f),
             Ok(ClientEvent::Latency(_))
             | Ok(ClientEvent::Clipboards(_))
-            | Ok(ClientEvent::Clipboard(_))
-            | Ok(ClientEvent::ClipboardImage { .. })
-            | Ok(ClientEvent::ClipboardRich { .. })
             | Ok(ClientEvent::RemoteClipboardFiles { .. })
             | Ok(ClientEvent::Privacy(_))
             | Ok(ClientEvent::PrivacyState { .. })

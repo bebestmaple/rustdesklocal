@@ -641,60 +641,6 @@ pub struct DisplayListMsg {
     pub displays: Vec<DisplayInfo>,
 }
 
-/// 剪贴板图片负载头长度：`width(4,BE) + height(4,BE)`。
-pub const IMAGE_PAYLOAD_HEADER_LEN: usize = 8;
-
-/// 剪贴板图片负载只读视图。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImagePayloadData<'a> {
-    pub width: u32,
-    pub height: u32,
-    /// PNG 图片数据
-    pub png: &'a [u8],
-}
-
-/// 拥有所有权的剪贴板图片。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnedClipboardImage {
-    pub width: u32,
-    pub height: u32,
-    pub png: Vec<u8>,
-}
-
-impl ImagePayloadData<'_> {
-    pub fn to_owned_image(&self) -> OwnedClipboardImage {
-        OwnedClipboardImage {
-            width: self.width,
-            height: self.height,
-            png: self.png.to_vec(),
-        }
-    }
-}
-
-/// 编码剪贴板图片负载：`width(4,BE) + height(4,BE) + PNG`。
-/// 宽高未知时允许传 0（平台层会按 PNG 实际尺寸处理）。
-pub fn encode_image_payload(width: u32, height: u32, png: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(IMAGE_PAYLOAD_HEADER_LEN + png.len());
-    out.extend_from_slice(&width.to_be_bytes());
-    out.extend_from_slice(&height.to_be_bytes());
-    out.extend_from_slice(png);
-    out
-}
-
-/// 解析剪贴板图片负载。
-pub fn decode_image_payload(payload: &[u8]) -> Result<ImagePayloadData<'_>, ProtocolError> {
-    if payload.len() <= IMAGE_PAYLOAD_HEADER_LEN {
-        return Err(ProtocolError::InvalidImagePayload);
-    }
-    let width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let png = &payload[IMAGE_PAYLOAD_HEADER_LEN..];
-    if png.is_empty() {
-        return Err(ProtocolError::InvalidImagePayload);
-    }
-    Ok(ImagePayloadData { width, height, png })
-}
-
 /// 视频帧二进制负载头长度：
 /// `seq(4) + ts_ms(4) + width(2) + height(2) + codec(1)`。
 pub const VIDEO_HEADER_LEN: usize = 13;
@@ -876,12 +822,6 @@ pub enum InputEvent {
     PeerCursor { x: i32, y: i32, visible: bool },
 }
 
-/// 双向：剪贴板文本。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipboardMsg {
-    pub text: String,
-}
-
 /// 会话内文字聊天消息（参照 RustDesk 的 `ChatMessage`，双向同格式）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMsg {
@@ -1037,32 +977,6 @@ impl DirResponse {
             error: Some(error.into()),
             ..Self::default()
         }
-    }
-}
-
-/// 双向：剪贴板富文本（参照 RustDesk 同时同步 HTML 与 RTF 剪贴板格式）。
-///
-/// 三种字段均可选，通常 HTML 与 RTF 会附带纯文本回退；空字段不参与序列化。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClipboardRichMsg {
-    pub html: Option<String>,
-    pub rtf: Option<String>,
-    pub text: Option<String>,
-    /// SVG 矢量图文本（参照 RustDesk 的 ImageSvg 剪贴板格式）
-    pub svg: Option<String>,
-    /// Excel 专用 `XML Spreadsheet` 数据（保留单元格格式/公式）
-    pub excel_xml: Option<String>,
-}
-
-impl ClipboardRichMsg {
-    /// 是否没有携带任何有效内容。
-    pub fn is_empty(&self) -> bool {
-        let empty = |v: &Option<String>| v.as_deref().is_none_or(str::is_empty);
-        empty(&self.html)
-            && empty(&self.rtf)
-            && empty(&self.text)
-            && empty(&self.svg)
-            && empty(&self.excel_xml)
     }
 }
 

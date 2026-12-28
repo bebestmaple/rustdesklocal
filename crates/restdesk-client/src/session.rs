@@ -1,5 +1,5 @@
 //! 主控端会话：连接被控设备、完成挑战响应认证与传输加密协商、后台线程接收屏幕帧与控制消息，
-//! 并提供键鼠输入、剪贴板（文本/图片/文件）、多显示器切换、画质调整、隐私屏开关、
+//! 并提供键鼠输入、多格式剪贴板、文件剪贴板、多显示器切换、画质调整、隐私屏开关、
 //! 文件上传（含目录与断点续传）和远端文件下载的接口。
 
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,7 @@ use restdesk_platform::{
 };
 use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
-use restdesk_protocol::clipboard::{ClipboardChunkKind, ClipboardChunkReassembler};
+use restdesk_protocol::clipboard::ClipboardChunkReassembler;
 use restdesk_protocol::crypto::{
     EphemeralKeypair, HandshakeTranscript, HostIdentity, decode_hex32, derive_session_keys,
     handshake_transcript, negotiate_encryption,
@@ -33,16 +33,15 @@ use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
     AuthResult, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
-    ClipboardFormat, ClipboardMsg, ClipboardRichMsg, ConnType, CursorDataMsg, CursorPositionMsg,
-    DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart,
-    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
-    MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OwnedVideoFrame,
-    PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult,
-    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant,
-    VideoCodecKind, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk,
-    decode_image_payload, decode_msg, decode_video_payload, encode_file_chunk, encode_msg,
-    is_valid_switch_uuid,
+    ClipboardFormat, ConnType, CursorDataMsg, CursorPositionMsg, DirOp, DirRequest, DirResponse,
+    DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone,
+    FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
+    MultiClipboardsMsg, OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
+    PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, decode_file_chunk, decode_msg, decode_video_payload, encode_file_chunk,
+    encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -512,22 +511,6 @@ pub enum ClientEvent {
     Frame(OwnedVideoFrame),
     /// 被控端一次剪贴板同步携带的全部格式（参照 RustDesk 的 MultiClipboards）
     Clipboards(MultiClipboardsContent),
-    /// 被控端剪贴板文本变化
-    Clipboard(String),
-    /// 被控端剪贴板图片变化（PNG 数据及宽高）
-    ClipboardImage {
-        width: u32,
-        height: u32,
-        png: Vec<u8>,
-    },
-    /// 被控端剪贴板富文本变化（HTML / RTF / 纯文本回退 / SVG / Excel XML）
-    ClipboardRich {
-        html: Option<String>,
-        rtf: Option<String>,
-        text: Option<String>,
-        svg: Option<String>,
-        excel_xml: Option<String>,
-    },
     /// 被控端剪贴板中出现文件列表（可按批次拉取同步）
     RemoteClipboardFiles {
         batch: u32,
@@ -1060,14 +1043,7 @@ impl ClientSession {
         let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        write_clipboard_payload(
-            &mut writer,
-            FrameKind::MultiClipboards,
-            &payload,
-            ClipboardChunkKind::Multi,
-            id,
-        )
-        .map_err(|e| e.to_string())
+        write_clipboard_payload(&mut writer, &payload, id).map_err(|e| e.to_string())
     }
 
     /// 发送剪贴板文本到被控端（以单一 Text 条目走 MultiClipboards）。
@@ -2513,11 +2489,6 @@ fn reader_loop(
                             }
                         }
                     }
-                    FrameKind::Clipboard => {
-                        if let Ok(msg) = decode_msg::<ClipboardMsg>(&payload) {
-                            let _ = tx.send(ClientEvent::Clipboard(msg.text));
-                        }
-                    }
                     FrameKind::MultiClipboards => {
                         if let Ok(msg) = decode_msg::<MultiClipboardsMsg>(&payload) {
                             if let Some(content) = decode_multi_clipboards(msg) {
@@ -2525,52 +2496,11 @@ fn reader_loop(
                             }
                         }
                     }
-                    FrameKind::ClipboardImage => match decode_image_payload(&payload) {
-                        Ok(img) => {
-                            let _ = tx.send(ClientEvent::ClipboardImage {
-                                width: img.width,
-                                height: img.height,
-                                png: img.png.to_vec(),
-                            });
-                        }
-                        Err(e) => log::debug!("收到非法的剪贴板图片负载: {e}"),
-                    },
-                    FrameKind::ClipboardRich => {
-                        if let Ok(msg) = decode_msg::<ClipboardRichMsg>(&payload) {
-                            if !msg.is_empty() {
-                                let _ = tx.send(ClientEvent::ClipboardRich {
-                                    html: msg.html,
-                                    rtf: msg.rtf,
-                                    text: msg.text,
-                                    svg: msg.svg,
-                                    excel_xml: msg.excel_xml,
-                                });
-                            }
-                        }
-                    }
                     FrameKind::ClipboardChunk => match clipboard_chunks.accept(&payload) {
-                        Ok(Some((ClipboardChunkKind::Multi, data))) => {
+                        Ok(Some(data)) => {
                             if let Ok(msg) = decode_msg::<MultiClipboardsMsg>(&data) {
                                 if let Some(content) = decode_multi_clipboards(msg) {
                                     let _ = tx.send(ClientEvent::Clipboards(content));
-                                }
-                            }
-                        }
-                        Ok(Some((ClipboardChunkKind::Text, data))) => {
-                            if let Ok(msg) = decode_msg::<ClipboardMsg>(&data) {
-                                let _ = tx.send(ClientEvent::Clipboard(msg.text));
-                            }
-                        }
-                        Ok(Some((ClipboardChunkKind::Rich, data))) => {
-                            if let Ok(msg) = decode_msg::<ClipboardRichMsg>(&data) {
-                                if !msg.is_empty() {
-                                    let _ = tx.send(ClientEvent::ClipboardRich {
-                                        html: msg.html,
-                                        rtf: msg.rtf,
-                                        text: msg.text,
-                                        svg: msg.svg,
-                                        excel_xml: msg.excel_xml,
-                                    });
                                 }
                             }
                         }
