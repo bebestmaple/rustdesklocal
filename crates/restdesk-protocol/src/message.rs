@@ -568,6 +568,57 @@ pub enum VideoCodecKind {
     Av1 = 5,
 }
 
+/// 主控端视频编解码器偏好（参照 RustDesk 的 `codec-preference` 选项：
+/// 自动 / H.265 / H.264 / AV1 / VP9 / VP8）。
+///
+/// 该选项仅用于主控端连接协商时决定向被控端通告的编码能力顺序，不改变线协议字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreference {
+    /// 自动：按 RustDesk 顺序 H.265 > H.264 > AV1 > VP9 > VP8 选择共同格式
+    #[default]
+    Auto,
+    /// 优先 H.264（硬件不可用时回退自动软件格式）
+    #[serde(rename = "h264")]
+    H264,
+    /// 优先 H.265 / HEVC（硬件不可用时回退自动软件格式）
+    #[serde(rename = "h265")]
+    Hevc,
+    /// 指定 AV1
+    #[serde(rename = "av1")]
+    Av1,
+    /// 指定 VP9
+    #[serde(rename = "vp9")]
+    Vp9,
+    /// 指定 VP8
+    #[serde(rename = "vp8")]
+    Vp8,
+}
+
+impl VideoCodecPreference {
+    /// 全部偏好选项（用于设置页下拉框）。
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Hevc,
+        Self::H264,
+        Self::Av1,
+        Self::Vp9,
+        Self::Vp8,
+    ];
+
+    /// 设置页展示名称。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::H264 => "H.264",
+            Self::Hevc => "H.265",
+            Self::Av1 => "AV1",
+            Self::Vp9 => "VP9",
+            Self::Vp8 => "VP8",
+        }
+    }
+}
+
 impl VideoCodecKind {
     /// 转为协议中传递的编码编号。
     pub fn code(self) -> u8 {

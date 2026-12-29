@@ -1438,3 +1438,23 @@ fn 多格式剪贴板_protobuf_往返与压缩解压() {
     );
     assert_eq!(crate::FrameKind::MultiClipboards.as_u8(), 47);
 }
+
+#[test]
+fn 视频编解码器偏好选项顺序与名称保持稳定() {
+    let labels: Vec<(&str, VideoCodecPreference)> = VideoCodecPreference::ALL
+        .into_iter()
+        .map(|p| (p.name(), p))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("自动", VideoCodecPreference::Auto),
+            ("H.265", VideoCodecPreference::Hevc),
+            ("H.264", VideoCodecPreference::H264),
+            ("AV1", VideoCodecPreference::Av1),
+            ("VP9", VideoCodecPreference::Vp9),
+            ("VP8", VideoCodecPreference::Vp8),
+        ]
+    );
+    assert_eq!(VideoCodecPreference::default(), VideoCodecPreference::Auto);
+}

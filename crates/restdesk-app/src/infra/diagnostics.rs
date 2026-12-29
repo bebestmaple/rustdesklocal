@@ -148,6 +148,8 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "quality": cfg.quality,
         "dxgi_capture": cfg.dxgi_capture,
         "adaptive_bitrate": cfg.adaptive_bitrate,
+        "video_codec_preference": cfg.video_codec_preference,
+        "hardware_codec": cfg.hardware_codec,
         "one_time_password_len": cfg.one_time_password_len,
         "verification_method": cfg.verification_method,
         "approval_mode": cfg.approval_mode,

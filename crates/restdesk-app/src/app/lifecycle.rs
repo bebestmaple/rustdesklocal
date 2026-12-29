@@ -495,6 +495,8 @@ impl RustDeskLocalApp {
         new_cfg.quality = self.settings_quality.clamp(10, 95);
         new_cfg.dxgi_capture = self.settings_dxgi_capture;
         new_cfg.adaptive_bitrate = self.settings_adaptive_bitrate;
+        new_cfg.video_codec_preference = self.settings_video_codec_preference;
+        new_cfg.hardware_codec = self.settings_hardware_codec;
         new_cfg.audio_input = self.settings_audio_input.clone();
         new_cfg.auto_record_outgoing = self.settings_auto_record_outgoing;
         new_cfg.auto_record_incoming = self.settings_auto_record_incoming;

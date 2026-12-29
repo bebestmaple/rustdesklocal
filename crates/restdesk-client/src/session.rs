@@ -39,9 +39,9 @@ use restdesk_protocol::message::{
     MultiClipboardsMsg, OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
     PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, decode_file_chunk, decode_msg, decode_video_payload, encode_file_chunk,
-    encode_msg, is_valid_switch_uuid,
+    SystemActionMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VideoCodecPreference,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_msg, decode_video_payload,
+    encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -233,9 +233,14 @@ pub struct ConnectOptions {
     pub conn_type: ConnType,
     /// 按被控端设备码固定的长期身份公钥（十六进制）；首次连接留空按 TOFU 接受并固定
     pub pinned_host_identities: HashMap<String, String>,
-    /// 是否向被控端通告本机可用的视频解码能力（硬件 H.264/H.265 + 软件 AV1/VP9/VP8）；
+    /// 是否向被控端通告本机可用的视频编解码能力（硬件 H.264/H.265 + 软件 AV1/VP9/VP8）；
     /// 关闭时始终使用 JPEG
-    pub hardware_video: bool,
+    pub video_codecs_enabled: bool,
+    /// 是否启用硬件 H.264/H.265 编解码；关闭后只通告软件 AV1/VP9/VP8
+    /// （对应 RustDesk 的 `enable-hwcodec`，硬件编码不可用时回退软件编码）
+    pub hardware_codec_enabled: bool,
+    /// 主控端视频编解码器偏好（对应 RustDesk 的 `codec-preference`）
+    pub video_codec_preference: VideoCodecPreference,
 }
 
 impl ConnectOptions {
@@ -258,7 +263,9 @@ impl ConnectOptions {
             switch_uuid: String::new(),
             conn_type: ConnType::Desktop,
             pinned_host_identities: HashMap::new(),
-            hardware_video: false,
+            video_codecs_enabled: false,
+            hardware_codec_enabled: true,
+            video_codec_preference: VideoCodecPreference::Auto,
         }
     }
 
@@ -268,11 +275,85 @@ impl ConnectOptions {
         self
     }
 
-    /// 启用/关闭视频编解码协商（默认关闭，桌面端连接默认开启）。
-    pub fn with_hardware_video(mut self, enabled: bool) -> Self {
-        self.hardware_video = enabled;
+    /// 启用/关闭视频编解码协商（默认关闭，桌面端连接默认开启；关闭时回退 JPEG）。
+    pub fn with_video_codecs(mut self, enabled: bool) -> Self {
+        self.video_codecs_enabled = enabled;
         self
     }
+
+    /// 启用/关闭硬件 H.264/H.265 编解码（默认开启；关闭后仅使用软件 AV1/VP9/VP8）。
+    pub fn with_hardware_codec(mut self, enabled: bool) -> Self {
+        self.hardware_codec_enabled = enabled;
+        self
+    }
+
+    /// 设置主控端编解码器偏好（默认自动，顺序 H.265 > H.264 > AV1 > VP9 > VP8）。
+    pub fn with_video_codec_preference(mut self, preference: VideoCodecPreference) -> Self {
+        self.video_codec_preference = preference;
+        self
+    }
+}
+
+/// 按编解码器偏好与硬件开关生成候选视频编码顺序（参照 RustDesk 的 `codec.rs`）。
+///
+/// - 自动：硬件开启时为 H.265 > H.264 > AV1 > VP9 > VP8；硬件关闭时为 AV1 > VP9 > VP8。
+/// - 指定 H.264/H.265：硬件开启时优先该硬件格式，其次按自动软件顺序回退；
+///   硬件关闭时与 RustDesk 一致回退自动软件顺序。
+/// - 指定 AV1/VP9/VP8：只请求该软件格式，由被控端无可用编码器时回退 JPEG。
+fn preferred_video_codecs(
+    preference: VideoCodecPreference,
+    hardware_codec_enabled: bool,
+) -> Vec<VideoCodec> {
+    const SOFTWARE_FALLBACK: [VideoCodec; 3] = [VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::Vp8];
+    match preference {
+        VideoCodecPreference::Auto => {
+            if hardware_codec_enabled {
+                vec![
+                    VideoCodec::Hevc,
+                    VideoCodec::H264,
+                    VideoCodec::Av1,
+                    VideoCodec::Vp9,
+                    VideoCodec::Vp8,
+                ]
+            } else {
+                SOFTWARE_FALLBACK.to_vec()
+            }
+        }
+        VideoCodecPreference::H264 => {
+            if hardware_codec_enabled {
+                let mut list = vec![VideoCodec::H264];
+                list.extend(SOFTWARE_FALLBACK);
+                list
+            } else {
+                SOFTWARE_FALLBACK.to_vec()
+            }
+        }
+        VideoCodecPreference::Hevc => {
+            if hardware_codec_enabled {
+                let mut list = vec![VideoCodec::Hevc, VideoCodec::H264];
+                list.extend(SOFTWARE_FALLBACK);
+                list
+            } else {
+                SOFTWARE_FALLBACK.to_vec()
+            }
+        }
+        VideoCodecPreference::Av1 => vec![VideoCodec::Av1],
+        VideoCodecPreference::Vp9 => vec![VideoCodec::Vp9],
+        VideoCodecPreference::Vp8 => vec![VideoCodec::Vp8],
+    }
+}
+
+/// 将候选顺序过滤为本机实际具备解码能力的协议格式列表。
+fn build_advertised_video_codecs(
+    preference: VideoCodecPreference,
+    hardware_codec_enabled: bool,
+    supported: &[VideoCodec],
+) -> Vec<VideoCodecKind> {
+    preferred_video_codecs(preference, hardware_codec_enabled)
+        .into_iter()
+        .filter(|codec| supported.contains(codec))
+        .map(platform_codec_to_kind)
+        .collect()
 }
 
 /// 文件传输方向。
@@ -743,21 +824,15 @@ impl ClientSession {
             .map(|grant| grant.token.clone())
             .unwrap_or_default();
         let view_camera = options.conn_type == ConnType::ViewCamera;
-        // 仅向被控端通告本机实际具备解码能力的格式：硬件 H.264/H.265 优先，
-        // 其次软件 AV1/VP9/VP8（与 RustDesk 自动偏好顺序一致）
-        let advertised_video_codecs: Vec<VideoCodecKind> = if options.hardware_video {
+        // 仅向被控端通告本机实际具备解码能力的格式，顺序由编解码器偏好与硬件开关决定：
+        // 自动按 RustDesk 顺序 H.265 > H.264 > AV1 > VP9 > VP8，关闭硬件编解码后为软件 AV1/VP9/VP8。
+        let advertised_video_codecs: Vec<VideoCodecKind> = if options.video_codecs_enabled {
             let supported = supported_video_decode_codecs();
-            [
-                VideoCodec::H264,
-                VideoCodec::Hevc,
-                VideoCodec::Av1,
-                VideoCodec::Vp9,
-                VideoCodec::Vp8,
-            ]
-            .into_iter()
-            .filter(|codec| supported.contains(codec))
-            .map(platform_codec_to_kind)
-            .collect()
+            build_advertised_video_codecs(
+                options.video_codec_preference,
+                options.hardware_codec_enabled,
+                &supported,
+            )
         } else {
             Vec::new()
         };
@@ -3100,5 +3175,95 @@ mod tests {
             assert!(decoded_rgb.iter().any(|&v| v > 20));
             assert!(slot.is_some(), "解码槽应缓存软件解码器以便复用");
         }
+    }
+
+    #[test]
+    fn 编解码器偏好与硬件开关决定候选与通告顺序() {
+        use restdesk_platform::VideoCodec;
+        use restdesk_protocol::VideoCodecPreference;
+
+        let auto_all = vec![
+            VideoCodec::Hevc,
+            VideoCodec::H264,
+            VideoCodec::Av1,
+            VideoCodec::Vp9,
+            VideoCodec::Vp8,
+        ];
+        assert_eq!(
+            preferred_video_codecs(VideoCodecPreference::Auto, true),
+            auto_all,
+            "自动偏好应与 RustDesk 一致：H.265 > H.264 > AV1 > VP9 > VP8"
+        );
+        let software = vec![VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::Vp8];
+        assert_eq!(
+            preferred_video_codecs(VideoCodecPreference::Auto, false),
+            software,
+            "关闭硬件编解码后应使用软件 AV1/VP9/VP8"
+        );
+        assert_eq!(
+            preferred_video_codecs(VideoCodecPreference::H264, true),
+            vec![
+                VideoCodec::H264,
+                VideoCodec::Av1,
+                VideoCodec::Vp9,
+                VideoCodec::Vp8
+            ],
+            "指定 H.264 时硬件格式优先，随后回退软件格式"
+        );
+        assert_eq!(
+            preferred_video_codecs(VideoCodecPreference::Hevc, true),
+            vec![
+                VideoCodec::Hevc,
+                VideoCodec::H264,
+                VideoCodec::Av1,
+                VideoCodec::Vp9,
+                VideoCodec::Vp8
+            ],
+            "指定 H.265 时硬件格式优先，随后回退 H.264 与软件格式"
+        );
+        assert_eq!(
+            preferred_video_codecs(VideoCodecPreference::H264, false),
+            software,
+            "关闭硬件后指定 H.264 应回退自动软件格式"
+        );
+        assert_eq!(
+            preferred_video_codecs(VideoCodecPreference::Hevc, false),
+            software,
+            "关闭硬件后指定 H.265 应回退自动软件格式"
+        );
+        for (pref, expected) in [
+            (VideoCodecPreference::Av1, VideoCodec::Av1),
+            (VideoCodecPreference::Vp9, VideoCodec::Vp9),
+            (VideoCodecPreference::Vp8, VideoCodec::Vp8),
+        ] {
+            assert_eq!(preferred_video_codecs(pref, true), vec![expected]);
+            assert_eq!(preferred_video_codecs(pref, false), vec![expected]);
+        }
+
+        // 仅保留本机实际可解码的格式，顺序沿用候选顺序
+        let supported = vec![VideoCodec::H264, VideoCodec::Vp8];
+        assert_eq!(
+            build_advertised_video_codecs(VideoCodecPreference::Auto, true, &supported),
+            vec![VideoCodecKind::H264, VideoCodecKind::Vp8]
+        );
+        assert_eq!(
+            build_advertised_video_codecs(VideoCodecPreference::Auto, false, &supported),
+            vec![VideoCodecKind::Vp8],
+            "关闭硬件后不应通告硬件 H.264"
+        );
+        assert!(
+            build_advertised_video_codecs(
+                VideoCodecPreference::Av1,
+                true,
+                &[VideoCodec::H264, VideoCodec::Vp8]
+            )
+            .is_empty(),
+            "指定格式不在本机能力中时通告列表为空，由被控端回退 JPEG"
+        );
+
+        let opts = ConnectOptions::new("127.0.0.1:21118".parse().unwrap(), "pwd", "client");
+        assert!(!opts.video_codecs_enabled, "默认关闭视频编解码协商");
+        assert!(opts.hardware_codec_enabled, "默认启用硬件编解码");
+        assert_eq!(opts.video_codec_preference, VideoCodecPreference::Auto);
     }
 }

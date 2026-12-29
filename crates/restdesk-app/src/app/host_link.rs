@@ -118,7 +118,7 @@ impl RustDeskLocalApp {
             log::warn!("正在切换控制端，忽略新的切换回连请求");
             return;
         }
-        let opts = match build_switch_connect_options(
+        let mut opts = match build_switch_connect_options(
             &req,
             &self.hostname,
             &self.cfg.device_id,
@@ -131,6 +131,9 @@ impl RustDeskLocalApp {
                 return;
             }
         };
+        // 切换回连沿用本机主控端的编解码器偏好与硬件开关
+        opts.hardware_codec_enabled = self.cfg.hardware_codec;
+        opts.video_codec_preference = self.cfg.video_codec_preference;
         let peer_name = req.peer_name.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new()
@@ -500,6 +503,6 @@ pub(crate) fn build_switch_connect_options(
     opts.client_device_id = device_id.to_string();
     opts.switch_uuid = req.uuid.clone();
     opts.pinned_host_identities = pinned_host_identities;
-    opts.hardware_video = true;
+    opts.video_codecs_enabled = true;
     Ok(opts)
 }

@@ -245,6 +245,8 @@ impl RustDeskLocalApp {
             .collect();
         let remember_device = dialog.remember_device;
         let pinned_host_identities = self.cfg.pinned_host_identities.clone();
+        let video_codec_preference = self.cfg.video_codec_preference;
+        let hardware_codec = self.cfg.hardware_codec;
         let addr_text = addr.to_string();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
         let spawned = std::thread::Builder::new()
@@ -257,8 +259,11 @@ impl RustDeskLocalApp {
                 opts.trust_tokens = trust_tokens;
                 opts.remember_device = remember_device;
                 opts.pinned_host_identities = pinned_host_identities;
-                // 桌面端默认启用视频编码协商（硬件 H.264/H.265 优先，其次软件 AV1/VP9/VP8）；双方无共同格式时回退 JPEG
-                opts.hardware_video = true;
+                // 桌面端默认启用视频编解码协商；自动偏好顺序 H.265 > H.264 > AV1 > VP9 > VP8，
+                // 偏好与硬件编解码开关来自设置页，双方无共同格式时回退 JPEG
+                opts.video_codecs_enabled = true;
+                opts.hardware_codec_enabled = hardware_codec;
+                opts.video_codec_preference = video_codec_preference;
                 opts.conn_type = if view_camera {
                     restdesk_protocol::ConnType::ViewCamera
                 } else if file_transfer {

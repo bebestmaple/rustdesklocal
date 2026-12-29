@@ -47,10 +47,10 @@ pub use message::{
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
     SUPPORTED_AUDIO_SAMPLE_RATES, SWITCH_UUID_LEN, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
     SystemActionKind, SystemActionMsg, TestDelayMsg, TrustGrant, TrustedClient, VerificationMethod,
-    VideoCodecKind, VideoFrameData, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
-    decode_file_chunk, decode_msg, decode_port_forward_data, decode_video_payload,
-    encode_file_chunk, encode_msg, encode_port_forward_data, encode_video_payload,
-    generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
+    VideoCodecKind, VideoCodecPreference, VideoFrameData, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, WireMessage, decode_file_chunk, decode_msg, decode_port_forward_data,
+    decode_video_payload, encode_file_chunk, encode_msg, encode_port_forward_data,
+    encode_video_payload, generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{

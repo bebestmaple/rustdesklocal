@@ -10,7 +10,7 @@ use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
 use restdesk_host::{HostService, SystemBackend};
 use restdesk_protocol::{
     ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, KeyboardMode, PermissionKind,
-    Permissions, VerificationMethod,
+    Permissions, VerificationMethod, VideoCodecPreference,
 };
 use restdesk_transport::discovery::{
     self, DeviceBook, DiscoveryConfig, DiscoveryHandle, start_discovery,
@@ -175,6 +175,10 @@ pub struct RustDeskLocalApp {
     settings_dxgi_capture: bool,
     /// 设置页：启用自适应码率（视频 QoS）
     settings_adaptive_bitrate: bool,
+    /// 设置页：主控端视频编解码器偏好（参照 RustDesk 的 `codec-preference`）
+    settings_video_codec_preference: VideoCodecPreference,
+    /// 设置页：启用硬件 H.264/H.265 编解码（关闭后使用软件 AV1/VP9/VP8）
+    settings_hardware_codec: bool,
     /// 设置页：被控端音频输入设备（空字符串表示系统声音环回）
     settings_audio_input: String,
     /// 设置页：可选音频输入设备列表（进入设置页时刷新）
@@ -291,6 +295,8 @@ impl RustDeskLocalApp {
             settings_keyboard_mode: cfg.keyboard_mode,
             settings_dxgi_capture: cfg.dxgi_capture,
             settings_adaptive_bitrate: cfg.adaptive_bitrate,
+            settings_video_codec_preference: cfg.video_codec_preference,
+            settings_hardware_codec: cfg.hardware_codec,
             settings_audio_input: cfg.audio_input.clone(),
             audio_input_devices: restdesk_platform::list_audio_input_devices(),
             settings_auto_record_outgoing: cfg.auto_record_outgoing,

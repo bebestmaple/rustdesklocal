@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use restdesk_platform::system::default_recording_dir;
 use restdesk_protocol::{
     ApprovalMode, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, EncryptionMode, KeyboardMode,
-    Permissions, TrustGrant, TrustedClient, VerificationMethod, device, normalize_ip_rules,
-    parse_ip_rule,
+    Permissions, TrustGrant, TrustedClient, VerificationMethod, VideoCodecPreference, device,
+    normalize_ip_rules, parse_ip_rule,
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +81,13 @@ pub struct AppConfig {
     /// 是否启用自适应码率（参照 RustDesk 的 `enable-abr` 选项，默认开启）
     #[serde(default = "default_true")]
     pub adaptive_bitrate: bool,
+    /// 主控端视频编解码器偏好（参照 RustDesk 的 `codec-preference`，默认自动）
+    #[serde(default)]
+    pub video_codec_preference: VideoCodecPreference,
+    /// 是否启用硬件 H.264/H.265 编解码（参照 RustDesk 的 `enable-hwcodec`，默认开启；
+    /// 关闭后使用软件 AV1/VP9/VP8 编解码）
+    #[serde(default = "default_true")]
+    pub hardware_codec: bool,
     /// 被控端音频输入设备名称；空字符串表示系统声音环回（参照 RustDesk 的 `audio-input`）
     #[serde(default)]
     pub audio_input: String,
@@ -174,6 +181,8 @@ impl Default for AppConfig {
             quality: 70,
             dxgi_capture: true,
             adaptive_bitrate: true,
+            video_codec_preference: VideoCodecPreference::Auto,
+            hardware_codec: true,
             audio_input: String::new(),
             auto_record_outgoing: false,
             auto_record_incoming: false,
@@ -630,7 +639,44 @@ mod tests {
         assert_eq!(c.quality, 70);
         assert!(c.dxgi_capture, "默认应使用 DirectX 捕获屏幕");
         assert!(c.adaptive_bitrate, "默认应启用自适应码率");
+        assert_eq!(
+            c.video_codec_preference,
+            VideoCodecPreference::Auto,
+            "默认视频编解码器偏好应为自动"
+        );
+        assert!(c.hardware_codec, "默认应启用硬件编解码");
         assert!(c.fixed_password.is_empty());
+    }
+
+    #[test]
+    fn 视频编解码偏好与硬件开关默认值及持久化() {
+        // 旧版配置缺少新增字段时应使用默认值
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.video_codec_preference, VideoCodecPreference::Auto);
+        assert!(cfg.hardware_codec);
+
+        let path = temp_path("video-codec");
+        let mut custom = cfg.clone();
+        custom.video_codec_preference = VideoCodecPreference::Hevc;
+        custom.hardware_codec = false;
+        custom.save(&path).unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            disk.contains("\"video_codec_preference\": \"h265\""),
+            "偏好应使用与 RustDesk 一致的 h265 序列化值"
+        );
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded.video_codec_preference, VideoCodecPreference::Hevc);
+        assert!(!loaded.hardware_codec);
+        let _ = fs::remove_file(&path);
+
+        // 全部偏好值均可序列化/反序列化往返
+        for pref in VideoCodecPreference::ALL {
+            let json = serde_json::to_string(&pref).unwrap();
+            let back: VideoCodecPreference = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, pref, "偏好 {pref:?} 往返应保持一致");
+        }
     }
 
     #[test]

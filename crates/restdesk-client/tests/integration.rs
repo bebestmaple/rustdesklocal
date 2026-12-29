@@ -3746,8 +3746,8 @@ fn 视频编解码协商优先首选共同格式并收到解码rgb帧() {
     let dec = supported_video_decode_codecs();
     let enc = supported_video_encode_codecs();
     let expected_platform = [
-        VideoCodec::H264,
         VideoCodec::Hevc,
+        VideoCodec::H264,
         VideoCodec::Av1,
         VideoCodec::Vp9,
         VideoCodec::Vp8,
@@ -3766,7 +3766,7 @@ fn 视频编解码协商优先首选共同格式并收到解码rgb帧() {
     let backend = TestBackend::new(320, 240);
     let (mut host, state, addr) = start_test_host(&backend, "880012");
     let mut session = ClientSession::connect(
-        ConnectOptions::new(addr, "880012", "多格式主控端").with_hardware_video(true),
+        ConnectOptions::new(addr, "880012", "多格式主控端").with_video_codecs(true),
     )
     .expect("视频编码协商连接应成功");
     assert_eq!(
@@ -3821,6 +3821,86 @@ fn 关闭视频编码协商时始终回退jpeg() {
             assert!(frame.rgb.is_none());
         }
         _ => panic!("关闭视频编码协商后应收到 JPEG 画面"),
+    }
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 关闭硬件编解码时协商软件编码并收到解码帧() {
+    use restdesk_platform::{
+        VideoCodec, supported_video_decode_codecs, supported_video_encode_codecs,
+    };
+    let dec = supported_video_decode_codecs();
+    let enc = supported_video_encode_codecs();
+    let expected = [VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::Vp8]
+        .into_iter()
+        .find(|c| dec.contains(c) && enc.contains(c))
+        .expect("软件视频编解码应可用");
+    let expected = match expected {
+        VideoCodec::Av1 => restdesk_protocol::VideoCodecKind::Av1,
+        VideoCodec::Vp9 => restdesk_protocol::VideoCodecKind::Vp9,
+        VideoCodec::Vp8 => restdesk_protocol::VideoCodecKind::Vp8,
+        other => panic!("关闭硬件编解码后不应协商硬件格式: {}", other.name()),
+    };
+    let backend = TestBackend::new(96, 64);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "软件编码主控端")
+            .with_video_codecs(true)
+            .with_hardware_codec(false),
+    )
+    .expect("关闭硬件编解码后的连接应成功");
+    assert_eq!(
+        session.video_codec(),
+        expected,
+        "关闭硬件后应按软件顺序 AV1 > VP9 > VP8 协商"
+    );
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == expected && frame.rgb.is_some()),
+    );
+    match frame {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, expected);
+            assert!(frame.jpeg().is_none());
+            let rgb = frame.rgb.expect("软件解码帧应带 RGB");
+            assert_eq!(rgb.len(), 96 * 64 * 3);
+            assert!(rgb.iter().any(|&v| v > 20));
+        }
+        _ => panic!("关闭硬件编解码后应收到软件编码解码帧"),
+    }
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 指定视频编解码器偏好时优先选择该格式() {
+    let backend = TestBackend::new(96, 64);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "偏好主控端")
+            .with_video_codecs(true)
+            .with_video_codec_preference(restdesk_protocol::VideoCodecPreference::Vp8),
+    )
+    .expect("指定偏好编码连接应成功");
+    assert_eq!(
+        session.video_codec(),
+        restdesk_protocol::VideoCodecKind::Vp8,
+        "指定 VP8 偏好后应协商 VP8"
+    );
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == restdesk_protocol::VideoCodecKind::Vp8),
+    );
+    match frame {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, restdesk_protocol::VideoCodecKind::Vp8);
+            assert!(frame.rgb.is_some(), "VP8 帧应已解码为 RGB");
+        }
+        _ => panic!("指定 VP8 偏好后应收到 VP8 解码帧"),
     }
     session.close();
     host.stop();

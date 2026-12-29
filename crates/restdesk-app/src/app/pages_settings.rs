@@ -48,8 +48,39 @@ impl RustDeskLocalApp {
                             ui.checkbox(&mut self.settings_adaptive_bitrate, "根据网络延迟自动调整");
                             theme::help_icon(
                                 ui,
-                                "每秒发送延迟探针，网络拥塞时自动降低帧率与 JPEG 质量，网络恢复后逐步回升。对之后打开的会话生效。",
+                                "每秒发送延迟探针，网络拥塞时自动降低帧率与码率（JPEG 回退时降低质量），网络恢复后逐步回升。对之后打开的会话生效。",
                             );
+                        });
+                        ui.end_row();
+
+                        ui.label("视频编解码");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("编解码器偏好");
+                                egui::ComboBox::from_id_salt("restdesk-settings-video-codec")
+                                    .selected_text(self.settings_video_codec_preference.name())
+                                    .width(100.0)
+                                    .show_ui(ui, |ui| {
+                                        for pref in VideoCodecPreference::ALL {
+                                            ui.selectable_value(
+                                                &mut self.settings_video_codec_preference,
+                                                pref,
+                                                pref.name(),
+                                            );
+                                        }
+                                    });
+                                theme::help_icon(
+                                    ui,
+                                    "自动顺序参照 RustDesk：H.265 > H.264 > AV1 > VP9 > VP8；也可指定优先使用某一种格式。被控端无共同编码能力时回退 JPEG。对之后打开的会话生效。",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.settings_hardware_codec, "启用硬件编解码（H.264/H.265）");
+                                theme::help_icon(
+                                    ui,
+                                    "通过 Windows Media Foundation 使用 GPU 编解码 H.264/H.265（对应 RustDesk 的启用硬件编解码）；关闭后改用软件 VP8/VP9/AV1，指定 H.264/H.265 偏好时也会回退软件格式。对之后打开的会话生效。",
+                                );
+                            });
                         });
                         ui.end_row();
 

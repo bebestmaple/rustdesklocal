@@ -67,7 +67,7 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
     // Windows 上不能连接 0.0.0.0，使用回环地址连接
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut session = ClientSession::connect(
-        ConnectOptions::new(addr, password, "RustDeskLocal 自检主控端").with_hardware_video(true),
+        ConnectOptions::new(addr, password, "RustDeskLocal 自检主控端").with_video_codecs(true),
     )
     .map_err(|e| format!("连接本机被控端失败: {e}"))?;
 
