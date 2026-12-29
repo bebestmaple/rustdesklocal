@@ -3,9 +3,11 @@
 //! 主控端播放远端音频、被控端/主控端语音通话相互收发麦克风音频均复用本模块，
 //! 避免在各 crate 中重复实现 Opus 编码、解码与输出设备播放逻辑。
 
+use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use opus_pure::{Application, MAX_PACKET_SAMPLES, OpusDecoder, OpusEncoder};
 use restdesk_protocol::message::{AudioFormatMsg, MAX_AUDIO_FRAME_DATA, encode_msg};
@@ -157,12 +159,144 @@ struct DecoderState {
     scratch: Vec<f32>,
 }
 
+/// 音频输出欠载/跳变去点击时长（毫秒），照搬 RustDesk `src/client/audio_playback.rs`。
+pub(crate) const UNDERRUN_DECLICK_MS: usize = 5;
+const MILLISECONDS_PER_SECOND: usize = 1_000;
+/// 输出流失败后重试间隔，照搬 RustDesk `audio_playback_recovery.rs`。
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
+/// 新建输出流后等待设备回调启动的确认超时，照搬 RustDesk `STARTUP_CONFIRMATION_TIMEOUT`。
+const STARTUP_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// WASAPI 后端会报告该非致命线程优先级警告但继续运行，照搬 RustDesk 的过滤规则。
+pub(crate) const PRIORITY_WARNING_PREFIX: &str = "SetThreadPriority failed: ";
+
+/// 输出设备配置（去点击恢复所需）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AudioPlaybackConfig {
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+/// 去点击恢复错误，对应 RustDesk `audio_playback.rs` 的 `AudioPlaybackError`。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AudioPlaybackError {
+    InvalidConfig(AudioPlaybackConfig),
+    IncompleteFrame { samples: usize, channels: usize },
+    FrameCountOverflow,
+}
+
+impl fmt::Display for AudioPlaybackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(config) => write!(
+                f,
+                "非法的音频输出配置: sample_rate={}, channels={}",
+                config.sample_rate, config.channels
+            ),
+            Self::IncompleteFrame { samples, channels } => {
+                write!(f, "音频帧采样数 {samples} 不是声道数 {channels} 的整数倍")
+            }
+            Self::FrameCountOverflow => write!(f, "音频输出过渡帧数溢出"),
+        }
+    }
+}
+
+/// 欠载与显式清空造成的波形跳变平滑器。
+///
+/// 以下结构与方法照搬 RustDesk `src/client/audio_playback.rs` 的
+/// `AudioPlaybackRecovery`（MIT）：在“有输入”与“静音”之间切换时，
+/// 用 `UNDERRUN_DECLICK_MS`（5ms）线性淡入/淡出，避免波形突变产生爆音；
+/// `clear()` 触发的不连续通过 `begin_discontinuity()` 重新从当前输出值开始淡变。
+pub(crate) struct AudioPlaybackRecovery {
+    channels: usize,
+    transition_frames: usize,
+    transition_frame: usize,
+    had_input: bool,
+    transition_start: Vec<f32>,
+    output_frame: Vec<f32>,
+}
+
+impl AudioPlaybackRecovery {
+    pub(crate) fn new(config: AudioPlaybackConfig) -> Result<Self, AudioPlaybackError> {
+        if config.sample_rate == 0 || config.channels == 0 {
+            return Err(AudioPlaybackError::InvalidConfig(config));
+        }
+        let transition_frames = (config.sample_rate as usize)
+            .checked_mul(UNDERRUN_DECLICK_MS)
+            .ok_or(AudioPlaybackError::FrameCountOverflow)?
+            / MILLISECONDS_PER_SECOND;
+        if transition_frames == 0 {
+            return Err(AudioPlaybackError::InvalidConfig(config));
+        }
+        Ok(Self {
+            channels: config.channels,
+            transition_frames,
+            transition_frame: transition_frames,
+            had_input: false,
+            transition_start: vec![0.0; config.channels],
+            output_frame: vec![0.0; config.channels],
+        })
+    }
+
+    pub(crate) fn process_frame(
+        &mut self,
+        input: Option<&[f32]>,
+    ) -> Result<&[f32], AudioPlaybackError> {
+        if input.is_some_and(|frame| frame.len() != self.channels) {
+            return Err(AudioPlaybackError::IncompleteFrame {
+                samples: input.map_or(0, <[f32]>::len),
+                channels: self.channels,
+            });
+        }
+        self.begin_transition(input.is_some());
+        let target_weight = self.advance_transition();
+        for channel in 0..self.channels {
+            let target = input.map_or(0.0, |frame| frame[channel]);
+            self.output_frame[channel] =
+                self.transition_start[channel] * (1.0 - target_weight) + target * target_weight;
+        }
+        Ok(&self.output_frame)
+    }
+
+    pub(crate) fn begin_discontinuity(&mut self) {
+        self.transition_start.copy_from_slice(&self.output_frame);
+        self.transition_frame = 0;
+    }
+
+    fn begin_transition(&mut self, has_input: bool) {
+        if has_input == self.had_input {
+            return;
+        }
+        self.transition_start.copy_from_slice(&self.output_frame);
+        self.transition_frame = 0;
+        self.had_input = has_input;
+    }
+
+    fn advance_transition(&mut self) -> f32 {
+        if self.transition_frame >= self.transition_frames {
+            return 1.0;
+        }
+        self.transition_frame += 1;
+        self.transition_frame as f32 / self.transition_frames as f32
+    }
+}
+
+/// 输出流失败恢复状态，对应 RustDesk `audio_playback_recovery.rs` 的 `PlaybackRecovery`。
+#[derive(Default)]
+struct PlaybackRecovery {
+    format: Option<AudioFormatMsg>,
+    retry_at: Option<Instant>,
+    restart_not_before: Option<Instant>,
+    awaiting_callback: bool,
+    startup_deadline: Option<Instant>,
+}
+
 /// 同步的音频解码播放器（在独立线程中使用，也可在测试中直接驱动）。
 pub struct AudioPlayback {
     sink_factory: Box<dyn FnMut() -> Result<Box<dyn AudioSink>, PlatformError> + Send>,
     sink: Option<Box<dyn AudioSink>>,
     state: Option<DecoderState>,
     decode_errors: u64,
+    recovery: PlaybackRecovery,
 }
 
 impl AudioPlayback {
@@ -181,7 +315,132 @@ impl AudioPlayback {
             sink: None,
             state: None,
             decode_errors: 0,
+            recovery: PlaybackRecovery::default(),
         }
+    }
+
+    /// 按 RustDesk `clear_playback_stream` 清理旧输出流，但保留重试/缓冲状态。
+    fn clear_playback_stream(&mut self) {
+        // 丢弃 CPAL 输出流可能等待其音频线程退出，只能在拥有者线程执行，不能在回调中调用。
+        if let Some(sink) = self.sink.as_ref() {
+            let _ = sink.take_failure();
+        }
+        self.sink = None;
+        let recovery = std::mem::take(&mut self.recovery);
+        self.recovery.format = recovery.format;
+        self.recovery.retry_at = recovery.retry_at;
+        self.recovery.restart_not_before = recovery.restart_not_before;
+    }
+
+    /// 打开新的输出设备并按远端格式重建重采样器（对应 RustDesk `restart_playback`）。
+    fn open_sink(&mut self) -> Result<(), PlatformError> {
+        let mut sink = (self.sink_factory)()?;
+        let info = sink.format();
+        if info.sample_rate == 0 || info.channels == 0 {
+            return Err(PlatformError::Api("音频输出设备返回了无效格式".to_string()));
+        }
+        sink.clear();
+        if let Some(state) = self.state.as_mut() {
+            let sink_channels = info.channels.max(1);
+            state.sink_channels = sink_channels;
+            state.resampler = if info.sample_rate != state.format.sample_rate {
+                Some(LinearResampler::new(
+                    state.format.sample_rate,
+                    info.sample_rate,
+                    sink_channels,
+                ))
+            } else {
+                None
+            };
+        }
+        log::info!(
+            "音频输出已就绪: {} Hz / {} 声道",
+            info.sample_rate,
+            info.channels
+        );
+        self.sink = Some(sink);
+        Ok(())
+    }
+
+    /// 记录一次输出流启动结果；成功时等待最多 5 秒确认设备回调真正开始运行。
+    fn finish_playback_start(&mut self, result: Result<(), PlatformError>, now: Instant) {
+        let retry_at = now + RECOVERY_INTERVAL;
+        self.recovery.restart_not_before = Some(retry_at);
+        match result {
+            Ok(()) => {
+                self.recovery.retry_at = None;
+                self.recovery.awaiting_callback = true;
+                self.recovery.startup_deadline = Some(now + STARTUP_CONFIRMATION_TIMEOUT);
+                log::info!("音频输出流已打开，等待输出回调确认");
+            }
+            Err(error) => {
+                self.clear_playback_stream();
+                self.recovery.retry_at = Some(retry_at);
+                log::warn!(
+                    "打开本机音频输出设备失败，声音将静音播放并在 {:?} 后重试: {error}",
+                    RECOVERY_INTERVAL
+                );
+            }
+        }
+    }
+
+    /// 新流打开后迟迟没有收到设备回调（无声卡死）时判定启动失败。
+    fn playback_start_timed_out(&mut self, now: Instant) -> bool {
+        if !self.recovery.awaiting_callback
+            || self
+                .sink
+                .as_ref()
+                .is_some_and(|sink| sink.callback_started())
+            || !self.recovery.startup_deadline.is_some_and(|due| now >= due)
+        {
+            return false;
+        }
+        self.recovery.awaiting_callback = false;
+        self.recovery.startup_deadline = None;
+        log::error!(
+            "等待音频输出回调超时（{} 秒）",
+            STARTUP_CONFIRMATION_TIMEOUT.as_secs()
+        );
+        true
+    }
+
+    fn report_pending(&self) -> bool {
+        self.sink.as_ref().is_some_and(|sink| sink.take_failure())
+    }
+
+    /// 按 RustDesk `recover_playback_with` 检查输出流错误/回调超时并重建默认输出流。
+    fn recover_playback_at(&mut self, now: Instant) {
+        let mut failed = self.report_pending();
+        if self.recovery.awaiting_callback
+            && self
+                .sink
+                .as_ref()
+                .is_some_and(|sink| sink.callback_started())
+        {
+            self.recovery.awaiting_callback = false;
+            self.recovery.startup_deadline = None;
+            log::info!("音频输出回调已启动");
+        }
+        if self.playback_start_timed_out(now) {
+            failed = true;
+        }
+        if failed {
+            self.clear_playback_stream();
+            self.recovery.retry_at = Some(
+                self.recovery
+                    .restart_not_before
+                    .map_or(now, |due| due.max(now)),
+            );
+        }
+        if !self.recovery.retry_at.is_some_and(|due| now >= due) {
+            return;
+        }
+        let Some(_format) = self.recovery.format else {
+            return;
+        };
+        log::info!("正在当前默认音频输出设备上重建音频播放");
+        let result = self.open_sink();
+        self.finish_playback_start(result, now);
     }
 
     /// 应用对端下发的音频格式（采样率与声道数）。
@@ -213,50 +472,25 @@ impl AudioPlayback {
                 return;
             }
         };
-        if self.sink.is_none() {
-            match (self.sink_factory)() {
-                Ok(sink) => {
-                    let info = sink.format();
-                    log::info!(
-                        "音频输出已就绪: {} Hz / {} 声道",
-                        info.sample_rate,
-                        info.channels
-                    );
-                    self.sink = Some(sink);
-                }
-                Err(e) => {
-                    log::warn!("打开本机音频输出设备失败，声音将静音播放: {e}");
-                }
-            }
-        }
-        let sink_info: Option<AudioFormatInfo> = self.sink.as_ref().map(|sink| sink.format());
-        let (resampler, sink_channels) = match sink_info {
-            Some(info) => {
-                let sink_channels = info.channels.max(1);
-                let resampler = if info.sample_rate != sample_rate {
-                    Some(LinearResampler::new(
-                        sample_rate,
-                        info.sample_rate,
-                        sink_channels,
-                    ))
-                } else {
-                    None
-                };
-                (resampler, sink_channels)
-            }
-            None => (None, channels),
-        };
-        if let Some(sink) = self.sink.as_mut() {
-            sink.clear();
-        }
+        self.clear_playback_stream();
         self.decode_errors = 0;
         self.state = Some(DecoderState {
             decoder,
             format,
-            resampler,
-            sink_channels,
+            resampler: None,
+            sink_channels: channels,
             scratch: vec![0.0; MAX_PACKET_SAMPLES * channels as usize],
         });
+        self.recovery = PlaybackRecovery {
+            format: Some(format),
+            retry_at: None,
+            restart_not_before: None,
+            awaiting_callback: false,
+            startup_deadline: None,
+        };
+        let now = Instant::now();
+        let result = self.open_sink();
+        self.finish_playback_start(result, now);
         log::debug!("音频解码器已配置: {} Hz / {} 声道", sample_rate, channels);
     }
 
@@ -390,17 +624,29 @@ impl Drop for AudioPlayer {
 }
 
 /// 播放线程主循环。
+///
+/// 参照 RustDesk `receive_with_recovery`：无音频包时按 `RECOVERY_INTERVAL` 超时唤醒，
+/// 收到音频帧前也先检查输出流是否需要重建，格式消息则直接旁路恢复逻辑。
 fn playback_thread_loop<F>(rx: Receiver<AudioCommand>, factory: F)
 where
     F: FnMut() -> Result<Box<dyn AudioSink>, PlatformError> + Send + 'static,
 {
     let mut playback = AudioPlayback::with_sink_factory(factory);
-    while let Ok(command) = rx.recv() {
-        match command {
-            AudioCommand::Format(msg) => playback.set_format(msg.sample_rate, msg.channels),
-            AudioCommand::Frame(packet) => playback.handle_frame(&packet),
-            AudioCommand::Clear => playback.clear(),
-            AudioCommand::Stop => break,
+    loop {
+        match rx.recv_timeout(RECOVERY_INTERVAL) {
+            Ok(AudioCommand::Format(msg)) => {
+                playback.set_format(msg.sample_rate, msg.channels);
+            }
+            Ok(AudioCommand::Frame(packet)) => {
+                playback.recover_playback_at(Instant::now());
+                playback.handle_frame(&packet);
+            }
+            Ok(AudioCommand::Clear) => playback.clear(),
+            Ok(AudioCommand::Stop) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                playback.recover_playback_at(Instant::now());
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     drop(playback);
@@ -640,6 +886,155 @@ mod tests {
         assert!(!written.lock().unwrap().is_empty());
         player.stop();
         assert!(!written.lock().unwrap().is_empty());
+    }
+
+    /// 照搬 RustDesk `audio_playback_tests.rs::smooths_underflow_and_explicit_audio_discontinuities`：
+    /// 欠载与显式清空都不能产生超过 0.01 的相邻采样跳变，且过渡结束后恢复原始目标波形。
+    #[test]
+    fn 欠载与清空跳变平滑参照_rustdesk_恢复逻辑() {
+        const SAMPLE_RATE: u32 = 48_000;
+        const CHANNELS: usize = 2;
+        const ACTIVE_FRAME: [f32; CHANNELS] = [0.8, -0.8];
+        const OPPOSITE_ACTIVE_FRAME: [f32; CHANNELS] = [-0.8, 0.8];
+        const ACTIVE_FRAMES: usize = 300;
+        const SILENT_FRAMES: usize = 300;
+        const TRANSITION_FRAMES: usize =
+            SAMPLE_RATE as usize * UNDERRUN_DECLICK_MS / MILLISECONDS_PER_SECOND;
+        const MAX_SAMPLE_STEP: f32 = 0.01;
+        fn maximum_sample_step(samples: &[f32]) -> f32 {
+            samples
+                .windows(CHANNELS + 1)
+                .map(|window| (window[CHANNELS] - window[0]).abs())
+                .fold(0.0, f32::max)
+        }
+        for explicit_discontinuity in [false, true] {
+            let config = AudioPlaybackConfig {
+                sample_rate: SAMPLE_RATE,
+                channels: CHANNELS,
+            };
+            let mut recovery = AudioPlaybackRecovery::new(config).unwrap();
+            let mut output = Vec::new();
+            for _ in 0..ACTIVE_FRAMES {
+                output.extend_from_slice(recovery.process_frame(Some(&ACTIVE_FRAME)).unwrap());
+            }
+            let transition_end = TRANSITION_FRAMES * CHANNELS;
+            assert_eq!(
+                &output[transition_end - CHANNELS..transition_end],
+                ACTIVE_FRAME.as_slice(),
+                "explicit_discontinuity={explicit_discontinuity}"
+            );
+            let resumed_frame = if explicit_discontinuity {
+                recovery.begin_discontinuity();
+                &OPPOSITE_ACTIVE_FRAME
+            } else {
+                for _ in 0..SILENT_FRAMES {
+                    output.extend_from_slice(recovery.process_frame(None).unwrap());
+                }
+                &ACTIVE_FRAME
+            };
+            for _ in 0..ACTIVE_FRAMES {
+                output.extend_from_slice(recovery.process_frame(Some(resumed_frame)).unwrap());
+            }
+            let maximum = maximum_sample_step(&output);
+            assert!(
+                maximum <= MAX_SAMPLE_STEP,
+                "step {maximum} exceeded {MAX_SAMPLE_STEP}, explicit={explicit_discontinuity}"
+            );
+            assert_eq!(
+                &output[output.len() - CHANNELS..],
+                resumed_frame,
+                "explicit_discontinuity={explicit_discontinuity}"
+            );
+        }
+    }
+
+    /// 参照 RustDesk `audio_playback_recovery.rs`：输出流报告失效或等待回调超时后，
+    /// 按 1 秒重试间隔重建当前默认输出设备，并恢复写入新设备。
+    #[test]
+    fn 输出流失败或回调超时后自动重建默认输出设备() {
+        struct ControlledSink {
+            format: AudioFormatInfo,
+            written: Arc<Mutex<Vec<f32>>>,
+            failed: Arc<std::sync::atomic::AtomicBool>,
+            callback: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl AudioSink for ControlledSink {
+            fn format(&self) -> AudioFormatInfo {
+                self.format
+            }
+            fn write(&mut self, samples: &[f32]) {
+                self.written
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(samples);
+            }
+            fn clear(&mut self) {
+                self.written
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+            fn buffered_samples(&self) -> usize {
+                self.written.lock().unwrap_or_else(|e| e.into_inner()).len()
+            }
+            fn take_failure(&self) -> bool {
+                self.failed.swap(false, Ordering::SeqCst)
+            }
+            fn callback_started(&self) -> bool {
+                self.callback.load(Ordering::Acquire)
+            }
+        }
+        let created = Arc::new(Mutex::new(0usize));
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let factory = {
+            let created = Arc::clone(&created);
+            let failed = Arc::clone(&failed);
+            let callback = Arc::clone(&callback);
+            let written = Arc::clone(&written);
+            move || -> Result<Box<dyn AudioSink>, PlatformError> {
+                *created.lock().unwrap() += 1;
+                Ok(Box::new(ControlledSink {
+                    format: AudioFormatInfo::new(48_000, 2),
+                    written: Arc::clone(&written),
+                    failed: Arc::clone(&failed),
+                    callback: Arc::clone(&callback),
+                }))
+            }
+        };
+        let mut playback = AudioPlayback::with_sink_factory(factory);
+        playback.set_format(48_000, 2);
+        assert_eq!(*created.lock().unwrap(), 1);
+        // 回调启动确认成功后不再重复创建
+        callback.store(true, Ordering::Release);
+        let start = Instant::now();
+        playback.recover_playback_at(start);
+        assert_eq!(*created.lock().unwrap(), 1);
+
+        // 输出流报告错误：先清理失效流，到重试时间后在新的默认设备上重建
+        failed.store(true, Ordering::SeqCst);
+        playback.recover_playback_at(start + Duration::from_millis(10));
+        assert!(playback.sink.is_none(), "失效输出流应先释放");
+        assert_eq!(*created.lock().unwrap(), 1, "未到重试间隔不应重建");
+        playback.recover_playback_at(start + RECOVERY_INTERVAL + Duration::from_millis(10));
+        assert_eq!(*created.lock().unwrap(), 2, "到重试时间应重建输出流");
+        let packet = encode_packet(48_000, 2, 480, 440.0);
+        playback.handle_frame(&packet);
+        assert!(
+            written.lock().unwrap().iter().any(|&s| s.abs() > 1e-4),
+            "重建后的输出设备应恢复播放"
+        );
+
+        // 新一轮流打开后 5 秒内没有设备回调：判定启动超时并立即重建
+        callback.store(false, Ordering::Release);
+        let timed_out_at = start + Duration::from_secs(7);
+        playback.recover_playback_at(timed_out_at);
+        assert_eq!(*created.lock().unwrap(), 3, "启动超时应重建输出流");
+        assert!(
+            playback.recovery.awaiting_callback,
+            "新流应重新等待回调确认"
+        );
     }
 
     #[test]

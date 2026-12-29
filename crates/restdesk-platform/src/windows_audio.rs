@@ -1,6 +1,7 @@
 //! Windows 远程音频实现：CPAL/WASAPI 系统声音环回、音频输入设备采集与默认输出设备播放。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamC
 
 use crate::PlatformError;
 use crate::audio::{AudioCapture, AudioFormatInfo, AudioSink};
+use crate::audio_codec::{AudioPlaybackConfig, AudioPlaybackRecovery, PRIORITY_WARNING_PREFIX};
 
 /// 输出缓冲上限（毫秒，与 RustDesk 的 3000ms 音频缓冲一致）。
 const OUTPUT_BUFFER_MS: usize = 3000;
@@ -245,12 +247,20 @@ pub fn create_audio_capture_for(input: &str) -> Result<Box<dyn AudioCapture>, Pl
 struct OutputQueue {
     samples: VecDeque<f32>,
     max_samples: usize,
+    channels: usize,
+    /// 照搬 RustDesk 的 5ms 欠载/清空去点击平滑器，避免输出回调在静音与有音频之间突变。
+    recovery: AudioPlaybackRecovery,
+    /// 每次 `clear()` 自增，回调观察到变化时通知平滑器从当前输出值重新淡变。
+    discontinuity_generation: usize,
+    observed_discontinuity_generation: usize,
 }
 
 struct WindowsAudioSink {
     _stream: cpal::Stream,
     format: AudioFormatInfo,
     shared: Arc<Mutex<OutputQueue>>,
+    errors: Arc<Mutex<VecDeque<String>>>,
+    callback_started: Arc<AtomicBool>,
 }
 
 impl AudioSink for WindowsAudioSink {
@@ -263,20 +273,24 @@ impl AudioSink for WindowsAudioSink {
             return;
         }
         let mut queue = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        for &sample in samples {
-            if queue.samples.len() >= queue.max_samples {
-                queue.samples.pop_front();
+        let channels = queue.channels.max(1);
+        let max_samples = queue.max_samples;
+        for chunk in samples.chunks(channels) {
+            if queue.samples.len() + channels > max_samples {
+                for _ in 0..channels {
+                    if queue.samples.pop_front().is_none() {
+                        break;
+                    }
+                }
             }
-            queue.samples.push_back(sample);
+            queue.samples.extend(chunk.iter().copied());
         }
     }
 
     fn clear(&mut self) {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .samples
-            .clear();
+        let mut queue = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        queue.samples.clear();
+        queue.discontinuity_generation = queue.discontinuity_generation.wrapping_add(1);
     }
 
     fn buffered_samples(&self) -> usize {
@@ -286,28 +300,86 @@ impl AudioSink for WindowsAudioSink {
             .samples
             .len()
     }
+
+    fn take_failure(&self) -> bool {
+        // 与 RustDesk `PlaybackRecovery::report_pending` 一致：过滤 WASAPI 线程优先级非致命警告，
+        // 其余流错误视为输出设备失效，由 AudioPlayback 定时重建默认输出设备。
+        let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        report_audio_errors(&mut errors)
+    }
+
+    fn callback_started(&self) -> bool {
+        self.callback_started.load(Ordering::Acquire)
+    }
+}
+
+/// 与 RustDesk `PlaybackRecovery::report_pending` 一致：过滤 WASAPI 线程优先级非致命警告，
+/// 其余流错误视为输出设备失效需要重建。
+fn report_audio_errors(errors: &mut VecDeque<String>) -> bool {
+    let mut failed = false;
+    while let Some(error) = errors.pop_front() {
+        if error.starts_with(PRIORITY_WARNING_PREFIX) {
+            log::warn!("音频输出非致命优先级警告: {error}");
+        } else {
+            log::error!("音频输出流失败: {error}");
+            failed = true;
+        }
+    }
+    failed
 }
 
 fn build_output_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     shared: Arc<Mutex<OutputQueue>>,
+    errors: Arc<Mutex<VecDeque<String>>>,
+    callback_started: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, PlatformError>
 where
     T: SizedSample + FromSample<f32> + 'static,
 {
+    let mut input_frame: Vec<f32> = Vec::new();
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
+                callback_started.store(true, Ordering::Release);
                 let mut queue = shared.lock().unwrap_or_else(|e| e.into_inner());
-                for slot in data.iter_mut() {
-                    let sample = queue.samples.pop_front().unwrap_or(0.0);
-                    *slot = <T as FromSample<f32>>::from_sample_(sample);
+                let channels = queue.channels.max(1);
+                if input_frame.len() != channels {
+                    input_frame.resize(channels, 0.0);
+                }
+                if queue.observed_discontinuity_generation != queue.discontinuity_generation {
+                    queue.recovery.begin_discontinuity();
+                    queue.observed_discontinuity_generation = queue.discontinuity_generation;
+                }
+                for output_frame in data.chunks_mut(channels) {
+                    let input = if queue.samples.len() >= channels {
+                        for slot in &mut input_frame {
+                            *slot = queue.samples.pop_front().unwrap_or(0.0);
+                        }
+                        Some(&input_frame[..])
+                    } else {
+                        None
+                    };
+                    match queue.recovery.process_frame(input) {
+                        Ok(recovered) => {
+                            for (slot, &sample) in output_frame.iter_mut().zip(recovered) {
+                                *slot = <T as FromSample<f32>>::from_sample_(sample);
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("音频输出欠载平滑失败: {e}");
+                            output_frame.fill(<T as FromSample<f32>>::from_sample_(0.0));
+                        }
+                    }
                 }
             },
             move |err| {
-                log::warn!("音频输出流错误: {err}");
+                errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(err.to_string());
             },
             None,
         )
@@ -327,25 +399,96 @@ pub fn create_system_audio_sink() -> Result<Box<dyn AudioSink>, PlatformError> {
     if format.sample_rate == 0 || format.channels == 0 {
         return Err(PlatformError::Api("音频输出设备返回了无效格式".to_string()));
     }
-    let max_samples =
-        format.sample_rate as usize * format.channels as usize * OUTPUT_BUFFER_MS / 1000;
+    let channels = format.channels as usize;
+    let max_samples = format.sample_rate as usize * channels * OUTPUT_BUFFER_MS / 1000;
+    let recovery = AudioPlaybackRecovery::new(AudioPlaybackConfig {
+        sample_rate: format.sample_rate,
+        channels,
+    })
+    .map_err(|e| PlatformError::Api(format!("初始化音频输出去点击恢复失败: {e}")))?;
     let shared = Arc::new(Mutex::new(OutputQueue {
         samples: VecDeque::with_capacity(max_samples.max(1)),
         max_samples: max_samples.max(1),
+        channels,
+        recovery,
+        discontinuity_generation: 0,
+        observed_discontinuity_generation: 0,
     }));
+    let errors: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let callback_started = Arc::new(AtomicBool::new(false));
     let config = supported.config();
     let sample_format = supported.sample_format();
     let stream = match sample_format {
-        SampleFormat::F32 => build_output_stream::<f32>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I16 => build_output_stream::<i16>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U16 => build_output_stream::<u16>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I32 => build_output_stream::<i32>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U32 => build_output_stream::<u32>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I8 => build_output_stream::<i8>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U8 => build_output_stream::<u8>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::I64 => build_output_stream::<i64>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::U64 => build_output_stream::<u64>(&device, config, Arc::clone(&shared))?,
-        SampleFormat::F64 => build_output_stream::<f64>(&device, config, Arc::clone(&shared))?,
+        SampleFormat::F32 => build_output_stream::<f32>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::I16 => build_output_stream::<i16>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::U16 => build_output_stream::<u16>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::I32 => build_output_stream::<i32>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::U32 => build_output_stream::<u32>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::I8 => build_output_stream::<i8>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::U8 => build_output_stream::<u8>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::I64 => build_output_stream::<i64>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::U64 => build_output_stream::<u64>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
+        SampleFormat::F64 => build_output_stream::<f64>(
+            &device,
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&errors),
+            Arc::clone(&callback_started),
+        )?,
         _ => {
             return Err(PlatformError::Unsupported("音频输出采样格式"));
         }
@@ -362,12 +505,24 @@ pub fn create_system_audio_sink() -> Result<Box<dyn AudioSink>, PlatformError> {
         _stream: stream,
         format,
         shared,
+        errors,
+        callback_started,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 输出流错误过滤线程优先级警告并标记其余失败() {
+        let mut errors = VecDeque::new();
+        errors.push_back("SetThreadPriority failed: 0x80070005".to_string());
+        assert!(!report_audio_errors(&mut errors), "优先级警告不应触发重建");
+        errors.push_back("设备已移除".to_string());
+        assert!(report_audio_errors(&mut errors), "真实流错误应触发重建");
+        assert!(errors.is_empty());
+    }
 
     /// 手动冒烟测试：验证真实 Windows 音频环回采集与默认输出设备可打开并收到 PCM。
     /// 运行方式：`cargo test -p restdesk-platform --lib -- --ignored --nocapture 真实音频`

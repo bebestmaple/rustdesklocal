@@ -93,6 +93,16 @@ pub trait AudioSink {
     fn clear(&mut self);
     /// 当前缓冲的采样数（交错计数）。
     fn buffered_samples(&self) -> usize;
+    /// 取出并报告输出流错误；返回 true 表示输出流已失效，需要重建。
+    /// 默认实现永不失败，供测试替身使用。
+    fn take_failure(&self) -> bool {
+        false
+    }
+    /// 输出设备回调是否已经开始运行（用于确认新建流没有无声卡死）。
+    /// 默认视为已启动，供测试替身使用。
+    fn callback_started(&self) -> bool {
+        true
+    }
 }
 
 /// 把输入声道转换为目标声道（交错 `f32`）。
