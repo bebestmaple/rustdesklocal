@@ -25,8 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
     AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
-    ScreenSource, VideoCodec, VideoEncoder, create_hardware_encoder, hardware_bitrate_kbps,
-    rgba_to_png, supported_hardware_encode_codecs,
+    ScreenSource, VideoCodec, VideoEncoder, codec_bitrate_kbps, create_video_encoder, rgba_to_png,
+    supported_video_encode_codecs,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex, to_hex};
 use restdesk_protocol::clipboard::ClipboardChunkReassembler;
@@ -135,7 +135,7 @@ struct StreamControl {
     fps: AtomicU8,
     quality: AtomicU8,
     scale: AtomicU8,
-    /// 主控端硬件解码失败后置位，推流线程立即永久回退 JPEG
+    /// 主控端视频解码失败后置位，推流线程立即永久回退 JPEG
     force_jpeg: AtomicBool,
 }
 
@@ -658,7 +658,7 @@ pub fn handle_connection(
         encryption: encrypted,
     });
     let host_signature = to_hex(&host_identity.sign(&transcript));
-    // 与被控端硬件编码能力协商视频编码；双方无共同硬件格式时回退 JPEG（参照 RustDesk HwRamEncoder 回退策略）
+    // 与主控端协商视频编码（硬件 H.264/H.265 优先，其次软件 AV1/VP9/VP8）；双方无共同格式时回退 JPEG
     let negotiated_codec = negotiate_video_codec(&req.video_codecs);
     let negotiated_kind = video_codec_kind(negotiated_codec);
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
@@ -1273,7 +1273,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::VideoCodecRequest => {
-                    // 主控端硬件解码失败，后续帧统一回退 JPEG（只升不降，避免反复抖动）
+                    // 主控端视频解码失败，后续帧统一回退 JPEG（只升不降，避免反复抖动）
                     if !ctl.force_jpeg.swap(true, Ordering::Relaxed) {
                         log::warn!("主控端请求回退 JPEG 视频编码");
                     }
@@ -2650,6 +2650,9 @@ fn video_codec_kind(codec: VideoCodec) -> VideoCodecKind {
         VideoCodec::Jpeg => VideoCodecKind::Jpeg,
         VideoCodec::H264 => VideoCodecKind::H264,
         VideoCodec::Hevc => VideoCodecKind::Hevc,
+        VideoCodec::Vp8 => VideoCodecKind::Vp8,
+        VideoCodec::Vp9 => VideoCodecKind::Vp9,
+        VideoCodec::Av1 => VideoCodecKind::Av1,
     }
 }
 
@@ -2659,15 +2662,19 @@ fn platform_video_codec(kind: VideoCodecKind) -> VideoCodec {
         VideoCodecKind::Jpeg => VideoCodec::Jpeg,
         VideoCodecKind::H264 => VideoCodec::H264,
         VideoCodecKind::Hevc => VideoCodec::Hevc,
+        VideoCodecKind::Vp8 => VideoCodec::Vp8,
+        VideoCodecKind::Vp9 => VideoCodec::Vp9,
+        VideoCodecKind::Av1 => VideoCodec::Av1,
     }
 }
 
-/// 按主控端偏好顺序选择双方都支持的硬件视频编码，无共同格式时回退 JPEG。
+/// 按主控端偏好顺序选择双方都支持的视频编码（硬件 H.264/H.265 优先，其次
+/// 软件 AV1/VP9/VP8），无共同格式时回退 JPEG。
 fn negotiate_video_codec(requested: &[VideoCodecKind]) -> VideoCodec {
     if requested.is_empty() {
         return VideoCodec::Jpeg;
     }
-    let supported = supported_hardware_encode_codecs();
+    let supported = supported_video_encode_codecs();
     for kind in requested {
         let codec = platform_video_codec(*kind);
         if codec != VideoCodec::Jpeg && supported.contains(&codec) {
@@ -2677,7 +2684,7 @@ fn negotiate_video_codec(requested: &[VideoCodecKind]) -> VideoCodec {
     VideoCodec::Jpeg
 }
 
-/// 推流线程主循环（支持显示器切换、缩放、硬件 H.264/H.265 编码与视频 QoS 自适应）。
+/// 推流线程主循环（支持显示器切换、缩放、多格式硬件/软件视频编码与视频 QoS 自适应）。
 fn stream_loop(
     slot: &Mutex<ScreenSlot>,
     writer: &Mutex<Conn>,
@@ -2709,10 +2716,10 @@ fn stream_loop(
     let mut qos_bytes: u64 = 0;
     let mut last_qos_tick = Instant::now();
     let mut last_privacy_sync = Instant::now() - Duration::from_millis(200);
-    // 本次协商的硬件编码器：分辨率变化时重建；创建/编码失败时回退 JPEG
+    // 本次协商的视频编码器：分辨率变化时重建；创建/编码失败时回退 JPEG
     let mut active_codec = negotiated_codec;
     let mut hw_encoder: Option<(u16, u16, Box<dyn VideoEncoder>)> = None;
-    // 硬件编码器当前目标码率（kbps）：Some 表示由编码器控制码率，None 表示使用实际发送码率估算
+    // 视频编码器当前目标码率（kbps）：Some 表示由编码器控制码率，None 表示使用实际发送码率估算
     let mut hw_bitrate_kbps: Option<u32> = None;
     let mut hw_bitrate_dynamic_supported = true;
     let mut force_keyframe = true;
@@ -2746,7 +2753,7 @@ fn stream_loop(
             qos_window_start = Instant::now();
             let probe = {
                 let mut runtime = lock_mutex(qos);
-                // 与 RustDesk 一致：硬件编码器使用目标码率（由比例变化时更新），JPEG 使用实际估算码率
+                // 与 RustDesk 一致：非 JPEG 编码器使用目标码率（由比例变化时更新），JPEG 使用实际估算码率
                 if hw_bitrate_kbps.is_none() {
                     runtime.qos.store_bitrate(bitrate_kbps);
                 }
@@ -2855,7 +2862,7 @@ fn stream_loop(
             continue;
         }
 
-        // 3. 可选缩小，然后按协商结果走硬件 H.264/H.265 或回退软件 JPEG
+        // 3. 可选缩小，然后按协商结果走硬件 H.264/H.265、软件 VP8/VP9/AV1 或回退软件 JPEG
         let (scaled_rgb, src_w, src_h) = if scale < 100 {
             match downscale_rgb(&frame.rgb, frame.width, frame.height, scale) {
                 Ok((scaled, w, h)) => (Some(scaled), w as u16, h as u16),
@@ -2873,7 +2880,7 @@ fn stream_loop(
 
         let mut encoded: Option<(u16, u16, VideoCodec, Vec<u8>)> = None;
         if active_codec != VideoCodec::Jpeg {
-            // 硬件编码器要求偶数宽高，奇数尺寸向下取偶（采集/缩放通常已是偶数）
+            // 硬件 MFT 与 libvpx/libaom 均要求偶数宽高，奇数尺寸向下取偶（采集/缩放通常已是偶数）
             let out_w = (src_w & !1).max(2);
             let out_h = (src_h & !1).max(2);
             let need_recreate = hw_encoder
@@ -2883,15 +2890,12 @@ fn stream_loop(
             if need_recreate {
                 hw_encoder = None;
                 hw_bitrate_dynamic_supported = true;
-                // 与 RustDesk 的 base_bitrate × 画质比例 + 低码率倍率一致
-                let bitrate_kbps = hardware_bitrate_kbps(
-                    u32::from(out_w),
-                    u32::from(out_h),
-                    ratio,
-                    active_codec == VideoCodec::H264,
-                )
-                .clamp(200, 20_000);
-                match create_hardware_encoder(
+                // 参照 RustDesk：base_bitrate × 画质比例，硬件 H.264/H.265 再按码率区间
+                // 施加倍率，软件 VP8/VP9/AV1 直接使用基准码率乘比例
+                let bitrate_kbps =
+                    codec_bitrate_kbps(active_codec, u32::from(out_w), u32::from(out_h), ratio)
+                        .clamp(200, 20_000);
+                match create_video_encoder(
                     active_codec,
                     u32::from(out_w),
                     u32::from(out_h),
@@ -2913,7 +2917,7 @@ fn stream_loop(
                         force_keyframe = true;
                     }
                     Err(e) => {
-                        log::warn!("创建硬件视频编码器失败，回退 JPEG: {e}");
+                        log::warn!("创建视频编码器失败，回退 JPEG: {e}");
                         hw_bitrate_kbps = None;
                         hw_bitrate_dynamic_supported = false;
                         active_codec = VideoCodec::Jpeg;
@@ -2921,25 +2925,22 @@ fn stream_loop(
                 }
             }
             if let Some((w, h, enc)) = hw_encoder.as_mut() {
-                // 参照 RustDesk 的 check_qos：码率比例变化时通过 ICodecAPI 运行时更新编码器码率
+                // 参照 RustDesk 的 check_qos：码率比例变化时运行时更新编码器码率
+                // （硬件编码走 ICodecAPI，VPX 走 reconfigure，AV1 走 aom reconfigure）
                 if hw_bitrate_dynamic_supported {
-                    let target_kbps = hardware_bitrate_kbps(
-                        u32::from(*w),
-                        u32::from(*h),
-                        ratio,
-                        active_codec == VideoCodec::H264,
-                    )
-                    .clamp(200, 20_000);
+                    let target_kbps =
+                        codec_bitrate_kbps(active_codec, u32::from(*w), u32::from(*h), ratio)
+                            .clamp(200, 20_000);
                     if hw_bitrate_kbps != Some(target_kbps) {
                         match enc.set_bitrate(target_kbps) {
                             Ok(()) => {
-                                log::info!("硬件编码器运行时码率调整为 {target_kbps}kbps");
+                                log::info!("视频编码器运行时码率调整为 {target_kbps}kbps");
                                 hw_bitrate_kbps = Some(target_kbps);
                                 lock_mutex(qos).qos.store_bitrate(target_kbps);
                             }
                             Err(e) => {
-                                // 与 RustDesk 一致：不支持运行时调整码率时忽略失败，不中断硬件编码
-                                log::warn!("硬件编码器不支持运行时调整码率，保持初始码率: {e}");
+                                // 与 RustDesk 一致：不支持运行时调整码率时忽略失败，不中断视频编码
+                                log::warn!("视频编码器不支持运行时调整码率，保持初始码率: {e}");
                                 hw_bitrate_dynamic_supported = false;
                                 hw_bitrate_kbps = None;
                             }
@@ -2963,7 +2964,7 @@ fn stream_loop(
                         encoded = Some((*w, *h, active_codec, data));
                     }
                     Err(e) => {
-                        log::warn!("硬件视频编码失败，回退 JPEG: {e}");
+                        log::warn!("视频编码失败，回退 JPEG: {e}");
                         hw_encoder = None;
                         hw_bitrate_kbps = None;
                         hw_bitrate_dynamic_supported = false;
@@ -2990,7 +2991,7 @@ fn stream_loop(
             if frame_codec == VideoCodec::Jpeg {
                 rec.write_frame_data(ts_ms, enc_w, enc_h, slot_display, &frame_data);
             } else if rec.is_recording() {
-                // 硬件编码帧写入 MJPEG AVI 录像前转成 JPEG，仅在录制开启时产生额外编码开销
+                // 非 JPEG 编码帧写入 MJPEG AVI 录像前转成 JPEG，仅在录制开启时产生额外编码开销
                 let mut record_jpeg = Vec::new();
                 if let Err(e) = encode_jpeg(rgb_slice, src_w, src_h, 80, &mut record_jpeg) {
                     log::warn!("传入会话录像 JPEG 转码失败: {e}");
@@ -3512,8 +3513,14 @@ mod tests {
             negotiate_video_codec(&[VideoCodecKind::Jpeg]),
             VideoCodec::Jpeg
         );
-        let supported = supported_hardware_encode_codecs();
-        for kind in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+        let supported = supported_video_encode_codecs();
+        for kind in [
+            VideoCodecKind::H264,
+            VideoCodecKind::Hevc,
+            VideoCodecKind::Vp8,
+            VideoCodecKind::Vp9,
+            VideoCodecKind::Av1,
+        ] {
             let codec = platform_video_codec(kind);
             let chosen = negotiate_video_codec(&[kind]);
             if supported.contains(&codec) {
@@ -3527,6 +3534,30 @@ mod tests {
                 );
             }
         }
+        // 软件编码格式必须可用；优先按主控端列出的顺序选择
+        for kind in [
+            VideoCodecKind::Vp8,
+            VideoCodecKind::Vp9,
+            VideoCodecKind::Av1,
+        ] {
+            assert_eq!(negotiate_video_codec(&[kind]), platform_video_codec(kind));
+        }
+        assert_eq!(
+            negotiate_video_codec(&[
+                VideoCodecKind::Av1,
+                VideoCodecKind::Vp9,
+                VideoCodecKind::Vp8
+            ]),
+            VideoCodec::Av1
+        );
+        assert_eq!(
+            negotiate_video_codec(&[
+                VideoCodecKind::Vp8,
+                VideoCodecKind::Vp9,
+                VideoCodecKind::Av1
+            ]),
+            VideoCodec::Vp8
+        );
         if supported.contains(&VideoCodec::H264) && supported.contains(&VideoCodec::Hevc) {
             assert_eq!(
                 negotiate_video_codec(&[VideoCodecKind::Hevc, VideoCodecKind::H264]),

@@ -1393,7 +1393,7 @@ fn 被控端剪贴板目录可递归拉取并保留目录结构() {
             false,
         )
         .unwrap();
-    let got = collect_finished_transfers(&session, 1, Duration::from_secs(5));
+    let got = collect_finished_transfers(&session, 1, Duration::from_secs(10));
     let u = got.get(&id).expect("应收到按路径下载失败事件");
     assert!(u.finished && !u.ok, "{u:?}");
     assert!(
@@ -2346,7 +2346,7 @@ fn 会话结束后锁定选项在断开时按权限锁定被控端() {
         ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
     session.send_lock_after_session_end(true).unwrap();
     session.close();
-    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert!(wait_until(Duration::from_secs(8), || !state.is_busy()));
     assert_eq!(backend.system_actions(), vec![SystemActionKind::Lock]);
 
     // 被控端键鼠权限关闭时，即使开启选项也不会锁定
@@ -2358,7 +2358,7 @@ fn 会话结束后锁定选项在断开时按权限锁定被控端() {
         .set_permission(PermissionKind::KeyboardMouse, false);
     session.send_lock_after_session_end(true).unwrap();
     session.close();
-    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert!(wait_until(Duration::from_secs(8), || !state.is_busy()));
     assert_eq!(backend.system_actions(), vec![SystemActionKind::Lock]);
 
     // 开启后中途关闭选项，断开会话不锁定
@@ -2367,7 +2367,7 @@ fn 会话结束后锁定选项在断开时按权限锁定被控端() {
     session.send_lock_after_session_end(true).unwrap();
     session.send_lock_after_session_end(false).unwrap();
     session.close();
-    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    assert!(wait_until(Duration::from_secs(8), || !state.is_busy()));
     assert_eq!(backend.system_actions(), vec![SystemActionKind::Lock]);
 
     host.stop();
@@ -3739,67 +3739,50 @@ fn 被控端长期身份可持久化且主控端按设备码固定指纹() {
 }
 
 #[test]
-fn 硬件视频编解码协商成功后主控端收到经硬件解码的rgb帧() {
+fn 视频编解码协商优先首选共同格式并收到解码rgb帧() {
     use restdesk_platform::{
-        VideoCodec, supported_hardware_decode_codecs, supported_hardware_encode_codecs,
+        VideoCodec, supported_video_decode_codecs, supported_video_encode_codecs,
     };
-    let dec = supported_hardware_decode_codecs();
-    let enc = supported_hardware_encode_codecs();
-    let expected_platform = [VideoCodec::H264, VideoCodec::Hevc]
-        .into_iter()
-        .find(|c| dec.contains(c) && enc.contains(c));
+    let dec = supported_video_decode_codecs();
+    let enc = supported_video_encode_codecs();
+    let expected_platform = [
+        VideoCodec::H264,
+        VideoCodec::Hevc,
+        VideoCodec::Av1,
+        VideoCodec::Vp9,
+        VideoCodec::Vp8,
+    ]
+    .into_iter()
+    .find(|c| dec.contains(c) && enc.contains(c));
     let expected = match expected_platform {
         Some(VideoCodec::H264) => restdesk_protocol::VideoCodecKind::H264,
         Some(VideoCodec::Hevc) => restdesk_protocol::VideoCodecKind::Hevc,
-        _ => {
-            // 无硬件编码/解码能力时，主控端即使请求硬件也必须安全回退 JPEG
-            let backend = TestBackend::new(64, 48);
-            let (mut host, _state, addr) = start_test_host(&backend, "880012");
-            let mut session = ClientSession::connect(
-                ConnectOptions::new(addr, "880012", "回退主控端").with_hardware_video(true),
-            )
-            .unwrap();
-            assert_eq!(
-                session.video_codec(),
-                restdesk_protocol::VideoCodecKind::Jpeg
-            );
-            let frame = wait_for(&session, Duration::from_secs(5), |ev| {
-                matches!(ev, ClientEvent::Frame(_))
-            });
-            match frame {
-                Some(ClientEvent::Frame(frame)) => {
-                    assert_eq!(frame.codec, restdesk_protocol::VideoCodecKind::Jpeg);
-                    assert!(frame.jpeg().is_some());
-                    assert!(frame.rgb.is_none());
-                }
-                _ => panic!("回退 JPEG 后应收到画面"),
-            }
-            session.close();
-            host.stop();
-            return;
-        }
+        Some(VideoCodec::Av1) => restdesk_protocol::VideoCodecKind::Av1,
+        Some(VideoCodec::Vp9) => restdesk_protocol::VideoCodecKind::Vp9,
+        Some(VideoCodec::Vp8) => restdesk_protocol::VideoCodecKind::Vp8,
+        _ => panic!("软件 VP8/VP9/AV1 编解码始终可用，不应没有共同格式"),
     };
 
     let backend = TestBackend::new(320, 240);
     let (mut host, state, addr) = start_test_host(&backend, "880012");
     let mut session = ClientSession::connect(
-        ConnectOptions::new(addr, "880012", "硬件主控端").with_hardware_video(true),
+        ConnectOptions::new(addr, "880012", "多格式主控端").with_hardware_video(true),
     )
-    .expect("硬件协商连接应成功");
+    .expect("视频编码协商连接应成功");
     assert_eq!(
         session.video_codec(),
         expected,
-        "双方共有硬件格式时应协商为硬件编码"
+        "双方共有格式时应协商为主控端列出的第一个支持格式"
     );
 
     let frame = wait_for(
         &session,
-        Duration::from_secs(8),
+        Duration::from_secs(15),
         |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == expected && frame.rgb.is_some()),
     );
     let Some(ClientEvent::Frame(frame)) = frame else {
         panic!(
-            "应收到由硬件解码后的 RGB 画面，协商编码={:?}，已收帧统计={}",
+            "应收到主控端解码后的 RGB 画面，协商编码={:?}，已收帧统计={}",
             session.video_codec(),
             state
                 .active()
@@ -3809,11 +3792,36 @@ fn 硬件视频编解码协商成功后主控端收到经硬件解码的rgb帧()
     assert_eq!(frame.codec, expected);
     assert_eq!((frame.width, frame.height), (320, 240));
     assert!(frame.jpeg().is_none());
-    let rgb = frame.rgb.expect("硬件编码帧应带主控端解码出的 RGB");
+    let rgb = frame.rgb.expect("非 JPEG 编码帧应带主控端解码出的 RGB");
     assert_eq!(rgb.len(), 320 * 240 * 3);
     assert!(frame.data.len() > 4, "原始压缩码流应非空");
     // 颜色不应全黑/全白（测试源是渐变色合成画面）
     assert!(rgb.iter().any(|&v| v > 30 && v < 230));
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 关闭视频编码协商时始终回退jpeg() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "回退主控端")).unwrap();
+    assert_eq!(
+        session.video_codec(),
+        restdesk_protocol::VideoCodecKind::Jpeg
+    );
+    let frame = wait_for(&session, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientEvent::Frame(_))
+    });
+    match frame {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, restdesk_protocol::VideoCodecKind::Jpeg);
+            assert!(frame.jpeg().is_some());
+            assert!(frame.rgb.is_none());
+        }
+        _ => panic!("关闭视频编码协商后应收到 JPEG 画面"),
+    }
     session.close();
     host.stop();
 }

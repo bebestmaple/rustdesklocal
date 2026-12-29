@@ -70,6 +70,9 @@ fn subtype_for(codec: VideoCodec) -> Result<GUID, String> {
         VideoCodec::H264 => Ok(windows::Win32::Media::MediaFoundation::MFVideoFormat_H264),
         VideoCodec::Hevc => Ok(windows::Win32::Media::MediaFoundation::MFVideoFormat_HEVC),
         VideoCodec::Jpeg => Err("JPEG 不使用硬件 MFT 编解码".to_string()),
+        VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Av1 => {
+            Err(format!("{} 使用软件编解码，不走硬件 MFT", codec.name()))
+        }
     }
 }
 

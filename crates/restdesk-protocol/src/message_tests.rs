@@ -181,7 +181,13 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         switch_uuid: "0123456789abcdef0123456789abcdef".into(),
         conn_type: ConnType::Desktop,
         client_ephemeral_pub: "ab".repeat(32),
-        video_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        video_codecs: vec![
+            VideoCodecKind::H264,
+            VideoCodecKind::Hevc,
+            VideoCodecKind::Vp8,
+            VideoCodecKind::Vp9,
+            VideoCodecKind::Av1,
+        ],
     };
     let bytes = encode_msg(&req).unwrap();
     assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
@@ -205,7 +211,13 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         decode_msg::<AuthRequest>(&encode_msg(&req).unwrap())
             .unwrap()
             .video_codecs,
-        vec![VideoCodecKind::H264, VideoCodecKind::Hevc]
+        vec![
+            VideoCodecKind::H264,
+            VideoCodecKind::Hevc,
+            VideoCodecKind::Vp8,
+            VideoCodecKind::Vp9,
+            VideoCodecKind::Av1
+        ]
     );
 
     // 递归包含控制端 UUID 与消息校验
@@ -437,6 +449,32 @@ fn 视频负载往返且头部为大端() {
         decode_video_payload(&bad),
         Err(ProtocolError::InvalidVideoPayload)
     );
+}
+
+#[test]
+fn 软件视频编码编号与名称保持稳定() {
+    for (codec, code, name) in [
+        (VideoCodecKind::Jpeg, 0u8, "JPEG"),
+        (VideoCodecKind::H264, 1, "H.264"),
+        (VideoCodecKind::Hevc, 2, "H.265"),
+        (VideoCodecKind::Vp8, 3, "VP8"),
+        (VideoCodecKind::Vp9, 4, "VP9"),
+        (VideoCodecKind::Av1, 5, "AV1"),
+    ] {
+        assert_eq!(codec.code(), code);
+        assert_eq!(VideoCodecKind::from_code(code).unwrap(), codec);
+        assert_eq!(VideoCodecKind::from_code_opt(code), Some(codec));
+        assert_eq!(codec.name(), name);
+        let payload = encode_video_payload(codec, 9, 99, 320, 240, &[1, 2, 3]);
+        let decoded = decode_video_payload(&payload).unwrap();
+        assert_eq!(decoded.codec, codec);
+        assert_eq!(decoded.data, &[1, 2, 3]);
+    }
+    assert_eq!(
+        VideoCodecKind::from_code(6),
+        Err(ProtocolError::InvalidVideoPayload)
+    );
+    assert_eq!(VideoCodecKind::from_code_opt(6), None);
 }
 
 #[test]

@@ -38,12 +38,14 @@ mod windows_dxgi;
 #[cfg(windows)]
 mod windows_mag;
 #[cfg(windows)]
+mod windows_software_video;
+#[cfg(windows)]
 mod windows_video;
 
 pub use video_codec::{
-    DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder, base_bitrate_kbps, create_hardware_decoder,
-    create_hardware_encoder, hardware_bitrate_kbps, supported_hardware_decode_codecs,
-    supported_hardware_encode_codecs,
+    DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder, base_bitrate_kbps, codec_bitrate_kbps,
+    create_video_decoder, create_video_encoder, hardware_bitrate_kbps, software_bitrate_kbps,
+    supported_video_decode_codecs, supported_video_encode_codecs,
 };
 
 use std::fmt;

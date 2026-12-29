@@ -78,6 +78,9 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
         restdesk_protocol::VideoCodecKind::Jpeg => "JPEG",
         restdesk_protocol::VideoCodecKind::H264 => "H.264 硬件",
         restdesk_protocol::VideoCodecKind::Hevc => "H.265 硬件",
+        restdesk_protocol::VideoCodecKind::Vp8 => "VP8 软件",
+        restdesk_protocol::VideoCodecKind::Vp9 => "VP9 软件",
+        restdesk_protocol::VideoCodecKind::Av1 => "AV1 软件",
     }
     .to_string();
     let started = Instant::now();

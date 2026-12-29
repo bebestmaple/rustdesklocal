@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/restdesk-protocol",
+members = [    "crates/restdesk-protocol",
     "crates/restdesk-transport",
     "crates/restdesk-platform",
     "crates/restdesk-recording",
@@ -10,6 +9,8 @@ members = [
     "crates/restdesk-update",
     "crates/restdesk-app",
 ]
+# 本地修补版 libvpx 绑定（显式关闭 VP9 先读缓冲，避免首帧与操作延迟）
+exclude = ["vendor/shiguredo_libvpx"]
 
 [workspace.package]
 version = "0.1.0"
@@ -46,6 +47,9 @@ if-addrs = "0.13"
 # 远程音频：Windows 使用 WASAPI 环回采集/输出，Opus 编解码使用纯 Rust 实现（无需系统库）
 cpal = "0.18"
 opus-pure = "0.2.7"
+# 软件视频编解码：VP8/VP9 使用 libvpx（本地修补版关闭 VP9 先读缓冲），AV1 使用 libaom（与 RustDesk 软件编码路径一致）
+shiguredo_libvpx = { path = "vendor/shiguredo_libvpx" }
+shiguredo_aom = "=2026.3.0"
 
 # 桌面 GUI（只启用 glow 渲染后端，避免引入 wgpu 以缩短编译时间）
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::audio_codec::VoiceCaptureHandle;
 use restdesk_platform::{
-    VideoCodec, VideoDecoder, create_hardware_decoder, supported_hardware_decode_codecs,
+    VideoCodec, VideoDecoder, create_video_decoder, supported_video_decode_codecs,
 };
 use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
@@ -81,6 +81,9 @@ fn platform_codec_to_kind(codec: VideoCodec) -> VideoCodecKind {
         VideoCodec::Jpeg => VideoCodecKind::Jpeg,
         VideoCodec::H264 => VideoCodecKind::H264,
         VideoCodec::Hevc => VideoCodecKind::Hevc,
+        VideoCodec::Vp8 => VideoCodecKind::Vp8,
+        VideoCodec::Vp9 => VideoCodecKind::Vp9,
+        VideoCodec::Av1 => VideoCodecKind::Av1,
     }
 }
 
@@ -90,21 +93,25 @@ fn kind_to_platform_codec(kind: VideoCodecKind) -> VideoCodec {
         VideoCodecKind::Jpeg => VideoCodec::Jpeg,
         VideoCodecKind::H264 => VideoCodec::H264,
         VideoCodecKind::Hevc => VideoCodec::Hevc,
+        VideoCodecKind::Vp8 => VideoCodec::Vp8,
+        VideoCodecKind::Vp9 => VideoCodec::Vp9,
+        VideoCodecKind::Av1 => VideoCodec::Av1,
     }
 }
 
-/// 主控端读线程持有的硬件解码器（同一时刻只服务一个码流；尺寸或格式变化时重建）。
-struct HardwareDecoderSlot {
+/// 主控端读线程持有的视频解码器（同一时刻只服务一个码流；尺寸或格式变化时重建）。
+struct VideoDecoderSlot {
     kind: VideoCodecKind,
     width: u16,
     height: u16,
     decoder: Box<dyn VideoDecoder>,
 }
 
-/// 把收到的视频帧还原为待展示帧：JPEG 直接透传，H.264/H.265 走硬件解码并回填 RGB。
+/// 把收到的视频帧还原为待展示帧：JPEG 直接透传，H.264/H.265 走硬件解码，
+/// VP8/VP9/AV1 走软件解码并回填 RGB。
 fn decode_incoming_frame(
     frame: restdesk_protocol::VideoFrameData<'_>,
-    slot: &mut Option<HardwareDecoderSlot>,
+    slot: &mut Option<VideoDecoderSlot>,
 ) -> Result<Option<OwnedVideoFrame>, String> {
     if frame.codec == VideoCodecKind::Jpeg {
         return Ok(Some(frame.to_owned_frame()));
@@ -116,14 +123,14 @@ fn decode_incoming_frame(
     if need_new {
         *slot = None;
         let codec = kind_to_platform_codec(frame.codec);
-        let decoder = create_hardware_decoder(codec, frame.width, frame.height)?;
+        let decoder = create_video_decoder(codec, frame.width, frame.height)?;
         log::info!(
             "主控端启用{}，分辨率 {}x{}",
             decoder.description(),
             frame.width,
             frame.height
         );
-        *slot = Some(HardwareDecoderSlot {
+        *slot = Some(VideoDecoderSlot {
             kind: frame.codec,
             width: frame.width,
             height: frame.height,
@@ -142,7 +149,7 @@ fn decode_incoming_frame(
     let expected = usize::from(frame.width) * usize::from(frame.height) * 3;
     if decoded.rgb.len() != expected {
         return Err(format!(
-            "硬件解码输出尺寸异常：{}x{} 输出 {} 字节，期望 {} 字节",
+            "视频解码输出尺寸异常：{}x{} 输出 {} 字节，期望 {} 字节",
             decoded.width,
             decoded.height,
             decoded.rgb.len(),
@@ -226,7 +233,8 @@ pub struct ConnectOptions {
     pub conn_type: ConnType,
     /// 按被控端设备码固定的长期身份公钥（十六进制）；首次连接留空按 TOFU 接受并固定
     pub pinned_host_identities: HashMap<String, String>,
-    /// 是否向被控端通告本机可用的硬件视频解码能力（H.264/H.265）；关闭时始终使用 JPEG
+    /// 是否向被控端通告本机可用的视频解码能力（硬件 H.264/H.265 + 软件 AV1/VP9/VP8）；
+    /// 关闭时始终使用 JPEG
     pub hardware_video: bool,
 }
 
@@ -260,7 +268,7 @@ impl ConnectOptions {
         self
     }
 
-    /// 启用/关闭硬件视频编解码协商（默认关闭，桌面端连接默认开启）。
+    /// 启用/关闭视频编解码协商（默认关闭，桌面端连接默认开启）。
     pub fn with_hardware_video(mut self, enabled: bool) -> Self {
         self.hardware_video = enabled;
         self
@@ -653,7 +661,7 @@ pub struct ClientSession {
     voice: Arc<VoiceCallState>,
     /// 本次会话被控端长期身份公钥（十六进制，首次连接后可写入本地固定表）
     host_identity_pub: String,
-    /// 本次会话协商的视频编码格式（JPEG 或硬件 H.264/H.265）
+    /// 本次会话协商的视频编码格式（JPEG、硬件 H.264/H.265 或软件 AV1/VP9/VP8）
     video_codec: VideoCodecKind,
 }
 
@@ -735,14 +743,21 @@ impl ClientSession {
             .map(|grant| grant.token.clone())
             .unwrap_or_default();
         let view_camera = options.conn_type == ConnType::ViewCamera;
-        // 仅向被控端通告本机实际具备硬件解码能力的格式，优先 H.264 再 H.265
+        // 仅向被控端通告本机实际具备解码能力的格式：硬件 H.264/H.265 优先，
+        // 其次软件 AV1/VP9/VP8（与 RustDesk 自动偏好顺序一致）
         let advertised_video_codecs: Vec<VideoCodecKind> = if options.hardware_video {
-            let supported = supported_hardware_decode_codecs();
-            [VideoCodec::H264, VideoCodec::Hevc]
-                .into_iter()
-                .filter(|codec| supported.contains(codec))
-                .map(platform_codec_to_kind)
-                .collect()
+            let supported = supported_video_decode_codecs();
+            [
+                VideoCodec::H264,
+                VideoCodec::Hevc,
+                VideoCodec::Av1,
+                VideoCodec::Vp9,
+                VideoCodec::Vp8,
+            ]
+            .into_iter()
+            .filter(|codec| supported.contains(codec))
+            .map(platform_codec_to_kind)
+            .collect()
         } else {
             Vec::new()
         };
@@ -2291,7 +2306,7 @@ fn reader_loop(
     let mut clipboard_chunks = ClipboardChunkReassembler::new();
     // 当前正在观看的显示器信息，用于判断热插拔后是否需要重建采集源
     let mut current_info: Option<DisplayInfo> = None;
-    let mut hw_decoder: Option<HardwareDecoderSlot> = None;
+    let mut video_decoder: Option<VideoDecoderSlot> = None;
     let mut fallback_requested = false;
     while !stop.load(Ordering::Relaxed) {
         match conn.read_frame() {
@@ -2300,7 +2315,7 @@ fn reader_loop(
                 match kind {
                     FrameKind::VideoFrame => match decode_video_payload(&payload) {
                         Ok(frame) => {
-                            // 只接受协商过的硬件编码（JPEG 可在任意时刻作为回退）；否则按异常帧忽略并请求回退
+                            // 只接受协商过的编码格式（JPEG 可在任意时刻作为回退）；否则按异常帧忽略并请求回退
                             if frame.codec != VideoCodecKind::Jpeg
                                 && frame.codec != negotiated_video_codec
                             {
@@ -2316,7 +2331,7 @@ fn reader_loop(
                                 }
                                 continue;
                             }
-                            match decode_incoming_frame(frame, &mut hw_decoder) {
+                            match decode_incoming_frame(frame, &mut video_decoder) {
                                 Ok(Some(owned)) => {
                                     // 录制开启时先投递到后台写线程，再交给界面消费
                                     recorder.write_frame(&owned, current_display);
@@ -2327,8 +2342,8 @@ fn reader_loop(
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
-                                    log::warn!("硬件视频帧解码失败（帧序号 {}）: {e}", frame.seq);
-                                    hw_decoder = None;
+                                    log::warn!("视频帧解码失败（帧序号 {}）: {e}", frame.seq);
+                                    video_decoder = None;
                                     // 仅在首次失败时请求被控端回退 JPEG，避免逐帧刷请求
                                     if !fallback_requested {
                                         fallback_requested = true;
@@ -3040,5 +3055,50 @@ mod tests {
         assert!(is_cancelled(&cancelled, 1));
         lock_mutex(&cancelled).remove(&1);
         assert!(!is_cancelled(&cancelled, 1));
+    }
+
+    #[test]
+    fn 软件视频vp8_vp9_av1帧可经主控端解码回填rgb() {
+        use restdesk_platform::{VideoCodec, create_video_encoder};
+        use restdesk_protocol::{decode_video_payload, encode_video_payload};
+
+        let width = 64u32;
+        let height = 48u32;
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 3) as usize;
+                rgb[idx] = (x * 4) as u8;
+                rgb[idx + 1] = (y * 5) as u8;
+                rgb[idx + 2] = 120;
+            }
+        }
+        for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
+            let kind = platform_codec_to_kind(codec);
+            assert_eq!(kind_to_platform_codec(kind), codec);
+            let mut encoder = create_video_encoder(codec, width, height, 30, 800)
+                .unwrap_or_else(|e| panic!("创建 {} 编码器失败: {e}", codec.name()));
+            let encoded = encoder
+                .encode_rgb(&rgb, width, height, 0, true)
+                .unwrap_or_else(|e| panic!("{} 编码失败: {e}", codec.name()));
+            assert!(!encoded.is_empty(), "{} 首帧应输出码流", codec.name());
+            let payload = encode_video_payload(kind, 1, 0, width as u16, height as u16, &encoded);
+            let frame = decode_video_payload(&payload).unwrap();
+            let mut slot = None;
+            let decoded = decode_incoming_frame(frame, &mut slot)
+                .unwrap_or_else(|e| panic!("{} 主控端解码失败: {e}", codec.name()))
+                .unwrap_or_else(|| panic!("{} 主控端未输出解码帧", codec.name()));
+            assert_eq!(decoded.codec, kind);
+            assert_eq!(
+                (decoded.width, decoded.height),
+                (width as u16, height as u16)
+            );
+            assert!(decoded.jpeg().is_none());
+            let decoded_rgb = decoded.rgb.as_ref().expect("软件解码帧应带 RGB");
+            assert_eq!(decoded_rgb.len(), (width * height * 3) as usize);
+            // 解码后不应是纯黑帧
+            assert!(decoded_rgb.iter().any(|&v| v > 20));
+            assert!(slot.is_some(), "解码槽应缓存软件解码器以便复用");
+        }
     }
 }

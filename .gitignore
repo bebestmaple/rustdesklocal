@@ -16,8 +16,9 @@ lcov.info
 /perf.data*
 /flamegraph.svg
 
-# 第三方源码与依赖缓存
-/vendor/
+# 第三方源码与依赖缓存（仅纳入本地修补后作为 path 依赖的 crate）
+/vendor/*
+!/vendor/shiguredo_libvpx/
 /research/
 .cargo/registry/
 .cargo/git/

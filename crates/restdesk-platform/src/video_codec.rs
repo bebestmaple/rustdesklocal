@@ -1,4 +1,5 @@
-//! 视频编解码公共抽象：优先硬件 H.264/H.265，不支持或失败时回退 JPEG。
+//! 视频编解码公共抽象：硬件 H.264/H.265 优先，软件 VP8/VP9/AV1 作为多格式与回退路径，
+//! 全部不可用时回退 JPEG。
 //!
 //! 平台层只负责编码/解码与能力探测，协议协商与回退策略由主控端/被控端决定。
 
@@ -12,6 +13,12 @@ pub enum VideoCodec {
     H264,
     /// H.265 / HEVC
     Hevc,
+    /// VP8（libvpx 软件编解码）
+    Vp8,
+    /// VP9（libvpx 软件编解码）
+    Vp9,
+    /// AV1（libaom 软件编解码）
+    Av1,
 }
 
 impl VideoCodec {
@@ -21,6 +28,9 @@ impl VideoCodec {
             Self::Jpeg => 0,
             Self::H264 => 1,
             Self::Hevc => 2,
+            Self::Vp8 => 3,
+            Self::Vp9 => 4,
+            Self::Av1 => 5,
         }
     }
 
@@ -30,6 +40,9 @@ impl VideoCodec {
             0 => Some(Self::Jpeg),
             1 => Some(Self::H264),
             2 => Some(Self::Hevc),
+            3 => Some(Self::Vp8),
+            4 => Some(Self::Vp9),
+            5 => Some(Self::Av1),
             _ => None,
         }
     }
@@ -40,11 +53,19 @@ impl VideoCodec {
             Self::Jpeg => "JPEG",
             Self::H264 => "H.264",
             Self::Hevc => "H.265",
+            Self::Vp8 => "VP8",
+            Self::Vp9 => "VP9",
+            Self::Av1 => "AV1",
         }
+    }
+
+    /// 是否使用 libvpx/libaom 软件编解码路径。
+    pub fn is_software_video(self) -> bool {
+        matches!(self, Self::Vp8 | Self::Vp9 | Self::Av1)
     }
 }
 
-/// 硬件解码得到的一帧 RGB 图像（width * height * 3）。
+/// 解码得到的一帧 RGB 图像（width * height * 3）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedRgb {
     pub width: u32,
@@ -79,7 +100,7 @@ pub fn base_bitrate_kbps(width: u32, height: u32) -> u32 {
     bitrate.max(1)
 }
 
-/// 参照 RustDesk `calc_bitrate`：基准码率乘以 QoS 比例，并为低码率 H.264 留出更高倍率。
+/// 参照 RustDesk `calc_bitrate`：基准码率乘以 QoS 比例，并为低码率 H.264/H.265 留出倍率。
 pub fn hardware_bitrate_kbps(width: u32, height: u32, ratio: f32, h264: bool) -> u32 {
     let baseline = base_bitrate_kbps(width, height) as f32 * ratio.max(0.01);
     let factor = if baseline > 2000.0 {
@@ -93,7 +114,28 @@ pub fn hardware_bitrate_kbps(width: u32, height: u32, ratio: f32, h264: bool) ->
     (baseline * factor).round().clamp(1.0, 200_000.0) as u32
 }
 
-/// 视频编码器：输入 RGB24 帧，输出带 Annex B 起始码的压缩码流。
+/// 软件编码器码率：与 RustDesk `VpxEncoder/AomEncoder::bitrate` 一致，直接为
+/// `base_bitrate × QoS 比例`，不叠加 H.264/H.265 硬件倍率。
+pub fn software_bitrate_kbps(width: u32, height: u32, ratio: f32) -> u32 {
+    (base_bitrate_kbps(width, height) as f32 * ratio.max(0.01))
+        .round()
+        .clamp(1.0, 200_000.0) as u32
+}
+
+/// 按编码格式返回目标码率（JPEG 不使用该接口，兜底返回基准码率）。
+pub fn codec_bitrate_kbps(codec: VideoCodec, width: u32, height: u32, ratio: f32) -> u32 {
+    match codec {
+        VideoCodec::H264 => hardware_bitrate_kbps(width, height, ratio, true),
+        VideoCodec::Hevc => hardware_bitrate_kbps(width, height, ratio, false),
+        VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Av1 => {
+            software_bitrate_kbps(width, height, ratio)
+        }
+        VideoCodec::Jpeg => base_bitrate_kbps(width, height),
+    }
+}
+
+/// 视频编码器：输入 RGB24 帧，输出压缩码流
+/// （H.264/H.265 为 Annex B；VP8/VP9/AV1 为原始帧/OBU 数据）。
 pub trait VideoEncoder {
     fn codec(&self) -> VideoCodec;
     /// 编码器名称/实现描述（用于日志与状态展示）。
@@ -127,8 +169,9 @@ pub trait VideoDecoder {
     ) -> Result<Option<DecodedRgb>, String>;
 }
 
-/// 创建指定格式的硬件编码器。平台不支持或驱动不可用时返回中文错误。
-pub fn create_hardware_encoder(
+/// 创建指定格式的视频编码器：H.264/H.265 走 Windows Media Foundation 硬件编码，
+/// VP8/VP9/AV1 走 libvpx/libaom 软件编码。不可用时返回中文错误。
+pub fn create_video_encoder(
     codec: VideoCodec,
     width: u32,
     height: u32,
@@ -137,37 +180,60 @@ pub fn create_hardware_encoder(
 ) -> Result<Box<dyn VideoEncoder>, String> {
     #[cfg(windows)]
     {
-        crate::windows_video::create_hardware_encoder(codec, width, height, fps, bitrate_kbps)
+        if codec.is_software_video() {
+            crate::windows_software_video::create_software_encoder(
+                codec,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            )
+        } else {
+            crate::windows_video::create_hardware_encoder(codec, width, height, fps, bitrate_kbps)
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = (codec, width, height, fps, bitrate_kbps);
-        Err("当前平台暂不支持硬件视频编码".to_string())
+        Err("当前平台暂不支持视频编码".to_string())
     }
 }
 
-/// 创建指定格式的硬件解码器。平台不支持或驱动不可用时返回中文错误。
-pub fn create_hardware_decoder(
+/// 创建指定格式的视频解码器：H.264/H.265 走硬件解码，VP8/VP9/AV1 走软件解码。
+pub fn create_video_decoder(
     codec: VideoCodec,
     width: u16,
     height: u16,
 ) -> Result<Box<dyn VideoDecoder>, String> {
     #[cfg(windows)]
     {
-        crate::windows_video::create_hardware_decoder(codec, width, height)
+        if codec.is_software_video() {
+            crate::windows_software_video::create_software_decoder(codec, width, height)
+        } else {
+            crate::windows_video::create_hardware_decoder(codec, width, height)
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = (codec, width, height);
-        Err("当前平台暂不支持硬件视频解码".to_string())
+        Err("当前平台暂不支持视频解码".to_string())
     }
 }
 
-/// 探测当前机器可用的硬件解码格式（不含 JPEG），结果在本进程内缓存。
-pub fn supported_hardware_decode_codecs() -> Vec<VideoCodec> {
+/// 探测当前机器可用的视频解码格式（不含 JPEG），结果在本进程内缓存。
+///
+/// 顺序与 RustDesk 自动偏好一致：硬件 H.264/H.265 可用时在前，随后是软件
+/// AV1、VP9、VP8。
+pub fn supported_video_decode_codecs() -> Vec<VideoCodec> {
     #[cfg(windows)]
     {
-        crate::windows_video::supported_hardware_decode_codecs()
+        let mut codecs = crate::windows_video::supported_hardware_decode_codecs();
+        for codec in crate::windows_software_video::supported_software_codecs() {
+            if !codecs.contains(&codec) {
+                codecs.push(codec);
+            }
+        }
+        codecs
     }
     #[cfg(not(windows))]
     {
@@ -175,11 +241,20 @@ pub fn supported_hardware_decode_codecs() -> Vec<VideoCodec> {
     }
 }
 
-/// 探测当前机器可用的硬件编码格式（不含 JPEG），结果在本进程内缓存。
-pub fn supported_hardware_encode_codecs() -> Vec<VideoCodec> {
+/// 探测当前机器可用的视频编码格式（不含 JPEG），结果在本进程内缓存。
+///
+/// 顺序与 RustDesk 自动偏好一致：硬件 H.264/H.265 可用时在前，随后是软件
+/// AV1、VP9、VP8。
+pub fn supported_video_encode_codecs() -> Vec<VideoCodec> {
     #[cfg(windows)]
     {
-        crate::windows_video::supported_hardware_encode_codecs()
+        let mut codecs = crate::windows_video::supported_hardware_encode_codecs();
+        for codec in crate::windows_software_video::supported_software_codecs() {
+            if !codecs.contains(&codec) {
+                codecs.push(codec);
+            }
+        }
+        codecs
     }
     #[cfg(not(windows))]
     {
@@ -200,21 +275,66 @@ mod tests {
         // 1080p 均衡比例 0.67：1389 < 2000，H.264 倍率 2、H.265 倍率 1.5
         assert_eq!(hardware_bitrate_kbps(1920, 1080, 0.67, true), 2778);
         assert_eq!(hardware_bitrate_kbps(1920, 1080, 0.67, false), 2083);
+        // 软件编码器与 RustDesk Vpx/Aom 一致，直接按基准码率乘比例
+        assert_eq!(software_bitrate_kbps(1920, 1080, 0.67), 1389);
+        assert_eq!(codec_bitrate_kbps(VideoCodec::Vp8, 1920, 1080, 0.67), 1389);
+        assert_eq!(codec_bitrate_kbps(VideoCodec::Vp9, 1920, 1080, 0.67), 1389);
+        assert_eq!(codec_bitrate_kbps(VideoCodec::Av1, 1920, 1080, 0.67), 1389);
+        assert_eq!(codec_bitrate_kbps(VideoCodec::H264, 1920, 1080, 0.67), 2778);
+        assert_eq!(codec_bitrate_kbps(VideoCodec::Hevc, 1920, 1080, 0.67), 2083);
         // 高码率区间倍率逐渐回落到 1 附近
         let best = hardware_bitrate_kbps(1920, 1080, 1.5, true);
         assert!(best > 4000 && best < 6219);
         // 拥塞降比例后目标码率应明显下降
         assert!(hardware_bitrate_kbps(1920, 1080, 0.2, true) < best);
+        assert!(software_bitrate_kbps(1920, 1080, 0.2) < software_bitrate_kbps(1920, 1080, 1.5));
+    }
+
+    #[test]
+    fn 视频编码格式编号与名称保持稳定() {
+        for (codec, code, name) in [
+            (VideoCodec::Jpeg, 0, "JPEG"),
+            (VideoCodec::H264, 1, "H.264"),
+            (VideoCodec::Hevc, 2, "H.265"),
+            (VideoCodec::Vp8, 3, "VP8"),
+            (VideoCodec::Vp9, 4, "VP9"),
+            (VideoCodec::Av1, 5, "AV1"),
+        ] {
+            assert_eq!(codec.code(), code);
+            assert_eq!(VideoCodec::from_code(code), Some(codec));
+            assert_eq!(codec.name(), name);
+        }
+        assert_eq!(VideoCodec::from_code(6), None);
+        assert!(VideoCodec::Vp8.is_software_video());
+        assert!(VideoCodec::Vp9.is_software_video());
+        assert!(VideoCodec::Av1.is_software_video());
+        assert!(!VideoCodec::H264.is_software_video());
+        assert!(!VideoCodec::Jpeg.is_software_video());
     }
 
     #[test]
     fn 硬件编码器支持运行时调整码率() {
         // 无硬件 MFT 的环境跳过；有硬件时应能通过 ICodecAPI 修改平均码率
-        if let Ok(mut enc) = create_hardware_encoder(VideoCodec::H264, 640, 480, 30, 800) {
+        if let Ok(mut enc) = create_video_encoder(VideoCodec::H264, 640, 480, 30, 800) {
             enc.set_bitrate(1500)
                 .expect("硬件 H.264 编码器应支持运行时调整码率");
             enc.set_bitrate(600)
                 .expect("硬件 H.264 编码器应支持多次调整码率");
         }
+    }
+
+    #[test]
+    fn 软件视频格式始终出现在能力列表且顺序贴近rustdesk() {
+        let encode = supported_video_encode_codecs();
+        let decode = supported_video_decode_codecs();
+        for codec in [VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::Vp8] {
+            assert!(encode.contains(&codec), "编码能力缺少 {}", codec.name());
+            assert!(decode.contains(&codec), "解码能力缺少 {}", codec.name());
+        }
+        // 软件格式相对顺序为 AV1 > VP9 > VP8
+        let av1 = encode.iter().position(|c| *c == VideoCodec::Av1).unwrap();
+        let vp9 = encode.iter().position(|c| *c == VideoCodec::Vp9).unwrap();
+        let vp8 = encode.iter().position(|c| *c == VideoCodec::Vp8).unwrap();
+        assert!(av1 < vp9 && vp9 < vp8);
     }
 }

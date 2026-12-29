@@ -303,7 +303,7 @@ pub struct AuthRequest {
     pub conn_type: ConnType,
     /// 主控端本次连接临时生成的 X25519 公钥（十六进制，前向保密）
     pub client_ephemeral_pub: String,
-    /// 主控端支持的硬件视频编码格式（按偏好排序；JPEG 始终作为回退，无需列出）
+    /// 主控端支持的视频编码格式（按偏好排序；JPEG 始终作为回退，无需列出）
     pub video_codecs: Vec<VideoCodecKind>,
 }
 
@@ -548,7 +548,8 @@ impl AuthResult {
     }
 }
 
-/// 视频帧编码格式（与 RustDesk 类似：优先硬件 H.264/H.265，不可用时回退 JPEG）。
+/// 视频帧编码格式（参照 RustDesk：优先硬件 H.264/H.265，其次软件 AV1/VP9/VP8，
+/// 全部不可用时回退 JPEG）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum VideoCodecKind {
@@ -559,6 +560,12 @@ pub enum VideoCodecKind {
     H264 = 1,
     /// H.265 / HEVC（Windows Media Foundation 硬件编解码）
     Hevc = 2,
+    /// VP8（libvpx 软件编解码）
+    Vp8 = 3,
+    /// VP9（libvpx 软件编解码）
+    Vp9 = 4,
+    /// AV1（libaom 软件编解码）
+    Av1 = 5,
 }
 
 impl VideoCodecKind {
@@ -573,6 +580,9 @@ impl VideoCodecKind {
             0 => Ok(Self::Jpeg),
             1 => Ok(Self::H264),
             2 => Ok(Self::Hevc),
+            3 => Ok(Self::Vp8),
+            4 => Ok(Self::Vp9),
+            5 => Ok(Self::Av1),
             _ => Err(ProtocolError::InvalidVideoPayload),
         }
     }
@@ -580,6 +590,18 @@ impl VideoCodecKind {
     /// 从编码编号解析，未知值返回 None（用于握手能力列表的向前兼容）。
     pub fn from_code_opt(code: u8) -> Option<Self> {
         Self::from_code(code).ok()
+    }
+
+    /// 人类可读名称。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG",
+            Self::H264 => "H.264",
+            Self::Hevc => "H.265",
+            Self::Vp8 => "VP8",
+            Self::Vp9 => "VP9",
+            Self::Av1 => "AV1",
+        }
     }
 }
 
@@ -686,7 +708,7 @@ pub struct OwnedVideoFrame {
     pub codec: VideoCodecKind,
     /// 原始压缩负载（JPEG 或 H.264/H.265 码流）
     pub data: Vec<u8>,
-    /// 主控端硬件解码后的 RGB 像素（仅 H.264/H.265 帧由主控端回填）
+    /// 主控端解码后的 RGB 像素（非 JPEG 帧由主控端回填）
     pub rgb: Option<Vec<u8>>,
 }
 

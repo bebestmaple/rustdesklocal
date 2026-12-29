@@ -117,7 +117,7 @@ pub enum FrameKind {
     PermissionInfo = 46,
     /// 双向：一次同步剪贴板中同时存在的全部格式（参照 RustDesk 的 MultiClipboards）
     MultiClipboards = 47,
-    /// 客户端 -> 服务端：请求后续视频帧回退到 JPEG（主控端硬件解码失败时发送，空负载）
+    /// 客户端 -> 服务端：请求后续视频帧回退到 JPEG（主控端非 JPEG 解码失败时发送，空负载）
     VideoCodecRequest = 48,
 }
 
