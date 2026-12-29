@@ -1551,10 +1551,23 @@ impl ClientSession {
     pub fn send_lock_after_session_end(&self, enabled: bool) -> Result<(), String> {
         let payload = encode_msg(&SessionOptionMsg {
             lock_after_session_end: Some(enabled),
+            ..Default::default()
         })
         .map_err(|e| format!("编码会话选项失败：{e}"))?;
         write_locked(&self.writer, FrameKind::SessionOption, &payload)
             .map_err(|e| format!("发送会话选项失败：{e}"))
+    }
+
+    /// 通知被控端在被控端本机屏幕叠加显示主控端光标与名称
+    /// （参照 RustDesk 的 `SessionOption.show_my_cursor` 白板覆盖层）。
+    pub fn send_show_my_cursor(&self, enabled: bool) -> Result<(), String> {
+        let payload = encode_msg(&SessionOptionMsg {
+            show_my_cursor: Some(enabled),
+            ..Default::default()
+        })
+        .map_err(|e| format!("编码显示我的光标选项失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SessionOption, &payload)
+            .map_err(|e| format!("发送显示我的光标选项失败：{e}"))
     }
 
     /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。

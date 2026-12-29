@@ -50,6 +50,10 @@ opus-pure = "0.2.7"
 # 软件视频编解码：VP8/VP9 使用 libvpx（本地修补版关闭 VP9 先读缓冲），AV1 使用 libaom（与 RustDesk 软件编码路径一致）
 shiguredo_libvpx = { path = "vendor/shiguredo_libvpx" }
 shiguredo_aom = "=2026.3.0"
+# 「显示我的光标」白板覆盖层绘制（照搬 RustDesk whiteboard，版本与其保持一致）
+tiny-skia = "0.11"
+ttf-parser = "0.25"
+fontdb = "0.23"
 
 # 桌面 GUI（只启用 glow 渲染后端，避免引入 wgpu 以缩短编译时间）
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }

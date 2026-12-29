@@ -14,6 +14,7 @@
 
 pub mod audio;
 pub mod audio_codec;
+pub mod audio_resampler;
 pub mod camera;
 pub mod clipboard;
 pub mod cursor;
@@ -24,6 +25,7 @@ pub mod screen;
 pub mod system;
 pub mod video_codec;
 pub mod virtual_display;
+pub mod whiteboard;
 
 #[cfg(windows)]
 mod windows;
@@ -51,13 +53,16 @@ pub use video_codec::{
 use std::fmt;
 
 pub use audio::{
-    AudioCapture, AudioFormatInfo, AudioSink, LinearResampler, MemoryAudioSink,
-    SyntheticAudioCapture, create_audio_capture_for, create_default_audio_input_capture,
-    create_default_audio_sink, create_system_audio_capture, is_supported_audio_channels,
-    list_audio_input_devices, rechannel, select_opus_sample_rate,
+    AudioCapture, AudioFormatInfo, AudioSink, MemoryAudioSink, SyntheticAudioCapture,
+    create_audio_capture_for, create_default_audio_input_capture, create_default_audio_sink,
+    create_system_audio_capture, is_supported_audio_channels, list_audio_input_devices, rechannel,
+    select_opus_sample_rate,
 };
 pub use audio_codec::{
     AudioEncoder, AudioPlayback, AudioPlayer, MAX_AUDIO_ZERO_COUNT, VoiceCaptureHandle,
+};
+pub use audio_resampler::{
+    AudioResampler, AudioResamplerConfig, AudioResamplerError, FixedFrameAudioResampler,
 };
 pub use camera::{CameraInfo, create_camera_source, list_cameras};
 pub use clipboard::{ClipboardAccess, MemoryClipboard, create_clipboard, rgba_to_png};
@@ -70,6 +75,10 @@ pub use screen::{
     CompositeScreenSource, ScreenCaptureOptions, ScreenFrame, ScreenSource, SyntheticScreenSource,
     bgra_rows_to_rgb, create_screen_source, create_screen_source_for,
     create_screen_source_for_with_options, create_screen_source_with_options, list_displays,
+};
+pub use whiteboard::{
+    WhiteboardCursor, WhiteboardEvent, WhiteboardHandle, WhiteboardSink, argb_to_rgba,
+    create_whiteboard,
 };
 
 /// 平台能力错误。

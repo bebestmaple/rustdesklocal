@@ -552,16 +552,6 @@ fn 输入事件采用protobuf且oneof字段完整往返() {
             meta: true,
             alt_right: false,
         },
-        InputEvent::PeerCursor {
-            x: 123,
-            y: -45,
-            visible: true,
-        },
-        InputEvent::PeerCursor {
-            x: 0,
-            y: 0,
-            visible: false,
-        },
     ];
     for ev in events {
         let bytes = encode_msg(&ev).unwrap();
@@ -1187,6 +1177,7 @@ fn 音频格式与音频开关报文编解码() {
 fn 会话选项报文保留未设置语义() {
     let msg = SessionOptionMsg {
         lock_after_session_end: Some(true),
+        show_my_cursor: Some(true),
     };
     assert_eq!(
         decode_msg::<SessionOptionMsg>(&encode_msg(&msg).unwrap()).unwrap(),
@@ -1200,10 +1191,16 @@ fn 会话选项报文保留未设置语义() {
     // 未携带字段表示未设置（None），显式 false 与未设置可区分
     let unset: SessionOptionMsg = decode_msg(&[]).unwrap();
     assert_eq!(unset.lock_after_session_end, None);
+    assert_eq!(unset.show_my_cursor, None);
     let explicit_false: SessionOptionMsg = decode_msg(&[0x08, 0x00]).unwrap();
     assert_eq!(explicit_false.lock_after_session_end, Some(false));
     let explicit_true: SessionOptionMsg = decode_msg(&[0x08, 0x01]).unwrap();
     assert_eq!(explicit_true.lock_after_session_end, Some(true));
+    let cursor_false: SessionOptionMsg = decode_msg(&[0x10, 0x00]).unwrap();
+    assert_eq!(cursor_false.show_my_cursor, Some(false));
+    assert_eq!(cursor_false.lock_after_session_end, None);
+    let cursor_true: SessionOptionMsg = decode_msg(&[0x10, 0x01]).unwrap();
+    assert_eq!(cursor_true.show_my_cursor, Some(true));
 }
 
 #[test]

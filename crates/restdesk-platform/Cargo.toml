@@ -9,6 +9,9 @@ description = "RustDeskLocal 平台能力抽象：屏幕采集、键鼠注入、
 restdesk-protocol.workspace = true
 log.workspace = true
 opus-pure.workspace = true
+tiny-skia.workspace = true
+ttf-parser.workspace = true
+fontdb.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

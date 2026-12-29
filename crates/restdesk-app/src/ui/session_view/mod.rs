@@ -780,7 +780,7 @@ pub struct SessionView {
     show_remote_cursor: bool,
     /// 本机模态窗口（如新建连接对话框）打开时暂停向远端转发键鼠输入
     input_blocked: bool,
-    /// 远端光标可见时是否仍显示本机系统光标（快捷键 toggle_show_my_cursor 切换）
+    /// 是否在被控端本机屏幕显示“我的光标”白板覆盖层（快捷键 toggle_show_my_cursor 切换）
     show_my_cursor: bool,
     /// 远程会话快捷键配置（连接建立时的本地配置快照）
     shortcuts: ShortcutConfig,

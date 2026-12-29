@@ -680,16 +680,6 @@ struct ModifiersWire {
     alt_right: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-struct PeerCursorWire {
-    #[prost(sint32, tag = "1")]
-    x: i32,
-    #[prost(sint32, tag = "2")]
-    y: i32,
-    #[prost(bool, tag = "3")]
-    visible: bool,
-}
-
 #[derive(Clone, PartialEq, prost::Oneof)]
 enum InputEventKindWire {
     #[prost(message, tag = "1")]
@@ -704,13 +694,11 @@ enum InputEventKindWire {
     Text(TextInputWire),
     #[prost(message, tag = "6")]
     Modifiers(ModifiersWire),
-    #[prost(message, tag = "7")]
-    PeerCursor(PeerCursorWire),
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct InputEventWire {
-    #[prost(oneof = "InputEventKindWire", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "InputEventKindWire", tags = "1, 2, 3, 4, 5, 6")]
     kind: Option<InputEventKindWire>,
 }
 
@@ -759,11 +747,6 @@ impl WireMessage for InputEvent {
                 meta: *meta,
                 alt_right: *alt_right,
             }),
-            Self::PeerCursor { x, y, visible } => InputEventKindWire::PeerCursor(PeerCursorWire {
-                x: *x,
-                y: *y,
-                visible: *visible,
-            }),
         };
         encode_proto(&InputEventWire { kind: Some(kind) })
     }
@@ -795,11 +778,6 @@ impl WireMessage for InputEvent {
                 alt: ev.alt,
                 meta: ev.meta,
                 alt_right: ev.alt_right,
-            }),
-            Some(InputEventKindWire::PeerCursor(ev)) => Ok(Self::PeerCursor {
-                x: ev.x,
-                y: ev.y,
-                visible: ev.visible,
             }),
             None => Err(ProtocolError::Protobuf("InputEvent 缺少事件类型".into())),
         }
@@ -1701,19 +1679,23 @@ impl WireMessage for AudioControlMsg {
 struct SessionOptionMsgWire {
     #[prost(bool, optional, tag = "1")]
     lock_after_session_end: Option<bool>,
+    #[prost(bool, optional, tag = "2")]
+    show_my_cursor: Option<bool>,
 }
 
 impl WireMessage for SessionOptionMsg {
     fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
         encode_proto(&SessionOptionMsgWire {
             lock_after_session_end: self.lock_after_session_end,
+            show_my_cursor: self.show_my_cursor,
         })
     }
 
     fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire = decode_proto::<SessionOptionMsgWire>(bytes)?;
         Ok(Self {
-            lock_after_session_end: decode_proto::<SessionOptionMsgWire>(bytes)?
-                .lock_after_session_end,
+            lock_after_session_end: wire.lock_after_session_end,
+            show_my_cursor: wire.show_my_cursor,
         })
     }
 }

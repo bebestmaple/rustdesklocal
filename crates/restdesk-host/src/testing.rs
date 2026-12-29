@@ -10,7 +10,7 @@ use restdesk_platform::input::{InputSink, RecordingInputSink};
 use restdesk_platform::screen::{ScreenSource, SyntheticScreenSource};
 use restdesk_platform::{
     AudioCapture, CursorShape, CursorSnapshot, PlatformError, PrivacyOptions, PrivacyReport,
-    SyntheticAudioCapture,
+    SyntheticAudioCapture, WhiteboardEvent, WhiteboardHandle, WhiteboardSink,
 };
 use restdesk_protocol::{DisplayInfo, InputEvent, PrivacyMode, SystemActionKind};
 
@@ -40,6 +40,8 @@ pub struct TestBackend {
     camera_created: Arc<AtomicUsize>,
     /// 合成鼠标光标快照（默认 `None`，不产生远端光标帧）
     cursor: Arc<Mutex<Option<CursorSnapshot>>>,
+    /// 白板覆盖层记录事件（测试观测“显示我的光标”）
+    whiteboard_events: Arc<Mutex<Vec<WhiteboardEvent>>>,
 }
 
 impl TestBackend {
@@ -84,6 +86,7 @@ impl TestBackend {
             cameras: Vec::new(),
             camera_created: Arc::new(AtomicUsize::new(0)),
             cursor: Arc::new(Mutex::new(None)),
+            whiteboard_events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -170,6 +173,14 @@ impl TestBackend {
             .clone()
     }
 
+    /// 测试观测：已下发给白板覆盖层的全部事件。
+    pub fn whiteboard_events(&self) -> Vec<WhiteboardEvent> {
+        self.whiteboard_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// 测试观测：音频线程每次创建采集时请求的输入设备名称（空字符串表示系统声音）。
     pub fn audio_inputs(&self) -> Vec<String> {
         self.audio_inputs
@@ -231,6 +242,15 @@ impl TestBackend {
 
 /// 把共享的内存剪贴板包装成 `ClipboardAccess`。
 struct SharedClipboard(Arc<Mutex<MemoryClipboard>>);
+
+/// 记录白板事件用于集成测试断言。
+struct RecordingWhiteboardSink(Arc<Mutex<Vec<WhiteboardEvent>>>);
+
+impl WhiteboardSink for RecordingWhiteboardSink {
+    fn update(&mut self, event: WhiteboardEvent) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
+}
 
 impl ClipboardAccess for SharedClipboard {
     fn get_text(&mut self) -> Option<String> {
@@ -511,6 +531,11 @@ impl HostBackend for TestBackend {
 
     fn create_privacy(&self) -> Box<dyn restdesk_platform::PrivacyShield> {
         Box::new(self.privacy.clone())
+    }
+
+    fn create_whiteboard(&self) -> Result<WhiteboardHandle, PlatformError> {
+        let sink = RecordingWhiteboardSink(Arc::clone(&self.whiteboard_events));
+        Ok(WhiteboardHandle::with_sink(Box::new(sink)))
     }
 
     fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {

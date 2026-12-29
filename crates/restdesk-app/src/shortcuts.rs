@@ -119,7 +119,7 @@ impl ShortcutAction {
             Self::SwitchSides => "切换控制端",
             Self::RestartRemote => "重启远端设备",
             Self::ToggleShowRemoteCursor => "显示远端光标",
-            Self::ToggleShowMyCursor => "显示本机光标",
+            Self::ToggleShowMyCursor => "显示我的光标",
             Self::ToggleMute => "静音/取消静音",
             Self::ToggleLockAfterSessionEnd => "会话结束后锁定",
             Self::ImageQualityBest => "高清",

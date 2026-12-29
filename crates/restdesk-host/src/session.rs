@@ -40,13 +40,13 @@ use restdesk_protocol::message::{
     CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ConnType,
     CursorDataMsg, CursorPositionMsg, DirRequest, DisplayInfo, DisplayListMsg, DisplayMsg,
     DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, MAX_PORT_FORWARD_CHUNK, MultiClipboardsMsg, PermissionInfoMsg, PermissionKind,
-    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen, PortForwardResult,
-    PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, VideoCodecKind,
-    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk,
-    decode_msg, decode_port_forward_data, encode_file_chunk, encode_msg, encode_port_forward_data,
-    encode_video_payload,
+    InputEvent, MAX_PORT_FORWARD_CHUNK, MouseButton, MultiClipboardsMsg, PermissionInfoMsg,
+    PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen,
+    PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
+    VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
+    decode_file_chunk, decode_msg, decode_port_forward_data, encode_file_chunk, encode_msg,
+    encode_port_forward_data, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -784,8 +784,15 @@ pub fn handle_connection(
         origin_y: cur_display.origin_y,
         magnifier: false,
     }));
-    // 主控端本机光标叠加位置（虚拟桌面坐标；None 表示不显示）
-    let peer_cursor: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
+    // 主控端开启「显示我的光标」后在被控端本机屏幕显示白板覆盖层（照搬 RustDesk show_my_cursor）
+    let cursor_text = client_info.name.clone();
+    let cursor_color_source = if controller_device_id.trim().is_empty() {
+        cursor_text.clone()
+    } else {
+        format!("{}{}", controller_device_id.trim(), std::env::consts::OS)
+    };
+    let cursor_argb = str2color(&cursor_color_source, 0xff);
+    let mut whiteboard: Option<restdesk_platform::WhiteboardHandle> = None;
     let producer: Option<thread::JoinHandle<()>> = if file_transfer {
         None
     } else {
@@ -799,7 +806,6 @@ pub fn handle_connection(
         let backend = Arc::clone(&backend);
         let state = Arc::clone(&state);
         let privacy = Arc::clone(&privacy);
-        let peer_cursor = Arc::clone(&peer_cursor);
         thread::Builder::new()
             .name("restdesk-host-stream".to_string())
             .spawn(move || {
@@ -814,7 +820,6 @@ pub fn handle_connection(
                     &backend,
                     &state,
                     &privacy,
-                    &peer_cursor,
                     view_camera,
                     negotiated_codec,
                 );
@@ -1110,13 +1115,42 @@ pub fn handle_connection(
                 }
                 FrameKind::Input => match decode_msg::<InputEvent>(&payload) {
                     Ok(ev) => {
-                        if let InputEvent::PeerCursor { x, y, visible } = ev {
-                            // 主控端本机光标仅用于画面叠加，不注入本机输入，不要求键鼠控制权限
-                            *lock_mutex(&peer_cursor) = visible.then_some((x, y));
-                        } else if permission_enabled(
-                            &permissions_handle,
-                            PermissionKind::KeyboardMouse,
-                        ) {
+                        // 参照 RustDesk show_my_cursor：即使没有键鼠权限，也继续更新白板覆盖层
+                        if let Some(wb) = whiteboard.as_ref() {
+                            let origin_x = current_display.origin_x;
+                            let origin_y = current_display.origin_y;
+                            match &ev {
+                                InputEvent::MouseMove { x, y } => {
+                                    wb.update(restdesk_platform::WhiteboardEvent::Cursor(
+                                        restdesk_platform::WhiteboardCursor {
+                                            x: (origin_x + *x) as f32,
+                                            y: (origin_y + *y) as f32,
+                                            argb: cursor_argb,
+                                            btns: 0,
+                                            text: cursor_text.clone(),
+                                        },
+                                    ));
+                                }
+                                InputEvent::MouseButton {
+                                    button: MouseButton::Left,
+                                    pressed: false,
+                                    x,
+                                    y,
+                                } => {
+                                    wb.update(restdesk_platform::WhiteboardEvent::Cursor(
+                                        restdesk_platform::WhiteboardCursor {
+                                            x: (origin_x + *x) as f32,
+                                            y: (origin_y + *y) as f32,
+                                            argb: cursor_argb,
+                                            btns: 1,
+                                            text: cursor_text.clone(),
+                                        },
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if permission_enabled(&permissions_handle, PermissionKind::KeyboardMouse) {
                             input_sink.dispatch(&ev);
                         } else {
                             log::debug!("键盘/鼠标权限未开启，忽略输入事件");
@@ -1387,6 +1421,27 @@ pub fn handle_connection(
                         if let Some(enabled) = msg.lock_after_session_end {
                             lock_after_session_end = enabled;
                             log::info!("主控端设置会话结束后锁定：{enabled}");
+                        }
+                        if let Some(enabled) = msg.show_my_cursor {
+                            // 参照 RustDesk：show_my_cursor 切换被控端本机屏幕上的白板覆盖层
+                            if enabled && !file_transfer && !view_camera {
+                                if whiteboard.is_none() {
+                                    match backend.create_whiteboard() {
+                                        Ok(handle) => {
+                                            whiteboard = Some(handle);
+                                            log::info!("主控端开启显示我的光标");
+                                        }
+                                        Err(e) => {
+                                            log::warn!("创建显示我的光标白板覆盖层失败: {e}");
+                                        }
+                                    }
+                                }
+                            } else if !enabled {
+                                if let Some(handle) = whiteboard.take() {
+                                    handle.clear();
+                                }
+                                log::info!("主控端关闭显示我的光标");
+                            }
                         }
                     }
                 }
@@ -1920,6 +1975,8 @@ pub fn handle_connection(
     if let Some(h) = audio_thread {
         let _ = h.join();
     }
+    // 会话结束撤下白板覆盖层（Drop 会发送清空与退出事件）
+    drop(whiteboard);
     // 会话结束立即撤下隐私屏遮罩（Drop 同样会兜底关闭）
     let _ = lock_privacy(&privacy).set_enabled(false);
     drop(privacy);
@@ -2333,6 +2390,22 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 由设备标识生成主控端光标颜色（照搬 RustDesk `str2color` 的 Dart 哈希算法）。
+fn str2color(s: &str, alpha: u8) -> u32 {
+    let bytes = s.as_bytes();
+    // dart code `160 << 16 + 114 << 8 + 91` results `0`。
+    let mut hash: u32 = 0;
+    for &byte in bytes {
+        let code = byte as u32;
+        hash = code.wrapping_add((hash << 5).wrapping_sub(hash));
+    }
+
+    hash %= 16777216;
+    let rgb = hash & 0xFF7FFF;
+
+    (alpha as u32) << 24 | rgb
+}
+
 /// 把主控端提交的名称清理为安全的展示名（去控制字符、限长，空则用 IP）。
 fn sanitize_client_name(raw: &str, peer: SocketAddr) -> String {
     let s: String = raw
@@ -2737,7 +2810,6 @@ fn stream_loop(
     backend: &Arc<dyn HostBackend>,
     state: &HostState,
     privacy: &Mutex<Box<dyn PrivacyShield>>,
-    peer_cursor: &Mutex<Option<(i32, i32)>>,
     view_camera: bool,
     negotiated_codec: VideoCodec,
 ) {
@@ -2881,14 +2953,10 @@ fn stream_loop(
         let mut capture_err: Option<String> = None;
         let slot_gen;
         let slot_display;
-        let slot_origin_x;
-        let slot_origin_y;
         {
             let mut guard = lock_mutex(slot);
             slot_gen = guard.generation;
             slot_display = guard.display_index;
-            slot_origin_x = guard.origin_x;
-            slot_origin_y = guard.origin_y;
             if let Err(e) = guard.screen.capture(&mut frame) {
                 capture_err = Some(e.to_string());
             }
@@ -2897,14 +2965,6 @@ fn stream_loop(
             log::warn!("采集屏幕失败: {e}");
             sleep_interruptible(Duration::from_millis(250), stop);
             continue;
-        }
-        // 1.1 主控端开启“显示本机光标”时，在画面上叠加其指针（不注入本机输入）
-        if let Some((px, py)) = *lock_mutex(peer_cursor) {
-            crate::peer_cursor::draw_peer_cursor(
-                &mut frame,
-                px - slot_origin_x,
-                py - slot_origin_y,
-            );
         }
         if last_gen != Some(slot_gen) {
             // 显示器已切换：重置去重并强制发送关键帧
@@ -3421,6 +3481,14 @@ mod tests {
         assert_eq!(sanitize_client_name("a\u{0007}b", peer), "ab");
         let long = "x".repeat(100);
         assert_eq!(sanitize_client_name(&long, peer).len(), 48);
+    }
+
+    #[test]
+    fn 光标颜色哈希与_rustdesk_str2color_一致() {
+        assert_eq!(str2color("", 0xff), 0xff000000);
+        // Dart 哈希：97 -> 98 + 97*31 = 3105 -> 99 + 3105*31 = 96354 = 0x17862
+        assert_eq!(str2color("abc", 0xff), 0xff017862);
+        assert_eq!(str2color("abc", 0x80), 0x80017862);
     }
 
     #[test]

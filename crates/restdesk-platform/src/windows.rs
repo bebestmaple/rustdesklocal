@@ -878,8 +878,6 @@ impl InputSink for WindowsInputSink {
             } => {
                 self.sync_modifiers(*ctrl, *shift, *alt, *alt_right, *meta);
             }
-            // 主控端本机光标仅用于被控端画面叠加显示，不注入本机键鼠
-            InputEvent::PeerCursor { .. } => {}
         }
     }
 

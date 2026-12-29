@@ -13,10 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use restdesk_platform::system::{default_receive_dir, default_recording_dir};
 use restdesk_platform::{
     AudioCapture, ClipboardAccess, CompositeScreenSource, CursorSnapshot, InputSink, PlatformError,
-    PrivacyShield, ScreenCaptureOptions, ScreenSource, create_camera_source, create_clipboard,
-    create_input_sink, create_privacy_shield, create_screen_source, create_screen_source_for,
-    create_screen_source_for_with_options, create_screen_source_with_options, list_cameras,
-    list_displays,
+    PrivacyShield, ScreenCaptureOptions, ScreenSource, WhiteboardHandle, create_camera_source,
+    create_clipboard, create_input_sink, create_privacy_shield, create_screen_source,
+    create_screen_source_for, create_screen_source_for_with_options,
+    create_screen_source_with_options, create_whiteboard, list_cameras, list_displays,
 };
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
@@ -65,6 +65,10 @@ pub trait HostBackend: Send + Sync {
     fn create_clipboard(&self) -> Box<dyn ClipboardAccess>;
     /// 为一次会话创建隐私屏遮罩控制器。
     fn create_privacy(&self) -> Box<dyn PrivacyShield>;
+    /// 为一次会话创建「显示我的光标」白板覆盖层（测试替身可注入记录型实现）。
+    fn create_whiteboard(&self) -> Result<WhiteboardHandle, PlatformError> {
+        create_whiteboard()
+    }
     /// 采集当前鼠标光标快照（位置、可见性与形状），用于远端光标同步。
     ///
     /// 默认返回 `None`（不发送光标帧）；真实系统后端与测试替身覆盖。

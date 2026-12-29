@@ -316,15 +316,6 @@ impl SessionView {
             return;
         }
         self.read_only = read_only;
-        if !read_only && self.show_my_cursor {
-            // 与 RustDesk 一致：退出只读模式时同时关闭“显示本机光标”
-            self.show_my_cursor = false;
-            self.send_raw(InputEvent::PeerCursor {
-                x: 0,
-                y: 0,
-                visible: false,
-            });
-        }
         self.release_all();
         self.last_mouse.clear();
         self.sync_lock_after_session_end();
@@ -335,26 +326,22 @@ impl SessionView {
         });
     }
 
-    /// 切换“显示本机光标”（参照 RustDesk：开启后进入只读模式）。
+    /// 切换“显示我的光标”：通知被控端本机屏幕显示/清除主控端光标白板覆盖层。
+    ///
+    /// 参照 RustDesk `show-my-cursor`：该选项与键鼠输入互不排斥，不强制只读。
     pub(super) fn set_show_my_cursor(&mut self, enabled: bool) {
         if self.show_my_cursor == enabled {
             return;
         }
         self.show_my_cursor = enabled;
-        if enabled && !self.read_only {
-            self.set_read_only(true);
-        } else if !enabled {
-            // 通知被控端立即清除画面叠加的本机光标
-            self.send_raw(InputEvent::PeerCursor {
-                x: 0,
-                y: 0,
-                visible: false,
-            });
+        if let Err(e) = self.session.send_show_my_cursor(enabled) {
+            self.set_notice(format!("切换显示我的光标失败：{e}"));
+            return;
         }
         self.set_notice(if enabled {
-            "已显示本机光标"
+            "已开启显示我的光标：被控端本机屏幕将显示你的光标和名称"
         } else {
-            "已隐藏本机光标"
+            "已关闭显示我的光标"
         });
     }
 

@@ -939,9 +939,6 @@ pub enum InputEvent {
         /// Alt 是否为右侧 AltGr 键（参照 RustDesk RAlt，用于输入法/符号键）
         alt_right: bool,
     },
-    /// 主控端本机光标位置（参照 RustDesk show_my_cursor / 白板叠加层）：
-    /// 仅在被控端画面上叠加主控端指针，不注入本机输入；只读模式下也可发送。
-    PeerCursor { x: i32, y: i32, visible: bool },
 }
 
 /// 会话内文字聊天消息（参照 RustDesk 的 `ChatMessage`，双向同格式）。
@@ -1654,6 +1651,8 @@ pub struct AudioControlMsg {
 pub struct SessionOptionMsg {
     /// 会话结束后是否锁定被控端桌面（对应 RustDesk 的 `lock-after-session-end`）
     pub lock_after_session_end: Option<bool>,
+    /// 是否在被控端本机屏幕叠加显示主控端光标与名称（对应 RustDesk 的 `show-my-cursor` 白板）
+    pub show_my_cursor: Option<bool>,
 }
 
 /// 客户端 <-> 服务端：语音通话请求/关闭（参照 RustDesk `VoiceCallRequest`）。

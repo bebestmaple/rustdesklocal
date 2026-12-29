@@ -335,7 +335,11 @@ impl SessionView {
                     ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
                     ui.checkbox(&mut self.show_remote_cursor, "显示远端光标");
                     let mut show_my_cursor = self.show_my_cursor;
-                    if ui.checkbox(&mut show_my_cursor, "显示本机光标").changed() {
+                    if ui
+                        .checkbox(&mut show_my_cursor, "显示我的光标")
+                        .on_hover_text("在被控端本机屏幕上显示我的光标位置与名称")
+                        .changed()
+                    {
                         self.set_show_my_cursor(show_my_cursor);
                     }
                     let audio_resp = ui
@@ -673,7 +677,6 @@ impl SessionView {
         // 落在当前视图范围内时绘制，并在画面上隐藏本地系统光标
         let drew_remote_cursor = self.paint_remote_cursor(&painter, img_rect, &view);
         if drew_remote_cursor
-            && !self.show_my_cursor
             && let Some(pointer) = response.hover_pos()
             && img_rect.contains(pointer)
         {
@@ -729,17 +732,8 @@ impl SessionView {
             ) {
                 if self.last_mouse.get(&window_key).copied() != Some((rx, ry)) {
                     self.last_mouse.insert(window_key, (rx, ry));
-                    if self.show_my_cursor {
-                        // 参照 RustDesk show_my_cursor：只把本机指针位置发给被控端叠加显示，
-                        // 不发送键鼠输入（只读模式下也可用）
-                        self.send_raw(InputEvent::PeerCursor {
-                            x: rx,
-                            y: ry,
-                            visible: true,
-                        });
-                    } else {
-                        self.send(InputEvent::MouseMove { x: rx, y: ry });
-                    }
+                    // 开启“显示我的光标”后仍正常发送鼠标移动，由被控端同时注入输入并更新白板覆盖层
+                    self.send(InputEvent::MouseMove { x: rx, y: ry });
                 }
             }
         }

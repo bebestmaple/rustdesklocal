@@ -14,9 +14,10 @@ use restdesk_protocol::message::{AudioFormatMsg, MAX_AUDIO_FRAME_DATA, encode_ms
 
 use crate::PlatformError;
 use crate::audio::{
-    AudioFormatInfo, AudioSink, LinearResampler, create_default_audio_sink,
-    is_supported_audio_channels, rechannel, select_opus_sample_rate,
+    AudioFormatInfo, AudioSink, create_default_audio_sink, is_supported_audio_channels, rechannel,
+    select_opus_sample_rate,
 };
+use crate::audio_resampler::{AudioResampler, AudioResamplerConfig};
 
 /// 与 RustDesk 一致的静音门限：连续约 8 秒全零音频后暂停编码，检测到非零音频立即恢复。
 pub const MAX_AUDIO_ZERO_COUNT: u32 = 800;
@@ -31,7 +32,7 @@ pub struct AudioEncoder {
     output_rate: u32,
     packet_frames: usize,
     packet_samples: usize,
-    resampler: Option<LinearResampler>,
+    resampler: Option<AudioResampler>,
     pending: Vec<f32>,
     zero_count: u32,
 }
@@ -61,11 +62,14 @@ impl AudioEncoder {
         let packet_frames = output_rate as usize / 100;
         let packet_samples = packet_frames * output_channels as usize;
         let resampler = if input.sample_rate != output_rate {
-            Some(LinearResampler::new(
-                input.sample_rate,
-                output_rate,
-                output_channels,
-            ))
+            Some(
+                AudioResampler::new(AudioResamplerConfig {
+                    input_rate: input.sample_rate,
+                    output_rate,
+                    channels: output_channels,
+                })
+                .map_err(|e| format!("创建音频重采样器失败: {e}"))?,
+            )
         } else {
             None
         };
@@ -114,7 +118,13 @@ impl AudioEncoder {
         }
         let converted = rechannel(pcm, self.input_channels, self.output_channels);
         let resampled = if let Some(rs) = self.resampler.as_mut() {
-            rs.process(&converted)
+            match rs.process(&converted) {
+                Ok(output) => output,
+                Err(e) => {
+                    log::warn!("音频编码重采样失败: {e}");
+                    Vec::new()
+                }
+            }
         } else {
             converted
         };
@@ -152,7 +162,7 @@ struct DecoderState {
     decoder: OpusDecoder,
     format: AudioFormatMsg,
     /// 远端采样率 -> 本机输出采样率的重采样器（声道数已转换为输出声道）
-    resampler: Option<LinearResampler>,
+    resampler: Option<AudioResampler>,
     /// 写入输出设备的声道数
     sink_channels: u16,
     /// 解码输出暂存（最长 Opus 包 120ms）
@@ -344,11 +354,14 @@ impl AudioPlayback {
             let sink_channels = info.channels.max(1);
             state.sink_channels = sink_channels;
             state.resampler = if info.sample_rate != state.format.sample_rate {
-                Some(LinearResampler::new(
-                    state.format.sample_rate,
-                    info.sample_rate,
-                    sink_channels,
-                ))
+                Some(
+                    AudioResampler::new(AudioResamplerConfig {
+                        input_rate: state.format.sample_rate,
+                        output_rate: info.sample_rate,
+                        channels: sink_channels,
+                    })
+                    .map_err(|e| PlatformError::Api(format!("创建音频重采样器失败: {e}")))?,
+                )
             } else {
                 None
             };
@@ -529,7 +542,13 @@ impl AudioPlayback {
             rechannel(decoded, channels as u16, state.sink_channels)
         };
         let output = if let Some(resampler) = state.resampler.as_mut() {
-            resampler.process(&converted)
+            match resampler.process(&converted) {
+                Ok(output) => output,
+                Err(e) => {
+                    log::warn!("音频播放重采样失败: {e}");
+                    Vec::new()
+                }
+            }
         } else {
             converted
         };
