@@ -2919,9 +2919,11 @@ fn 会话录制将远端画面写入_mjpeg_avi_并在停止时收尾() {
     let summary = session.stop_recording().unwrap();
     assert!(!session.is_recording());
     assert!(summary.files.len() >= 1, "应至少生成一个录像文件");
+    // 开始录制与事件队列排空之间存在边界：录制启动前最后一帧可能已在录制线程跳过写入后
+    // 才投递到事件队列，被测试循环计入 frames，因此允许最多 1 帧的统计偏差。
     assert!(
-        summary.frames >= frames,
-        "录制帧数应不少于测试期间取出的画面帧数：录制 {}，取出 {frames}",
+        summary.frames + 1 >= frames,
+        "录制帧数应不少于测试期间取出的画面帧数（允许 1 帧边界偏差）：录制 {}，取出 {frames}",
         summary.frames
     );
     assert!(summary.duration_ms > 0);
@@ -3972,6 +3974,107 @@ fn 会话内切换视频编解码器无需重连并收到新编码解码帧() {
             .send_video_codec_preference(VideoCodecPreference::Vp8)
             .is_err()
     );
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 会话内热切换硬件编解码开关并收到解码帧() {
+    use restdesk_protocol::{VideoCodecKind, VideoCodecPreference};
+    let backend = TestBackend::new(96, 64);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "硬件热切换主控端")
+            .with_video_codecs(true)
+            .with_video_codec_preference(VideoCodecPreference::Auto),
+    )
+    .expect("自动编解码偏好连接应成功");
+    assert!(session.hardware_codec_enabled());
+    let initial = session.video_codec();
+    let hardware = [VideoCodecKind::Hevc, VideoCodecKind::H264];
+    let software = [
+        VideoCodecKind::Av1,
+        VideoCodecKind::Vp9,
+        VideoCodecKind::Vp8,
+    ];
+    if !hardware.contains(&initial) {
+        // 当前机器没有可用的硬件 H.264/H.265 编码器/解码器时，自动偏好本身已落在软件编码
+        let first = wait_for(
+            &session,
+            Duration::from_secs(15),
+            |ev| matches!(ev, ClientEvent::Frame(frame) if frame.rgb.is_some()),
+        );
+        assert!(matches!(first, Some(ClientEvent::Frame(_))));
+        session.close();
+        host.stop();
+        return;
+    }
+    let first = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == initial && frame.rgb.is_some()),
+    );
+    assert!(
+        matches!(first, Some(ClientEvent::Frame(_))),
+        "初始硬件编码应收到解码帧"
+    );
+
+    // 同一连接内关闭硬件编解码：应立即切换为软件 AV1/VP9/VP8，无需重连
+    session
+        .send_video_codec_options(VideoCodecPreference::Auto, false)
+        .expect("会话内关闭硬件编解码应成功");
+    assert!(!session.hardware_codec_enabled());
+    let changed = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::VideoCodecChanged(codec) if software.contains(codec)),
+    );
+    let Some(ClientEvent::VideoCodecChanged(software_codec)) = changed else {
+        panic!("关闭硬件后应收到软件编码变更通知");
+    };
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == software_codec && frame.rgb.is_some()),
+    );
+    match frame {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, software_codec);
+            assert!(frame.jpeg().is_none());
+            let rgb = frame.rgb.expect("软件编码帧应带主控端解码出的 RGB");
+            assert_eq!(rgb.len(), 96 * 64 * 3);
+        }
+        _ => panic!("关闭硬件后应收到软件编码解码帧"),
+    }
+    assert_eq!(session.video_codec(), software_codec);
+
+    // 再次开启硬件编解码：应切回硬件 H.264/H.265
+    session
+        .send_video_codec_options(VideoCodecPreference::Auto, true)
+        .expect("会话内重新开启硬件编解码应成功");
+    assert!(session.hardware_codec_enabled());
+    let changed = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::VideoCodecChanged(codec) if hardware.contains(codec)),
+    );
+    let Some(ClientEvent::VideoCodecChanged(hardware_codec)) = changed else {
+        panic!("重新开启硬件后应收到硬件编码变更通知");
+    };
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == hardware_codec && frame.rgb.is_some()),
+    );
+    match frame {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, hardware_codec);
+            assert!(frame.rgb.is_some(), "硬件编码帧应带主控端解码出的 RGB");
+        }
+        _ => panic!("重新开启硬件后应收到硬件编码解码帧"),
+    }
+    assert_eq!(session.video_codec(), hardware_codec);
+
     session.close();
     host.stop();
 }

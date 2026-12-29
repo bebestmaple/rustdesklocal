@@ -206,6 +206,19 @@ impl SessionView {
                                 action = next;
                             }
                         }
+                        let mut hardware = self.hardware_codec_enabled;
+                        if ui
+                            .checkbox(&mut hardware, "硬件")
+                            .on_hover_text(
+                                "启用硬件编解码（H.264/H.265）；关闭后改用软件 AV1/VP9/VP8，会话内即时生效",
+                            )
+                            .changed()
+                        {
+                            let next = self.set_hardware_codec_enabled(hardware);
+                            if next != SessionAction::None {
+                                action = next;
+                            }
+                        }
                         ui.label(theme::muted(format!(
                             "当前 {}",
                             self.current_video_codec.name()

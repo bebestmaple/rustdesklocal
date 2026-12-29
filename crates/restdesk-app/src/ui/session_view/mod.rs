@@ -52,6 +52,8 @@ pub enum SessionAction {
     SwitchSides,
     /// 会话内调整了视频编解码器偏好（立即生效，并由主应用同步到设置配置）
     VideoCodecPreference(VideoCodecPreference),
+    /// 会话内调整了硬件编解码开关（立即生效，并由主应用同步到设置配置）
+    HardwareCodec(bool),
 }
 
 /// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
@@ -840,6 +842,8 @@ pub struct SessionView {
     video_codec_switchable: bool,
     /// 当前实际生效的视频编码格式
     current_video_codec: VideoCodecKind,
+    /// 当前是否允许硬件 H.264/H.265 编解码（可在会话工具条热切换）
+    hardware_codec_enabled: bool,
     /// 远端剪贴板文件批次
     remote_clipboard: Option<RemoteClipboardState>,
     /// 正在下载并准备写入本机剪贴板的传输编号
@@ -960,6 +964,7 @@ impl SessionView {
         let video_codec_preference = session.video_codec_preference();
         let video_codec_switchable = session.video_codecs_enabled();
         let current_video_codec = session.video_codec();
+        let hardware_codec_enabled = session.hardware_codec_enabled();
         let mut view = Self {
             session,
             instance_id,
@@ -1013,6 +1018,7 @@ impl SessionView {
             video_codec_preference,
             video_codec_switchable,
             current_video_codec,
+            hardware_codec_enabled,
             remote_clipboard: None,
             pending_clipboard_dl: HashSet::new(),
             pending_clipboard_roots: HashMap::new(),

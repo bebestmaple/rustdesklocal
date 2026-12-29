@@ -1096,12 +1096,28 @@ impl ClientSession {
         lock_mutex(&self.video_codec_runtime).preference
     }
 
+    /// 本次会话当前是否允许硬件 H.264/H.265 编解码。
+    pub fn hardware_codec_enabled(&self) -> bool {
+        lock_mutex(&self.video_codec_runtime).hardware_codec_enabled
+    }
+
     /// 会话内切换视频编解码器偏好（参照 RustDesk 在远程画面显示选项菜单中调整
     /// `codec-preference`）：按当前硬件编解码开关与本机解码能力重新生成候选顺序并通知被控端，
     /// 被控端立即重建编码器并继续推流，无需断开重连。
     pub fn send_video_codec_preference(
         &self,
         preference: VideoCodecPreference,
+    ) -> Result<(), String> {
+        let hardware_enabled = self.hardware_codec_enabled();
+        self.send_video_codec_options(preference, hardware_enabled)
+    }
+
+    /// 会话内同时更新编解码器偏好与硬件编解码开关（对应 RustDesk 的 `codec-preference` 与
+    /// `enable-hwcodec` 热切换）：重新生成候选顺序并通知被控端立即重建编码器。
+    pub fn send_video_codec_options(
+        &self,
+        preference: VideoCodecPreference,
+        hardware_codec_enabled: bool,
     ) -> Result<(), String> {
         let mut runtime = lock_mutex(&self.video_codec_runtime);
         if !runtime.enabled {
@@ -1111,13 +1127,14 @@ impl ClientSession {
         // 到达读线程而被误判为未通告编码并触发永久回退 JPEG。
         let supported = supported_video_decode_codecs();
         let advertised =
-            build_advertised_video_codecs(preference, runtime.hardware_codec_enabled, &supported);
+            build_advertised_video_codecs(preference, hardware_codec_enabled, &supported);
         let msg = VideoCodecUpdateMsg::new(advertised);
         let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::VideoCodecUpdate, &payload)
             .map_err(|e| e.to_string())?;
         let active = runtime.active;
         runtime.preference = preference;
+        runtime.hardware_codec_enabled = hardware_codec_enabled;
         runtime.advertised = msg.codecs.clone();
         runtime.allowed = msg.codecs.clone();
         if active != VideoCodecKind::Jpeg && !runtime.allowed.contains(&active) {

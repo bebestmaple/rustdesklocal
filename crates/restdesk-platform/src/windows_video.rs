@@ -8,15 +8,17 @@ use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
+use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, ICodecAPI, IMFActivate, IMFAttributes, IMFMediaType,
-    IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video,
+    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFAttributes, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VT_UI4};
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VT_BOOL, VT_UI4};
 use windows::core::{GUID, Interface};
 
 use super::video_codec::{DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder};
@@ -189,12 +191,62 @@ fn bitrate_variant(bitrate_bps: u32) -> VARIANT {
     }
 }
 
+/// 构造 `VT_BOOL` 变体，供 `ICodecAPI::SetValue` 传入布尔型编码器属性。
+fn bool_variant(value: bool) -> VARIANT {
+    let mut inner = VARIANT_0_0::default();
+    inner.vt = VT_BOOL;
+    inner.Anonymous.boolVal = if value {
+        VARIANT_BOOL(-1)
+    } else {
+        VARIANT_BOOL(0)
+    };
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(inner),
+        },
+    }
+}
+
 /// 通过 `ICodecAPI` 运行时修改编码器平均码率（Windows Media Foundation / 硬件 MFT）。
 fn apply_runtime_bitrate(api: &ICodecAPI, bitrate_kbps: u32) -> Result<(), String> {
     let bitrate_bps = bitrate_kbps.clamp(200, 200_000).saturating_mul(1000);
     let value = bitrate_variant(bitrate_bps);
     unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }
         .map_err(|e| win_err("设置硬件编码器运行时码率失败", e))
+}
+
+/// 通过 `ICodecAPI` 设置布尔型编码器属性。
+fn apply_codec_bool(api: &ICodecAPI, key: &GUID, value: bool) -> Result<(), String> {
+    let variant = bool_variant(value);
+    unsafe { api.SetValue(key, &variant) }.map_err(|e| win_err("设置硬件编码器布尔属性失败", e))
+}
+
+/// 请求硬件编码器把下一帧编码为关键帧（对应 FFmpeg/hwcodec 的 forced idr）。
+///
+/// Media Foundation H.264/H.265 编码器文档规定 `CODECAPI_AVEncVideoForceKeyFrame`
+/// 使用 `VT_UI4` 值（非零即请求强制关键帧），编码器在输出关键帧后自动复位。
+fn apply_force_keyframe(api: &ICodecAPI) -> Result<(), String> {
+    let value = bitrate_variant(1);
+    unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value) }
+        .map_err(|e| win_err("设置硬件编码器强制关键帧失败", e))
+}
+
+/// 通过 `ICodecAPI` 设置 `VT_UI4` 编码器属性。
+fn apply_codec_u32(api: &ICodecAPI, key: &GUID, value: u32) -> Result<(), String> {
+    let variant = bitrate_variant(value);
+    unsafe { api.SetValue(key, &variant) }.map_err(|e| win_err("设置硬件编码器数值属性失败", e))
+}
+
+/// 启用编码器低延迟设置：无 B 帧重排与实时低延迟模式，消除首帧 3 帧启动缓冲。
+fn apply_low_latency(api: &ICodecAPI) {
+    // 各硬件厂商 MFT 支持的属性子集不同，不支持时静默忽略，不影响编码
+    let _ = apply_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
+    let _ = apply_codec_bool(api, &CODECAPI_AVEncCommonLowLatency, true);
+    let _ = apply_codec_u32(
+        api,
+        &windows::Win32::Media::MediaFoundation::CODECAPI_AVEncMPVDefaultBPictureCount,
+        0,
+    );
 }
 
 fn start_streaming(transform: &IMFTransform) {
@@ -525,7 +577,7 @@ impl VideoEncoder for MfEncoder {
         width: u32,
         height: u32,
         ts_ms: u32,
-        _force_keyframe: bool,
+        force_keyframe: bool,
     ) -> Result<Vec<u8>, String> {
         let nv12 = rgb_to_nv12(
             rgb,
@@ -536,21 +588,34 @@ impl VideoEncoder for MfEncoder {
         );
         let time = (i64::from(ts_ms) * 10_000).max(self.frame_index * self.frame_duration);
         let sample = unsafe { make_sample(&nv12, time, self.frame_duration) }?;
+        if force_keyframe && let Some(api) = &self.codec_api {
+            // 硬件 HEVC 编码器默认按 GOP 输出；切换显示器/缩放/首帧需要 IDR 时通过
+            // CODECAPI_AVEncVideoForceKeyFrame 明确请求下一帧为关键帧。
+            let _ = apply_force_keyframe(api);
+        }
+        let mut all: Vec<u8> = Vec::new();
+        let mut pending_outputs = Vec::new();
         if let Err(_e) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-            // 编码器输出尚未取尽时会返回 NOTACCEPTING：先取尽再重试
-            let pending = unsafe {
+            // 编码器输出尚未取尽时会返回 NOTACCEPTING：先取尽已有输出，再重试送入当前帧
+            pending_outputs = unsafe {
                 drain_output(&self.transform, self.provides_samples, self.output_size, 1)
             }?;
-            if !pending.is_empty() {
-                // 将已产出的前一帧丢弃（调用方后续帧会继续携带，避免累积延迟）
+            if force_keyframe && let Some(api) = &self.codec_api {
+                let _ = apply_force_keyframe(api);
             }
             unsafe { self.transform.ProcessInput(0, &sample, 0) }
                 .map_err(|e| win_err("送入硬件编码器失败", e))?;
         }
         self.frame_index += 1;
+        for out in pending_outputs {
+            all.extend_from_slice(&out);
+        }
         let outputs =
             unsafe { drain_output(&self.transform, self.provides_samples, self.output_size, 40) }?;
-        Ok(outputs.concat())
+        for out in outputs {
+            all.extend_from_slice(&out);
+        }
+        Ok(all)
     }
 }
 
@@ -771,6 +836,7 @@ pub fn create_hardware_encoder(
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
             let _ = apply_runtime_bitrate(api, bitrate / 1000);
+            apply_low_latency(api);
         }
         start_streaming(&transform);
         return Ok(Box::new(MfEncoder {
@@ -943,6 +1009,94 @@ mod tests {
             .sum();
         let avg = diff / rgb.len() as u32;
         assert!(avg < 45, "NV12 往返平均色差过大: {avg}");
+    }
+
+    /// 扫描 Annex B 字节流中的 HEVC NAL 单元类型。
+    fn hevc_nal_types(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 3 <= data.len() {
+            let sc3 = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1;
+            let sc4 = i + 4 <= data.len()
+                && data[i] == 0
+                && data[i + 1] == 0
+                && data[i + 2] == 0
+                && data[i + 3] == 1;
+            if sc4 {
+                i += 4;
+            } else if sc3 {
+                i += 3;
+            } else {
+                i += 1;
+                continue;
+            }
+            if i + 1 < data.len() {
+                out.push((data[i] >> 1) & 0x3f);
+            }
+        }
+        out
+    }
+
+    /// HEVC 关键帧 NAL 类型：BLA_W_LP(16)..=CRA_NUT(21)。
+    fn hevc_contains_keyframe(data: &[u8]) -> bool {
+        hevc_nal_types(data)
+            .into_iter()
+            .any(|nal_type| (16..=21).contains(&nal_type))
+    }
+
+    #[test]
+    fn hevc硬件编码器支持强制关键帧() {
+        let Ok(mut enc) = create_hardware_encoder(VideoCodec::Hevc, 320, 240, 30, 800) else {
+            return;
+        };
+        let mut rgb = vec![0u8; 320 * 240 * 3];
+        for y in 0..240 {
+            for x in 0..320 {
+                let i = (y * 320 + x) * 3;
+                rgb[i] = (x * 255 / 319) as u8;
+                rgb[i + 1] = (y * 255 / 239) as u8;
+                rgb[i + 2] = 128;
+            }
+        }
+        let mut first = None;
+        for frame in 0..12u32 {
+            let packet = enc
+                .encode_rgb(&rgb, 320, 240, frame * 33, true)
+                .expect("HEVC 硬件编码调用应成功");
+            if !packet.is_empty() {
+                first = Some((frame, packet));
+                break;
+            }
+        }
+        let (first_frame, packet) = first.expect("HEVC 硬件编码器应能产出首个输出");
+        assert!(
+            hevc_contains_keyframe(&packet),
+            "首帧强制关键帧后首个输出应包含 HEVC 关键帧 NAL（第 {first_frame} 次输入，NAL 类型 {:?}）",
+            hevc_nal_types(&packet)
+        );
+
+        // 继续送普通帧后再次强制关键帧，输出中应出现新的关键帧 NAL
+        let mut keyframe_after_force = false;
+        let mut last_types = Vec::new();
+        for frame in 12..24u32 {
+            let force = frame == 18;
+            let packet = enc
+                .encode_rgb(&rgb, 320, 240, frame * 33, force)
+                .expect("HEVC 硬件编码调用应成功");
+            let types = hevc_nal_types(&packet);
+            if force || frame > 18 && !keyframe_after_force {
+                last_types = types;
+            }
+            if frame >= 18 && hevc_contains_keyframe(&packet) {
+                keyframe_after_force = true;
+                break;
+            }
+        }
+        assert!(
+            keyframe_after_force,
+            "强制关键帧后应产出 HEVC 关键帧 NAL，最近 NAL 类型 {:?}",
+            last_types
+        );
     }
 
     #[test]

@@ -472,6 +472,13 @@ impl eframe::App for RustDeskLocalApp {
                         log::warn!("保存视频编解码器偏好失败: {e}");
                     }
                 }
+                SessionAction::HardwareCodec(enabled) => {
+                    self.cfg.hardware_codec = enabled;
+                    self.settings_hardware_codec = enabled;
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存硬件编解码开关失败: {e}");
+                    }
+                }
             }
         }
         if individual_windows_changed {

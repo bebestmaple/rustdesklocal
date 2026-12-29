@@ -269,6 +269,34 @@ impl SessionView {
         }
     }
 
+    /// 会话内热切换硬件 H.264/H.265 编解码开关（对应 RustDesk 的 `enable-hwcodec`）。
+    ///
+    /// 关闭后立即改用软件 AV1/VP9/VP8；重新开启后按当前偏好在 H.264/H.265 可用时优先硬件编码。
+    pub(super) fn set_hardware_codec_enabled(&mut self, enabled: bool) -> SessionAction {
+        if !self.video_codec_switchable || enabled == self.hardware_codec_enabled {
+            return SessionAction::None;
+        }
+        match self
+            .session
+            .send_video_codec_options(self.video_codec_preference, enabled)
+        {
+            Ok(()) => {
+                self.hardware_codec_enabled = enabled;
+                self.set_notice(if enabled {
+                    "正在切换为硬件编解码…".to_string()
+                } else {
+                    "正在切换为软件编解码…".to_string()
+                });
+                SessionAction::HardwareCodec(enabled)
+            }
+            Err(e) => {
+                log::warn!("切换硬件编解码开关失败: {e}");
+                self.set_notice(format!("切换硬件编解码失败：{e}"));
+                SessionAction::None
+            }
+        }
+    }
+
     /// 应用指定画质预设并通知被控端。
     pub(super) fn set_quality_preset(&mut self, index: usize) {
         let Some(&(_, f, q, s)) = QUALITY_PRESETS.get(index) else {

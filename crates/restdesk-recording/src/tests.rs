@@ -1,6 +1,28 @@
 use super::*;
 use std::io::Cursor;
 
+/// 等待后台录制线程至少创建/收尾出 `expected` 个 AVI 文件，避免异步队列未处理就睡眠计时
+/// 导致刚打开的文件在收尾时因实际存在时间不足 1 秒被删除（高负载并行测试下会偶发）。
+fn wait_avi_files(dir: &std::path::Path, expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let count = std::fs::read_dir(dir)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "avi"))
+                    .count()
+            })
+            .unwrap_or(0);
+        if count >= expected {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("等待录制文件超时：期望至少 {expected} 个 AVI，实际 {count} 个");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn jpeg(len: usize, fill: u8) -> Vec<u8> {
     assert!(len >= 4);
     let mut v = vec![fill; len];
@@ -339,18 +361,23 @@ fn 后台录制在切换显示器分辨率及时间戳回退时拆分文件() {
     // 同一显示器同分辨率两帧
     switch.write_frame(&owned(0, 100, 80, jpeg(10, 1)), 0);
     switch.write_frame(&owned(40, 100, 80, jpeg(12, 2)), 0);
-    // 遵循 RustDesk MIN_SECS=1：每个分段文件需持续满 1 秒才会保留
+    // 遵循 RustDesk MIN_SECS=1：每个分段文件需持续满 1 秒才会保留；
+    // 先等录制线程真正创建文件再计时，避免并行测试抢占线程导致存在时间被误算。
+    wait_avi_files(&tmp.0, 1);
     std::thread::sleep(std::time::Duration::from_millis(1250));
     // 分辨率变化 → 另起文件
     switch.write_frame(&owned(50, 200, 160, jpeg(14, 3)), 0);
+    wait_avi_files(&tmp.0, 2);
     std::thread::sleep(std::time::Duration::from_millis(1250));
     // 显示器切换 → 另起文件
     switch.write_frame(&owned(60, 200, 160, jpeg(16, 4)), 1);
+    wait_avi_files(&tmp.0, 3);
     std::thread::sleep(std::time::Duration::from_millis(1250));
     // 非法帧被跳过并记录错误
     switch.write_frame(&owned(70, 200, 160, vec![0, 1, 2, 3]), 1);
     // 时间戳回退 → 另起文件
     switch.write_frame(&owned(30, 200, 160, jpeg(18, 5)), 1);
+    wait_avi_files(&tmp.0, 4);
     std::thread::sleep(std::time::Duration::from_millis(1250));
 
     let summary = switch.stop().unwrap();
@@ -442,6 +469,7 @@ fn 被控端传入方向录制写出_incoming_前缀文件并可使用原始帧�
     let frame = jpeg(12, 5);
     switch.write_frame_data(0, 80, 60, 2, &frame);
     switch.write_frame_data(33, 80, 60, 2, &frame);
+    wait_avi_files(&tmp.0, 1);
     std::thread::sleep(std::time::Duration::from_millis(1250));
     let summary = switch.stop().unwrap();
     assert_eq!(summary.frames, 2);
@@ -515,6 +543,7 @@ fn 硬件编码帧在录制开启时自动转成jpeg写入录像() {
     second.seq = 2;
     second.ts_ms = 33;
     switch.write_frame(&second, 0);
+    wait_avi_files(&tmp.0, 1);
     std::thread::sleep(std::time::Duration::from_millis(1250));
     let summary = switch.stop().unwrap();
     assert_eq!(summary.frames, 2);
