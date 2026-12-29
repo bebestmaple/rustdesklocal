@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
@@ -44,8 +44,8 @@ use restdesk_protocol::message::{
     Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen, PortForwardResult,
     PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg,
     SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg, VideoCodecKind,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk, decode_msg,
-    decode_port_forward_data, encode_file_chunk, encode_msg, encode_port_forward_data,
+    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk,
+    decode_msg, decode_port_forward_data, encode_file_chunk, encode_msg, encode_port_forward_data,
     encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
@@ -135,17 +135,23 @@ struct StreamControl {
     fps: AtomicU8,
     quality: AtomicU8,
     scale: AtomicU8,
-    /// 主控端视频解码失败后置位，推流线程立即永久回退 JPEG
+    /// 主控端视频解码失败后置位，推流线程立即永久回退 JPEG（收到新的编码偏好请求时清除）
     force_jpeg: AtomicBool,
+    /// 主控端当前请求的视频编码候选顺序（按优先级排列，空列表表示 JPEG）
+    requested_codecs: Mutex<Vec<VideoCodecKind>>,
+    /// 候选列表更新代数，推流线程据此清除编码失败回退记录并重试新请求
+    codec_generation: AtomicU64,
 }
 
 impl StreamControl {
-    fn new(fps: u8, quality: u8) -> Self {
+    fn new(fps: u8, quality: u8, requested_codecs: Vec<VideoCodecKind>) -> Self {
         Self {
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
             scale: AtomicU8::new(100),
             force_jpeg: AtomicBool::new(false),
+            requested_codecs: Mutex::new(requested_codecs),
+            codec_generation: AtomicU64::new(0),
         }
     }
 
@@ -155,6 +161,23 @@ impl StreamControl {
         self.fps.store(q.fps, Ordering::Relaxed);
         self.quality.store(q.quality, Ordering::Relaxed);
         self.scale.store(q.scale, Ordering::Relaxed);
+    }
+
+    /// 应用主控端会话内发来的视频编码候选顺序（参照 RustDesk 的 `codec-preference` 实时切换）。
+    fn apply_video_codecs(&self, codecs: Vec<VideoCodecKind>) {
+        *lock_mutex(&self.requested_codecs) = codecs;
+        self.codec_generation.fetch_add(1, Ordering::Relaxed);
+        // 用户主动重新选择编码后，允许重试此前失败回退过的新编码
+        self.force_jpeg.store(false, Ordering::Relaxed);
+    }
+
+    /// 按当前候选顺序与主控端回退请求计算应使用的编码。
+    fn desired_codec(&self) -> VideoCodec {
+        if self.force_jpeg.load(Ordering::Relaxed) {
+            return VideoCodec::Jpeg;
+        }
+        let codecs = lock_mutex(&self.requested_codecs);
+        negotiate_video_codec(&codecs)
     }
 }
 
@@ -602,7 +625,11 @@ pub fn handle_connection(
         height: sh,
         ..cur_display
     };
-    let ctl = Arc::new(StreamControl::new(state.fps(), state.quality()));
+    let ctl = Arc::new(StreamControl::new(
+        state.fps(),
+        state.quality(),
+        req.video_codecs.clone(),
+    ));
     let qos = Arc::new(Mutex::new(QosRuntime::new(
         state.adaptive_bitrate(),
         state.fps(),
@@ -1075,6 +1102,7 @@ pub fn handle_connection(
                             | FrameKind::TestDelay
                             | FrameKind::Quality
                             | FrameKind::Display
+                            | FrameKind::VideoCodecUpdate
                             | FrameKind::Bye
                     ) =>
                 {
@@ -1278,6 +1306,19 @@ pub fn handle_connection(
                         log::warn!("主控端请求回退 JPEG 视频编码");
                     }
                 }
+                FrameKind::VideoCodecUpdate => match decode_msg::<VideoCodecUpdateMsg>(&payload) {
+                    Ok(msg) => {
+                        let codecs = msg.codecs;
+                        let chosen = negotiate_video_codec(&codecs);
+                        log::info!(
+                            "主控端请求会话内切换视频编码：候选 {:?}，选择 {:?}",
+                            codecs,
+                            chosen
+                        );
+                        ctl.apply_video_codecs(codecs);
+                    }
+                    Err(e) => log::debug!("收到非法的视频编码更新请求: {e}"),
+                },
                 FrameKind::Privacy => {
                     if let Ok(msg) = decode_msg::<PrivacyMsg>(&payload) {
                         let options = PrivacyOptions {
@@ -2723,16 +2764,34 @@ fn stream_loop(
     let mut hw_bitrate_kbps: Option<u32> = None;
     let mut hw_bitrate_dynamic_supported = true;
     let mut force_keyframe = true;
+    // 最近一次创建/编码失败后已回退的编码，避免同一候选每帧反复重建；收到新偏好后清除
+    let mut failed_codec: Option<VideoCodec> = None;
+    let mut seen_codec_generation = ctl.codec_generation.load(Ordering::Relaxed);
 
     while !stop.load(Ordering::Relaxed) {
-        if ctl.force_jpeg.load(Ordering::Relaxed) && active_codec != VideoCodec::Jpeg {
-            active_codec = VideoCodec::Jpeg;
+        let codec_generation = ctl.codec_generation.load(Ordering::Relaxed);
+        if codec_generation != seen_codec_generation {
+            seen_codec_generation = codec_generation;
+            failed_codec = None;
+        }
+        let mut desired_codec = ctl.desired_codec();
+        if Some(desired_codec) == failed_codec && desired_codec != VideoCodec::Jpeg {
+            // 该编码刚创建或编码失败，不立即重试同一格式，保持 JPEG 直到用户重新选择
+            desired_codec = VideoCodec::Jpeg;
+        }
+        if desired_codec != active_codec {
+            log::info!(
+                "视频编码切换：{:?} -> {:?}（主控端偏好或回退请求）",
+                active_codec,
+                desired_codec
+            );
+            active_codec = desired_codec;
             hw_encoder = None;
             hw_bitrate_kbps = None;
-            hw_bitrate_dynamic_supported = false;
+            hw_bitrate_dynamic_supported = true;
             last_hash = None;
+            last_scale = 0;
             force_keyframe = true;
-            log::info!("按主控端请求回退 JPEG 视频编码");
         }
         // 0.1 隐私屏状态同步：本机 Ctrl+P 退出或放大镜降级切换后恢复对应采集源
         // 摄像头会话不涉及隐私屏，跳过采集源重建
@@ -2918,9 +2977,12 @@ fn stream_loop(
                     }
                     Err(e) => {
                         log::warn!("创建视频编码器失败，回退 JPEG: {e}");
+                        failed_codec = Some(active_codec);
                         hw_bitrate_kbps = None;
                         hw_bitrate_dynamic_supported = false;
                         active_codec = VideoCodec::Jpeg;
+                        last_hash = None;
+                        force_keyframe = true;
                     }
                 }
             }
@@ -2965,10 +3027,13 @@ fn stream_loop(
                     }
                     Err(e) => {
                         log::warn!("视频编码失败，回退 JPEG: {e}");
+                        failed_codec = Some(active_codec);
                         hw_encoder = None;
                         hw_bitrate_kbps = None;
                         hw_bitrate_dynamic_supported = false;
                         active_codec = VideoCodec::Jpeg;
+                        last_hash = None;
+                        force_keyframe = true;
                     }
                 }
             }
@@ -3384,11 +3449,11 @@ mod tests {
 
     #[test]
     fn 推流控制参数夹紧() {
-        let c = StreamControl::new(0, 0);
+        let c = StreamControl::new(0, 0, Vec::new());
         assert_eq!(c.fps.load(Ordering::Relaxed), 1);
         assert_eq!(c.quality.load(Ordering::Relaxed), 10);
         assert_eq!(c.scale.load(Ordering::Relaxed), 100);
-        let c = StreamControl::new(200, 255);
+        let c = StreamControl::new(200, 255, Vec::new());
         assert_eq!(c.fps.load(Ordering::Relaxed), 60);
         assert_eq!(c.quality.load(Ordering::Relaxed), 95);
         c.apply(&QualityMsg::new(30, 85, 50));
@@ -3400,6 +3465,30 @@ mod tests {
         assert_eq!(c.fps.load(Ordering::Relaxed), 1);
         assert_eq!(c.quality.load(Ordering::Relaxed), 10);
         assert_eq!(c.scale.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn 推流控制在会话内应用视频编码偏好并清除回退状态() {
+        let c = StreamControl::new(30, 75, vec![VideoCodecKind::Vp8]);
+        assert_eq!(c.desired_codec(), VideoCodec::Vp8);
+        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 0);
+
+        c.apply_video_codecs(vec![VideoCodecKind::Vp9, VideoCodecKind::Vp8]);
+        assert_eq!(c.desired_codec(), VideoCodec::Vp9);
+        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 1);
+
+        // 主控端解码失败回退 JPEG 后，新的偏好请求应清除回退状态并尝试新编码
+        c.force_jpeg.store(true, Ordering::Relaxed);
+        assert_eq!(c.desired_codec(), VideoCodec::Jpeg);
+        c.apply_video_codecs(vec![VideoCodecKind::Vp8]);
+        assert!(!c.force_jpeg.load(Ordering::Relaxed));
+        assert_eq!(c.desired_codec(), VideoCodec::Vp8);
+        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 2);
+
+        // 空候选列表表示回退 JPEG
+        c.apply_video_codecs(Vec::new());
+        assert_eq!(c.desired_codec(), VideoCodec::Jpeg);
+        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 3);
     }
 
     #[test]

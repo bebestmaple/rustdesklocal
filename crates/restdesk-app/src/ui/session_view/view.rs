@@ -185,6 +185,32 @@ impl SessionView {
                     {
                         self.quality_panel = !self.quality_panel;
                     }
+                    if self.video_codec_switchable {
+                        ui.separator();
+                        ui.label(theme::muted("编码"));
+                        let mut codec_pref = self.video_codec_preference;
+                        let combo = egui::ComboBox::from_id_salt("restdesk-video-codec-combo")
+                            .selected_text(codec_pref.name())
+                            .width(76.0)
+                            .show_ui(ui, |ui| {
+                                for pref in VideoCodecPreference::ALL {
+                                    ui.selectable_value(&mut codec_pref, pref, pref.name());
+                                }
+                            });
+                        combo.response.on_hover_text(
+                            "切换视频编码（会话内即时生效，对应 RustDesk 的编解码器偏好）",
+                        );
+                        if codec_pref != self.video_codec_preference {
+                            let next = self.set_video_codec_preference(codec_pref);
+                            if next != SessionAction::None {
+                                action = next;
+                            }
+                        }
+                        ui.label(theme::muted(format!(
+                            "当前 {}",
+                            self.current_video_codec.name()
+                        )));
+                    }
 
                     ui.separator();
                     ui.label(theme::muted(format!(

@@ -245,6 +245,30 @@ impl SessionView {
         }
     }
 
+    /// 会话内切换视频编解码器偏好（参照 RustDesk 的 `codec-preference` 会话内调整）。
+    ///
+    /// 立即向被控端发送新的候选编码顺序并更新界面偏好；成功后返回给主应用持久化配置。
+    pub(super) fn set_video_codec_preference(
+        &mut self,
+        preference: VideoCodecPreference,
+    ) -> SessionAction {
+        if !self.video_codec_switchable || preference == self.video_codec_preference {
+            return SessionAction::None;
+        }
+        match self.session.send_video_codec_preference(preference) {
+            Ok(()) => {
+                self.video_codec_preference = preference;
+                self.set_notice(format!("正在切换视频编码：{}…", preference.name()));
+                SessionAction::VideoCodecPreference(preference)
+            }
+            Err(e) => {
+                log::warn!("切换视频编码失败: {e}");
+                self.set_notice(format!("切换视频编码失败：{e}"));
+                SessionAction::None
+            }
+        }
+    }
+
     /// 应用指定画质预设并通知被控端。
     pub(super) fn set_quality_preset(&mut self, index: usize) {
         let Some(&(_, f, q, s)) = QUALITY_PRESETS.get(index) else {

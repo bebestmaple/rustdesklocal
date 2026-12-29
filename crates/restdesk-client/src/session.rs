@@ -40,8 +40,8 @@ use restdesk_protocol::message::{
     PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
     SystemActionMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VideoCodecPreference,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_msg, decode_video_payload,
-    encode_file_chunk, encode_msg, is_valid_switch_uuid,
+    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_msg,
+    decode_video_payload, encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -105,6 +105,65 @@ struct VideoDecoderSlot {
     width: u16,
     height: u16,
     decoder: Box<dyn VideoDecoder>,
+}
+
+/// 会话内视频编解码运行时状态（主控端界面与读线程共享）。
+///
+/// 会话中切换编解码器时（对应 RustDesk 的 `codec-preference` 会话内调整），
+/// `advertised` 是本次请求的新候选列表，`allowed` 在切换过渡期同时保留旧编码，
+/// 避免已进入 TCP 缓冲的旧格式帧被误判为异常帧并触发永久回退 JPEG。
+#[derive(Debug)]
+struct VideoCodecRuntime {
+    /// 是否在本会话启用了视频编解码协商（关闭时始终 JPEG）
+    enabled: bool,
+    /// 是否允许硬件 H.264/H.265（来自连接参数，会话内切换偏好时沿用）
+    hardware_codec_enabled: bool,
+    /// 当前主控端编解码器偏好
+    preference: VideoCodecPreference,
+    /// 最近一次请求通告的候选编码列表（按主控端优先级）
+    advertised: Vec<VideoCodecKind>,
+    /// 当前允许接收的非 JPEG 编码（过渡期包含旧编码）
+    allowed: Vec<VideoCodecKind>,
+    /// 当前实际生效的编码
+    active: VideoCodecKind,
+    /// 偏好更新代数，用于读线程重置解码失败回退标记
+    generation: u64,
+}
+
+impl VideoCodecRuntime {
+    fn new(
+        enabled: bool,
+        hardware_codec_enabled: bool,
+        preference: VideoCodecPreference,
+        advertised: Vec<VideoCodecKind>,
+        active: VideoCodecKind,
+    ) -> Self {
+        Self {
+            enabled,
+            hardware_codec_enabled,
+            preference,
+            allowed: advertised.clone(),
+            advertised,
+            active,
+            generation: 0,
+        }
+    }
+
+    /// 判断应接受哪些非 JPEG 编码（当前生效编码 + 已通告候选）。
+    fn accepts(&self, codec: VideoCodecKind) -> bool {
+        codec == VideoCodecKind::Jpeg || codec == self.active || self.allowed.contains(&codec)
+    }
+
+    /// 处理一个已接受的帧编码；返回 `true` 表示实际生效编码发生变化。
+    fn on_frame_codec(&mut self, codec: VideoCodecKind) -> bool {
+        if codec == self.active {
+            return false;
+        }
+        self.active = codec;
+        // 已收到新编码（或 JPEG 回退）帧，结束切换过渡期，仅保留本次通告的候选
+        self.allowed = self.advertised.clone();
+        true
+    }
 }
 
 /// 把收到的视频帧还原为待展示帧：JPEG 直接透传，H.264/H.265 走硬件解码，
@@ -598,6 +657,8 @@ impl MultiClipboardsContent {
 pub enum ClientEvent {
     /// 收到一帧屏幕画面（JPEG 原始数据）
     Frame(OwnedVideoFrame),
+    /// 会话内视频编码实际生效格式发生变化（切换编解码器或回退 JPEG）
+    VideoCodecChanged(VideoCodecKind),
     /// 被控端一次剪贴板同步携带的全部格式（参照 RustDesk 的 MultiClipboards）
     Clipboards(MultiClipboardsContent),
     /// 被控端剪贴板中出现文件列表（可按批次拉取同步）
@@ -742,8 +803,8 @@ pub struct ClientSession {
     voice: Arc<VoiceCallState>,
     /// 本次会话被控端长期身份公钥（十六进制，首次连接后可写入本地固定表）
     host_identity_pub: String,
-    /// 本次会话协商的视频编码格式（JPEG、硬件 H.264/H.265 或软件 AV1/VP9/VP8）
-    video_codec: VideoCodecKind,
+    /// 本次会话视频编解码运行时状态（当前编码、偏好、候选列表，支持会话内切换）
+    video_codec_runtime: Arc<Mutex<VideoCodecRuntime>>,
 }
 
 impl ClientSession {
@@ -963,6 +1024,14 @@ impl ClientSession {
         let thread_permissions = Arc::clone(&permissions);
         let initial_display = info.display_index;
         let negotiated_video_codec = result.video_codec;
+        let video_codec_runtime = Arc::new(Mutex::new(VideoCodecRuntime::new(
+            options.video_codecs_enabled,
+            options.hardware_codec_enabled,
+            options.video_codec_preference,
+            advertised_video_codecs,
+            negotiated_video_codec,
+        )));
+        let thread_video_codec = Arc::clone(&video_codec_runtime);
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
             .spawn(move || {
@@ -981,7 +1050,7 @@ impl ClientSession {
                     thread_voice,
                     thread_permissions,
                     initial_display,
-                    negotiated_video_codec,
+                    thread_video_codec,
                 );
             })?;
 
@@ -1008,13 +1077,55 @@ impl ClientSession {
             recorder,
             voice,
             host_identity_pub: challenge.host_identity_pub.clone(),
-            video_codec: result.video_codec,
+            video_codec_runtime,
         })
     }
 
-    /// 本次会话协商的视频编码格式。
+    /// 本次会话当前实际生效的视频编码格式。
     pub fn video_codec(&self) -> VideoCodecKind {
-        self.video_codec
+        lock_mutex(&self.video_codec_runtime).active
+    }
+
+    /// 本次会话是否启用了视频编解码协商（关闭时始终使用 JPEG）。
+    pub fn video_codecs_enabled(&self) -> bool {
+        lock_mutex(&self.video_codec_runtime).enabled
+    }
+
+    /// 本次会话当前的编解码器偏好。
+    pub fn video_codec_preference(&self) -> VideoCodecPreference {
+        lock_mutex(&self.video_codec_runtime).preference
+    }
+
+    /// 会话内切换视频编解码器偏好（参照 RustDesk 在远程画面显示选项菜单中调整
+    /// `codec-preference`）：按当前硬件编解码开关与本机解码能力重新生成候选顺序并通知被控端，
+    /// 被控端立即重建编码器并继续推流，无需断开重连。
+    pub fn send_video_codec_preference(
+        &self,
+        preference: VideoCodecPreference,
+    ) -> Result<(), String> {
+        let mut runtime = lock_mutex(&self.video_codec_runtime);
+        if !runtime.enabled {
+            return Err("当前会话未启用视频编解码协商".to_string());
+        }
+        // 先计算候选并持有运行时锁完成发送与状态更新，避免新编码帧先于候选状态
+        // 到达读线程而被误判为未通告编码并触发永久回退 JPEG。
+        let supported = supported_video_decode_codecs();
+        let advertised =
+            build_advertised_video_codecs(preference, runtime.hardware_codec_enabled, &supported);
+        let msg = VideoCodecUpdateMsg::new(advertised);
+        let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
+        write_locked(&self.writer, FrameKind::VideoCodecUpdate, &payload)
+            .map_err(|e| e.to_string())?;
+        let active = runtime.active;
+        runtime.preference = preference;
+        runtime.advertised = msg.codecs.clone();
+        runtime.allowed = msg.codecs.clone();
+        if active != VideoCodecKind::Jpeg && !runtime.allowed.contains(&active) {
+            // 过渡期保留旧编码，接受已进入通道的旧格式帧
+            runtime.allowed.push(active);
+        }
+        runtime.generation = runtime.generation.wrapping_add(1);
+        Ok(())
     }
 
     /// 本次会话被控端的长期身份公钥（十六进制），用于本地身份固定（TOFU）。
@@ -2374,7 +2485,7 @@ fn reader_loop(
     voice: Arc<VoiceCallState>,
     permissions: Arc<RwLock<Permissions>>,
     mut current_display: u32,
-    negotiated_video_codec: VideoCodecKind,
+    video_codec_runtime: Arc<Mutex<VideoCodecRuntime>>,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -2383,6 +2494,7 @@ fn reader_loop(
     let mut current_info: Option<DisplayInfo> = None;
     let mut video_decoder: Option<VideoDecoderSlot> = None;
     let mut fallback_requested = false;
+    let mut seen_codec_generation = lock_mutex(&video_codec_runtime).generation;
     while !stop.load(Ordering::Relaxed) {
         match conn.read_frame() {
             Ok((kind, payload)) => {
@@ -2390,14 +2502,26 @@ fn reader_loop(
                 match kind {
                     FrameKind::VideoFrame => match decode_video_payload(&payload) {
                         Ok(frame) => {
-                            // 只接受协商过的编码格式（JPEG 可在任意时刻作为回退）；否则按异常帧忽略并请求回退
-                            if frame.codec != VideoCodecKind::Jpeg
-                                && frame.codec != negotiated_video_codec
-                            {
+                            let (generation, active_codec, accepted) = {
+                                let runtime = lock_mutex(&video_codec_runtime);
+                                (
+                                    runtime.generation,
+                                    runtime.active,
+                                    runtime.accepts(frame.codec),
+                                )
+                            };
+                            if generation != seen_codec_generation {
+                                // 主控端刚调整了编码偏好：允许新编码重新尝试，重置回退标记
+                                seen_codec_generation = generation;
+                                fallback_requested = false;
+                            }
+                            // 只接受当前生效或已通告的编码格式（JPEG 可在任意时刻作为回退）；
+                            // 否则按异常帧忽略并请求回退
+                            if !accepted {
                                 log::warn!(
-                                    "收到未协商的视频编码 {:?}（已协商 {:?}），忽略该帧",
+                                    "收到未协商的视频编码 {:?}（当前生效 {:?}），忽略该帧",
                                     frame.codec,
-                                    negotiated_video_codec
+                                    active_codec
                                 );
                                 if !fallback_requested {
                                     fallback_requested = true;
@@ -2405,6 +2529,20 @@ fn reader_loop(
                                         write_locked(&writer, FrameKind::VideoCodecRequest, b"");
                                 }
                                 continue;
+                            }
+                            let codec_changed = {
+                                let mut runtime = lock_mutex(&video_codec_runtime);
+                                runtime.on_frame_codec(frame.codec)
+                            };
+                            if codec_changed {
+                                fallback_requested = false;
+                                log::info!("主控端视频编码已切换为 {}", frame.codec.name());
+                                if tx
+                                    .send(ClientEvent::VideoCodecChanged(frame.codec))
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                             match decode_incoming_frame(frame, &mut video_decoder) {
                                 Ok(Some(owned)) => {
@@ -3265,5 +3403,52 @@ mod tests {
         assert!(!opts.video_codecs_enabled, "默认关闭视频编解码协商");
         assert!(opts.hardware_codec_enabled, "默认启用硬件编解码");
         assert_eq!(opts.video_codec_preference, VideoCodecPreference::Auto);
+    }
+
+    #[test]
+    fn 会话内视频编码切换过渡期保留旧编码并接受新编码() {
+        let mut rt = VideoCodecRuntime::new(
+            true,
+            true,
+            VideoCodecPreference::Auto,
+            vec![VideoCodecKind::H264, VideoCodecKind::Vp8],
+            VideoCodecKind::H264,
+        );
+        assert!(rt.accepts(VideoCodecKind::H264));
+        assert!(rt.accepts(VideoCodecKind::Vp8));
+        assert!(!rt.accepts(VideoCodecKind::Av1));
+
+        // 模拟主控端切换到「仅 VP8」：过渡期允许旧 H264 与目标 VP8，拒绝其它编码
+        rt.preference = VideoCodecPreference::Vp8;
+        rt.advertised = vec![VideoCodecKind::Vp8];
+        rt.allowed = vec![VideoCodecKind::Vp8, VideoCodecKind::H264];
+        rt.generation += 1;
+        assert!(rt.accepts(VideoCodecKind::H264));
+        assert!(rt.accepts(VideoCodecKind::Vp8));
+        assert!(!rt.accepts(VideoCodecKind::Vp9));
+
+        // 收到 VP8 帧后生效编码切换，过渡期结束：旧 H264 不再允许
+        assert!(rt.on_frame_codec(VideoCodecKind::Vp8));
+        assert_eq!(rt.active, VideoCodecKind::Vp8);
+        assert_eq!(rt.allowed, vec![VideoCodecKind::Vp8]);
+        assert!(!rt.accepts(VideoCodecKind::H264));
+        assert!(!rt.on_frame_codec(VideoCodecKind::Vp8));
+
+        // JPEG 始终允许作为回退；收到 JPEG 后当前编码更新为 JPEG
+        assert!(rt.accepts(VideoCodecKind::Jpeg));
+        assert!(rt.on_frame_codec(VideoCodecKind::Jpeg));
+        assert_eq!(rt.active, VideoCodecKind::Jpeg);
+        assert!(rt.accepts(VideoCodecKind::Vp8));
+
+        // 关闭编解码协商时只接受 JPEG
+        let rt = VideoCodecRuntime::new(
+            false,
+            true,
+            VideoCodecPreference::Auto,
+            Vec::new(),
+            VideoCodecKind::Jpeg,
+        );
+        assert!(rt.accepts(VideoCodecKind::Jpeg));
+        assert!(!rt.accepts(VideoCodecKind::H264));
     }
 }

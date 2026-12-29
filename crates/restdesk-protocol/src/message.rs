@@ -656,6 +656,55 @@ impl VideoCodecKind {
     }
 }
 
+/// 客户端 -> 服务端：会话内更新视频编解码器候选顺序（参照 RustDesk 的 `codec-preference`
+/// 会话内切换）。
+///
+/// 列表按主控端优先级排列，仅包含主控端可解码且本次允许被控端选择的非 JPEG 格式；
+/// 空列表表示请求回退 JPEG。被控端按自身实际编码能力选择首个共同格式并立即重建编码器。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VideoCodecUpdateMsg {
+    pub codecs: Vec<VideoCodecKind>,
+}
+
+impl VideoCodecUpdateMsg {
+    /// 候选列表最多包含的格式数量（JPEG/H.264/H.265 之外还有 VP8/VP9/AV1 等格式）。
+    pub const MAX_CODECS: usize = 6;
+
+    /// 构造更新请求，自动过滤 JPEG、重复项并限制长度。
+    pub fn new(codecs: Vec<VideoCodecKind>) -> Self {
+        Self {
+            codecs: Self::sanitize_codecs(codecs),
+        }
+    }
+
+    /// 规范化候选列表：去除 JPEG 与重复项，保持原有优先级顺序。
+    pub fn sanitize_codecs(codecs: Vec<VideoCodecKind>) -> Vec<VideoCodecKind> {
+        let mut out = Vec::new();
+        for codec in codecs {
+            if codec != VideoCodecKind::Jpeg && !out.contains(&codec) {
+                out.push(codec);
+            }
+        }
+        out.truncate(Self::MAX_CODECS);
+        out
+    }
+
+    /// 结构是否合法：不超过上限、不含 JPEG 且无重复。
+    pub fn is_valid(&self) -> bool {
+        if self.codecs.len() > Self::MAX_CODECS {
+            return false;
+        }
+        let mut seen = Vec::with_capacity(self.codecs.len());
+        for codec in &self.codecs {
+            if *codec == VideoCodecKind::Jpeg || seen.contains(codec) {
+                return false;
+            }
+            seen.push(*codec);
+        }
+        true
+    }
+}
+
 /// 双向：显示器切换请求 / 当前显示器信息。
 ///
 /// 主控端请求时只需填 `index`；被控端回发时填充完整的当前显示器信息。

@@ -1458,3 +1458,79 @@ fn 视频编解码器偏好选项顺序与名称保持稳定() {
     );
     assert_eq!(VideoCodecPreference::default(), VideoCodecPreference::Auto);
 }
+
+#[test]
+fn 会话内视频编码更新报文往返与校验() {
+    let msg = VideoCodecUpdateMsg::new(vec![
+        VideoCodecKind::Hevc,
+        VideoCodecKind::H264,
+        VideoCodecKind::Av1,
+        VideoCodecKind::Vp9,
+        VideoCodecKind::Vp8,
+    ]);
+    assert_eq!(
+        msg.codecs,
+        vec![
+            VideoCodecKind::Hevc,
+            VideoCodecKind::H264,
+            VideoCodecKind::Av1,
+            VideoCodecKind::Vp9,
+            VideoCodecKind::Vp8,
+        ]
+    );
+    let bytes = msg.encode_protobuf().unwrap();
+    // 字段 1 为 packed repeated uint32：tag=0x0a、长度=5、依次为 2/1/5/4/3
+    assert_eq!(bytes, vec![0x0a, 5, 2, 1, 5, 4, 3]);
+    assert_eq!(VideoCodecUpdateMsg::decode_protobuf(&bytes).unwrap(), msg);
+
+    // 空候选列表合法，表示请求回退 JPEG
+    let empty = VideoCodecUpdateMsg::new(vec![]);
+    assert!(empty.is_valid());
+    let bytes = empty.encode_protobuf().unwrap();
+    assert_eq!(VideoCodecUpdateMsg::decode_protobuf(&bytes).unwrap(), empty);
+
+    // 构造时会过滤 JPEG 与重复项
+    assert_eq!(
+        VideoCodecUpdateMsg::new(vec![
+            VideoCodecKind::Jpeg,
+            VideoCodecKind::Vp8,
+            VideoCodecKind::Vp8,
+            VideoCodecKind::Av1,
+        ])
+        .codecs,
+        vec![VideoCodecKind::Vp8, VideoCodecKind::Av1]
+    );
+
+    // 编码拒绝包含 JPEG、重复项或超长的列表
+    for bad in [
+        VideoCodecUpdateMsg {
+            codecs: vec![VideoCodecKind::Jpeg],
+        },
+        VideoCodecUpdateMsg {
+            codecs: vec![VideoCodecKind::H264, VideoCodecKind::H264],
+        },
+        VideoCodecUpdateMsg {
+            codecs: vec![
+                VideoCodecKind::H264,
+                VideoCodecKind::Hevc,
+                VideoCodecKind::Vp8,
+                VideoCodecKind::Vp9,
+                VideoCodecKind::Av1,
+                VideoCodecKind::H264,
+                VideoCodecKind::Hevc,
+            ],
+        },
+    ] {
+        assert!(!bad.is_valid());
+        assert!(bad.encode_protobuf().is_err());
+    }
+
+    // 解码拒绝非法编码编号（字段 1 为 packed 载荷 [0, 1]，0 即 JPEG）
+    let bad_wire = field_len(1, &[0, 1]);
+    assert!(VideoCodecUpdateMsg::decode_protobuf(&bad_wire).is_err());
+    // 解码拒绝超长列表与重复项
+    let too_long = field_len(1, &[1, 2, 3, 4, 5, 1, 2]);
+    assert!(VideoCodecUpdateMsg::decode_protobuf(&too_long).is_err());
+    let duplicate = field_len(1, &[1, 1]);
+    assert!(VideoCodecUpdateMsg::decode_protobuf(&duplicate).is_err());
+}

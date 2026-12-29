@@ -465,6 +465,13 @@ impl eframe::App for RustDeskLocalApp {
                     );
                 }
                 SessionAction::SwitchSides => self.request_switch_sides_for(&ctx, id, false),
+                SessionAction::VideoCodecPreference(preference) => {
+                    self.cfg.video_codec_preference = preference;
+                    self.settings_video_codec_preference = preference;
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存视频编解码器偏好失败: {e}");
+                    }
+                }
             }
         }
         if individual_windows_changed {

@@ -16,8 +16,8 @@ use crate::message::{
     MultiClipboardsMsg, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose,
     PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
     RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, WireMessage,
+    SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod, VideoCodecKind,
+    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
 };
 
 fn encode_proto<M: prost::Message>(msg: &M) -> Result<Vec<u8>, ProtocolError> {
@@ -1839,5 +1839,51 @@ impl WireMessage for CursorDataMsg {
             hot_y: wire.hot_y,
             rgba: wire.rgba,
         })
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct VideoCodecUpdateMsgWire {
+    #[prost(uint32, repeated, tag = "1")]
+    codecs: Vec<u32>,
+}
+
+impl WireMessage for VideoCodecUpdateMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        if !self.is_valid() {
+            return Err(ProtocolError::Protobuf(
+                "VideoCodecUpdate 候选编码列表非法".to_string(),
+            ));
+        }
+        encode_proto(&VideoCodecUpdateMsgWire {
+            codecs: self
+                .codecs
+                .iter()
+                .map(|codec| u32::from(codec.code()))
+                .collect(),
+        })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire: VideoCodecUpdateMsgWire = decode_proto(bytes)?;
+        if wire.codecs.len() > VideoCodecUpdateMsg::MAX_CODECS {
+            return Err(ProtocolError::Protobuf(
+                "VideoCodecUpdate 候选编码列表超过上限".to_string(),
+            ));
+        }
+        let mut codecs = Vec::with_capacity(wire.codecs.len());
+        for value in wire.codecs {
+            let raw = to_u8(value, "codec")?;
+            let codec = VideoCodecKind::from_code(raw)
+                .map_err(|_| ProtocolError::Protobuf(format!("字段 codec 的取值非法: {value}")))?;
+            codecs.push(codec);
+        }
+        let msg = Self { codecs };
+        if !msg.is_valid() {
+            return Err(ProtocolError::Protobuf(
+                "VideoCodecUpdate 候选编码列表非法".to_string(),
+            ));
+        }
+        Ok(msg)
     }
 }

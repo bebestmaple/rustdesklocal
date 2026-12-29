@@ -20,7 +20,7 @@ use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
     ClipboardEntry, ClipboardFormat, DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode,
     KeyboardMode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo, SystemActionKind,
-    merged_display_info,
+    VideoCodecKind, VideoCodecPreference, merged_display_info,
 };
 
 use crate::infra::file_dialog;
@@ -50,6 +50,8 @@ pub enum SessionAction {
     Disconnect,
     /// 用户确认切换控制端（由主应用登记 UUID 并发送请求）
     SwitchSides,
+    /// 会话内调整了视频编解码器偏好（立即生效，并由主应用同步到设置配置）
+    VideoCodecPreference(VideoCodecPreference),
 }
 
 /// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
@@ -832,6 +834,12 @@ pub struct SessionView {
     preset: usize,
     /// 是否展开画质微调面板
     quality_panel: bool,
+    /// 会话内视频编解码器偏好（参照 RustDesk 的 `codec-preference`，工具条即时切换）
+    video_codec_preference: VideoCodecPreference,
+    /// 当前会话是否允许会话内切换视频编码（连接开启了视频编解码协商）
+    video_codec_switchable: bool,
+    /// 当前实际生效的视频编码格式
+    current_video_codec: VideoCodecKind,
     /// 远端剪贴板文件批次
     remote_clipboard: Option<RemoteClipboardState>,
     /// 正在下载并准备写入本机剪贴板的传输编号
@@ -949,6 +957,9 @@ impl SessionView {
         let audio_allowed = !view_camera && !file_transfer && session.permissions().audio;
         let audio_enabled = audio_allowed;
         let recording_allowed = !file_transfer && session.permissions().recording;
+        let video_codec_preference = session.video_codec_preference();
+        let video_codec_switchable = session.video_codecs_enabled();
+        let current_video_codec = session.video_codec();
         let mut view = Self {
             session,
             instance_id,
@@ -999,6 +1010,9 @@ impl SessionView {
             scale: 100,
             preset: preset_index(fps, quality, 100),
             quality_panel: false,
+            video_codec_preference,
+            video_codec_switchable,
+            current_video_codec,
             remote_clipboard: None,
             pending_clipboard_dl: HashSet::new(),
             pending_clipboard_roots: HashMap::new(),
@@ -1218,6 +1232,10 @@ impl SessionView {
                 Ok(ClientEvent::Frame(frame)) => {
                     self.stats.on_frame(frame.payload_len() as u64);
                     self.pipeline.submit(frame);
+                }
+                Ok(ClientEvent::VideoCodecChanged(codec)) => {
+                    self.current_video_codec = codec;
+                    self.set_notice(format!("视频编码已切换为 {}", codec.name()));
                 }
                 Ok(ClientEvent::Chat(text)) => {
                     self.chat_log.push(ChatLine {

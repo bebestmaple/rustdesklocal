@@ -3905,3 +3905,73 @@ fn 指定视频编解码器偏好时优先选择该格式() {
     session.close();
     host.stop();
 }
+
+#[test]
+fn 会话内切换视频编解码器无需重连并收到新编码解码帧() {
+    use restdesk_protocol::{VideoCodecKind, VideoCodecPreference};
+    let backend = TestBackend::new(96, 64);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "会话内切换主控端")
+            .with_video_codecs(true)
+            .with_video_codec_preference(VideoCodecPreference::Vp8),
+    )
+    .expect("指定 VP8 偏好连接应成功");
+    assert_eq!(session.video_codec(), VideoCodecKind::Vp8);
+    assert_eq!(session.video_codec_preference(), VideoCodecPreference::Vp8);
+    let first = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == VideoCodecKind::Vp8 && frame.rgb.is_some()),
+    );
+    assert!(matches!(first, Some(ClientEvent::Frame(_))));
+
+    // 同一连接内切换为 VP9：不重连、不重新认证，被控端重建编码器后继续推流
+    session
+        .send_video_codec_preference(VideoCodecPreference::Vp9)
+        .expect("会话内发送编解码器偏好应成功");
+    assert_eq!(session.video_codec_preference(), VideoCodecPreference::Vp9);
+    let changed = wait_for(&session, Duration::from_secs(15), |ev| {
+        matches!(ev, ClientEvent::VideoCodecChanged(VideoCodecKind::Vp9))
+    });
+    assert!(
+        matches!(
+            changed,
+            Some(ClientEvent::VideoCodecChanged(VideoCodecKind::Vp9))
+        ),
+        "应收到切换为 VP9 的编码变更通知"
+    );
+    let frame = wait_for(
+        &session,
+        Duration::from_secs(15),
+        |ev| matches!(ev, ClientEvent::Frame(frame) if frame.codec == VideoCodecKind::Vp9 && frame.rgb.is_some()),
+    );
+    match frame {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, VideoCodecKind::Vp9);
+            assert!(frame.jpeg().is_none());
+            let rgb = frame.rgb.expect("切换后的 VP9 帧应带主控端解码出的 RGB");
+            assert_eq!(rgb.len(), 96 * 64 * 3);
+            assert!(rgb.iter().any(|&v| v > 20));
+        }
+        _ => panic!("会话内切换为 VP9 后应收到 VP9 解码帧"),
+    }
+    assert_eq!(session.video_codec(), VideoCodecKind::Vp9);
+
+    session.close();
+    host.stop();
+
+    // 未启用编解码协商的会话拒绝会话内切换请求
+    let backend = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880012", "JPEG 主控端"))
+        .expect("关闭编解码协商连接应成功");
+    assert!(!session.video_codecs_enabled());
+    assert!(
+        session
+            .send_video_codec_preference(VideoCodecPreference::Vp8)
+            .is_err()
+    );
+    session.close();
+    host.stop();
+}
