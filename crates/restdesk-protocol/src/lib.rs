@@ -14,6 +14,7 @@ pub mod key;
 pub mod message;
 pub mod netaddr;
 pub mod netfilter;
+pub mod port_forward;
 pub mod totp;
 mod wire;
 
@@ -41,22 +42,26 @@ pub use message::{
     FILE_CHUNK_FLAG_COMPRESSED, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_SIZE, FileAccept, FileCancel,
     FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, KeyboardMode,
     MAX_AUDIO_FRAME_DATA, MAX_CURSOR_DIMENSION, MAX_FILE_CHUNK_DATA, MAX_MULTI_CLIPBOARD_ENTRIES,
-    MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MAX_PORT_FORWARD_CHUNK,
-    MAX_TERMINAL_DATA, MouseButton, MultiClipboardsMsg, OpenTerminal, OwnedVideoFrame,
-    PermissionInfoMsg, PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose,
-    PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, ResizeTerminal, SUPPORTED_AUDIO_SAMPLE_RATES, SWITCH_UUID_LEN, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg,
-    TERMINAL_COMPRESS_THRESHOLD, TerminalActionMsg, TerminalClosed, TerminalData, TerminalError,
-    TerminalOpened, TerminalResponseMsg, TestDelayMsg, TrustGrant, TrustedClient,
-    VerificationMethod, VideoCodecKind, VideoCodecPreference, VideoCodecUpdateMsg, VideoFrameData,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, compress_terminal_data,
-    decode_file_chunk, decode_msg, decode_port_forward_data, decode_video_payload,
-    decompress_terminal_data, encode_file_chunk, encode_msg, encode_port_forward_data,
-    encode_video_payload, generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
+    MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MAX_TERMINAL_DATA,
+    MouseButton, MultiClipboardsMsg, OpenTerminal, OwnedVideoFrame, PermissionInfoMsg,
+    PermissionKind, Permissions, PingMsg, PongMsg, PortForwardChannel, PortForwardClose,
+    PortForwardData, PortForwardOpen, PortForwardOpened, PortForwardWindowUpdate, PrivacyMode,
+    PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal,
+    SUPPORTED_AUDIO_SAMPLE_RATES, SWITCH_UUID_LEN, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TERMINAL_COMPRESS_THRESHOLD, TerminalActionMsg,
+    TerminalClosed, TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg,
+    TrustGrant, TrustedClient, VerificationMethod, VideoCodecKind, VideoCodecPreference,
+    VideoCodecUpdateMsg, VideoFrameData, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
+    compress_terminal_data, decode_file_chunk, decode_msg, decode_video_payload,
+    decompress_terminal_data, encode_file_chunk, encode_msg, encode_video_payload,
+    generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{
     IpRule, example_rules_hint, ip_matches_rules, is_ip_allowed, normalize_ip_rules, parse_ip_rule,
     validate_ip_rules,
+};
+pub use port_forward::{
+    CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS, MAX_FRAME, MAX_PACKET, MAX_SEND_CREDIT,
+    MIN_FRAME_CHARGE, RecvWindow, SendCredit, UPDATE_THRESHOLD, charge, effective_window,
 };

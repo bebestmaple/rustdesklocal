@@ -2368,6 +2368,85 @@ fn 端口转发回环回显并拒绝非局域网目标() {
 }
 
 #[test]
+fn 端口转发多通道窗口流控并实时校验收回隧道权限() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let accept_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = echo_listener.accept().unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let pf = session.port_forward();
+
+    // 第一条通道传输 1 MiB：超过单通道窗口，双方都必须依赖 window_update 推进
+    let (id1, rx1) = pf
+        .open(&echo_addr.to_string())
+        .expect("应建立第一条端口转发");
+    let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let sender = pf.clone();
+    let to_send = payload.clone();
+    let send_thread = std::thread::spawn(move || {
+        sender.send(id1, &to_send).expect("大流量发送应成功");
+    });
+    let mut received = Vec::with_capacity(payload.len());
+    while received.len() < payload.len() {
+        let chunk = rx1
+            .recv_timeout(Duration::from_secs(8))
+            .expect("应持续收到大流量回显数据");
+        pf.confirm_drained(id1, chunk.len());
+        received.extend_from_slice(&chunk);
+    }
+    send_thread.join().unwrap();
+    assert_eq!(received, payload);
+
+    // 第二条通道与第一条并发存在
+    let (id2, rx2) = pf
+        .open(&echo_addr.to_string())
+        .expect("应建立第二条端口转发");
+    pf.send(id2, b"second channel").unwrap();
+    let chunk = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    pf.confirm_drained(id2, chunk.len());
+    assert_eq!(chunk, b"second channel");
+
+    // 会话中收回隧道权限：拒绝新通道，已建立通道继续转发
+    state
+        .active()
+        .expect("应有活跃会话")
+        .set_permission(PermissionKind::Tunnel, false);
+    assert!(
+        pf.open(&echo_addr.to_string()).is_err(),
+        "收回权限后不应允许打开新通道"
+    );
+    pf.send(id2, b"still allowed").unwrap();
+    let chunk = rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+    pf.confirm_drained(id2, chunk.len());
+    assert_eq!(chunk, b"still allowed");
+
+    pf.close(id1);
+    pf.close(id2);
+    accept_thread.join().unwrap();
+    session.close();
+    host.stop();
+}
+
+#[test]
 fn 会话结束后锁定选项在断开时按权限锁定被控端() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880012");

@@ -11,6 +11,7 @@ pub mod audio;
 pub mod dir_ops;
 pub mod encode;
 pub mod file_rx;
+mod port_forward;
 pub mod service;
 pub mod session;
 pub mod switch;

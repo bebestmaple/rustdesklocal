@@ -37,13 +37,13 @@ use restdesk_protocol::message::{
     DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel,
     FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA,
     MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal, OwnedVideoFrame, PermissionInfoMsg,
-    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg,
-    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg,
-    TerminalData, TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind,
-    VideoCodecPreference, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
-    compress_terminal_data, decode_file_chunk, decode_msg, decode_video_payload,
-    decompress_terminal_data, encode_file_chunk, encode_msg, is_valid_switch_uuid,
+    Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMode, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalData,
+    TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VideoCodecPreference,
+    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, compress_terminal_data,
+    decode_file_chunk, decode_msg, decode_video_payload, decompress_terminal_data,
+    encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -799,12 +799,8 @@ pub struct ClientSession {
     download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
     /// 已被用户取消的传输编号
     cancelled: Arc<Mutex<HashSet<u32>>>,
-    /// 端口转发等待表（建立结果）
-    pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>>,
-    /// 端口转发数据通道表（编号 -> 远端数据发送端）
-    pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
-    /// 下一个端口转发编号
-    next_pf_id: Arc<AtomicU32>,
+    /// 端口转发多路复用客户端（与当前会话共享连接）
+    port_forward: PortForwardClient,
     /// 是否仍可接收一次切回控制端请求（仅切换回连建立的会话为真）
     switch_back_allowed: Arc<AtomicBool>,
     /// 主控端本地会话录制开关（读线程投递远端视频帧，界面控制启停）
@@ -1022,17 +1018,13 @@ impl ClientSession {
             Arc::new(Mutex::new(HashMap::new()));
         let download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let port_forward = PortForwardClient::new(Arc::clone(&writer));
+        let thread_port_forward = port_forward.clone();
         let thread_writer = Arc::clone(&writer);
         let thread_stop = Arc::clone(&stop);
         let thread_waiters = Arc::clone(&file_waiters);
         let thread_dirs = Arc::clone(&dir_waiters);
         let thread_downloads = Arc::clone(&download_waiters);
-        let thread_pf_waiters = Arc::clone(&pf_waiters);
-        let thread_pf_streams = Arc::clone(&pf_streams);
         // 切换回连成功后允许接收一次“切回控制端”请求；普通会话始终拒绝
         let switch_back_allowed = Arc::new(AtomicBool::new(is_switch));
         let thread_switch_back = Arc::clone(&switch_back_allowed);
@@ -1065,8 +1057,7 @@ impl ClientSession {
                     thread_waiters,
                     thread_dirs,
                     thread_downloads,
-                    thread_pf_waiters,
-                    thread_pf_streams,
+                    thread_port_forward,
                     thread_switch_back,
                     thread_recorder,
                     thread_voice,
@@ -1093,10 +1084,8 @@ impl ClientSession {
             file_waiters,
             download_waiters,
             cancelled: Arc::new(Mutex::new(HashSet::new())),
-            pf_waiters,
-            pf_streams,
+            port_forward,
             switch_back_allowed,
-            next_pf_id: Arc::new(AtomicU32::new(1)),
             recorder,
             voice,
             host_identity_pub: challenge.host_identity_pub.clone(),
@@ -1306,12 +1295,7 @@ impl ClientSession {
 
     /// 返回端口转发客户端（可克隆并移入后台线程，与当前会话共享连接）。
     pub fn port_forward(&self) -> PortForwardClient {
-        PortForwardClient::new(
-            Arc::clone(&self.writer),
-            Arc::clone(&self.pf_waiters),
-            Arc::clone(&self.pf_streams),
-            Arc::clone(&self.next_pf_id),
-        )
+        self.port_forward.clone()
     }
 
     /// 会话是否仍然连接。
@@ -1805,8 +1789,8 @@ impl ClientSession {
         lock_waiters(&self.file_waiters).clear();
         lock_dir_waiters(&self.dir_waiters).clear();
         lock_download_waiters(&self.download_waiters).clear();
-        lock_pf_waiters(&self.pf_waiters).clear();
-        lock_pf_streams(&self.pf_streams).clear();
+        // 关闭全部端口转发通道并唤醒等待信用的本地转发线程
+        self.port_forward.close_all();
         if let Ok(payload) = encode_msg(&ByeMsg {
             reason: "主控端主动断开".to_string(),
         }) {
@@ -1863,18 +1847,6 @@ fn lock_download_waiters(
     waiters: &Mutex<HashMap<u32, Sender<DownloadEvent>>>,
 ) -> MutexGuard<'_, HashMap<u32, Sender<DownloadEvent>>> {
     waiters.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn lock_pf_waiters(
-    waiters: &Mutex<HashMap<u32, Sender<PortForwardResult>>>,
-) -> MutexGuard<'_, HashMap<u32, Sender<PortForwardResult>>> {
-    waiters.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn lock_pf_streams(
-    streams: &Mutex<HashMap<u32, Sender<Vec<u8>>>>,
-) -> MutexGuard<'_, HashMap<u32, Sender<Vec<u8>>>> {
-    streams.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 读线程收到 FileAccept / FileResult 后，把回复转交给正在发送该文件的后台线程。
@@ -2610,8 +2582,7 @@ fn reader_loop(
     waiters: Arc<Mutex<HashMap<u32, Sender<FileReply>>>>,
     dir_waiters: Arc<Mutex<HashMap<u32, Sender<DirResponse>>>>,
     download_waiters: Arc<Mutex<HashMap<u32, Sender<DownloadEvent>>>>,
-    pf_waiters: Arc<Mutex<HashMap<u32, Sender<PortForwardResult>>>>,
-    pf_streams: Arc<Mutex<HashMap<u32, Sender<Vec<u8>>>>>,
+    port_forward: PortForwardClient,
     switch_back_allowed: Arc<AtomicBool>,
     recorder: RecorderSwitch,
     voice: Arc<VoiceCallState>,
@@ -2704,17 +2675,9 @@ fn reader_loop(
                         }
                         Err(e) => log::debug!("收到非法的视频帧负载: {e}"),
                     },
-                    FrameKind::PortForwardResult => {
-                        if let Ok(msg) = decode_msg::<PortForwardResult>(&payload) {
-                            crate::port_forward::dispatch_result(&pf_waiters, msg);
-                        }
-                    }
-                    FrameKind::PortForwardData => {
-                        crate::port_forward::dispatch_data(&pf_streams, &payload);
-                    }
-                    FrameKind::PortForwardClose => {
-                        if let Ok(msg) = decode_msg::<PortForwardClose>(&payload) {
-                            crate::port_forward::dispatch_close(&pf_streams, msg);
+                    FrameKind::PortForwardChannel => {
+                        if let Ok(msg) = decode_msg::<PortForwardChannel>(&payload) {
+                            port_forward.dispatch(msg);
                         }
                     }
                     FrameKind::PermissionInfo => {
@@ -3139,6 +3102,7 @@ fn reader_loop(
         }
     }
     voice.hangup();
+    port_forward.close_all();
     log::debug!("主控端读线程已退出");
 }
 

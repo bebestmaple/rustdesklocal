@@ -22,7 +22,7 @@ pub struct PortForwardBinding {
     local_port: u16,
     target: String,
     stop: Arc<AtomicBool>,
-    active: Arc<Mutex<HashMap<u32, ()>>>,
+    active: Arc<Mutex<HashMap<i32, ()>>>,
     client: PortForwardClient,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -45,7 +45,7 @@ impl PortForwardBinding {
             .set_nonblocking(true)
             .map_err(|e| format!("设置监听为非阻塞失败：{e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let active: Arc<Mutex<HashMap<u32, ()>>> = Arc::new(Mutex::new(HashMap::new()));
+        let active: Arc<Mutex<HashMap<i32, ()>>> = Arc::new(Mutex::new(HashMap::new()));
         let thread_stop = Arc::clone(&stop);
         let thread_active = Arc::clone(&active);
         let thread_client = client.clone();
@@ -110,7 +110,7 @@ impl PortForwardBinding {
             return;
         }
         // 关闭当前全部转发连接，使对应连接线程退出
-        let ids: Vec<u32> = lock(&self.active).keys().copied().collect();
+        let ids: Vec<i32> = lock(&self.active).keys().copied().collect();
         for id in ids {
             self.client.close(id);
         }
@@ -134,7 +134,7 @@ fn handle_local_connection(
     local: TcpStream,
     client: PortForwardClient,
     target: String,
-    active: Arc<Mutex<HashMap<u32, ()>>>,
+    active: Arc<Mutex<HashMap<i32, ()>>>,
     stop: Arc<AtomicBool>,
 ) {
     if stop.load(Ordering::Relaxed) {
@@ -198,6 +198,8 @@ fn handle_local_connection(
                 if local_writer.write_all(&data).is_err() {
                     break;
                 }
+                // 参照 RustDesk：本地 socket 消费后归还窗口额度
+                client.confirm_drained(id, data.len());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

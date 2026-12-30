@@ -157,6 +157,9 @@ pub struct Permissions {
     /// 允许主控端打开远程终端（参照 RustDesk 的 enable-terminal 权限）
     #[serde(default = "default_true")]
     pub terminal: bool,
+    /// 允许主控端建立端口转发隧道（参照 RustDesk 的 enable-tunnel 权限）
+    #[serde(default = "default_true")]
+    pub tunnel: bool,
 }
 
 /// 会话期间被控端实时下发的权限快照（参照 RustDesk 的 `PermissionInfo`）。
@@ -194,11 +197,13 @@ pub enum PermissionKind {
     Camera,
     /// 远程终端（参照 RustDesk 的 enable-terminal 权限）
     Terminal,
+    /// 端口转发（参照 RustDesk 的 enable-tunnel 权限）
+    Tunnel,
 }
 
 impl PermissionKind {
     /// 全部权限细项（界面按固定顺序展示）。
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::KeyboardMouse,
         Self::Clipboard,
         Self::FileTransfer,
@@ -207,6 +212,7 @@ impl PermissionKind {
         Self::Recording,
         Self::Camera,
         Self::Terminal,
+        Self::Tunnel,
     ];
 
     /// 中文名称。
@@ -220,6 +226,7 @@ impl PermissionKind {
             Self::Recording => "会话录制",
             Self::Camera => "查看摄像头",
             Self::Terminal => "远程终端",
+            Self::Tunnel => "端口转发",
         }
     }
 }
@@ -236,6 +243,7 @@ impl Permissions {
             recording: true,
             camera: true,
             terminal: true,
+            tunnel: true,
         }
     }
 
@@ -250,6 +258,7 @@ impl Permissions {
             PermissionKind::Recording => self.recording,
             PermissionKind::Camera => self.camera,
             PermissionKind::Terminal => self.terminal,
+            PermissionKind::Tunnel => self.tunnel,
         }
     }
 
@@ -264,6 +273,7 @@ impl Permissions {
             PermissionKind::Recording => self.recording = enabled,
             PermissionKind::Camera => self.camera = enabled,
             PermissionKind::Terminal => self.terminal = enabled,
+            PermissionKind::Tunnel => self.tunnel = enabled,
         }
     }
 }
@@ -984,47 +994,65 @@ impl ChatMsg {
     }
 }
 
-/// 端口转发单个数据帧的最大负载字节数。
-pub const MAX_PORT_FORWARD_CHUNK: usize = 64 * 1024;
+/// 端口转发多路复用通道消息（参照 RustDesk `PortForwardChannel` 的 oneof 结构）。
+///
+/// 同一会话连接上可同时承载多条转发通道，每条通道以 `channel_id` 区分，并通过
+/// 窗口更新做端到端流量控制。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortForwardChannel {
+    /// 主控端 -> 被控端：请求建立一条通道（带初始接收窗口）
+    Open(PortForwardOpen),
+    /// 被控端 -> 主控端：通道建立结果（成功时携带对端接收窗口）
+    Opened(PortForwardOpened),
+    /// 双向：通道数据
+    Data(PortForwardData),
+    /// 双向：关闭通道
+    Close(PortForwardClose),
+    /// 双向：扩大发送窗口
+    WindowUpdate(PortForwardWindowUpdate),
+}
 
-/// 客户端 -> 服务端：请求建立一条 TCP 端口转发（参照 RustDesk 端口转发）。
+/// 请求建立一条端口转发通道（字段编号与 RustDesk `PortForwardOpen` 一致）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortForwardOpen {
-    /// 转发连接编号，由主控端分配
-    pub id: u32,
-    /// 被控端要连接的目标地址（`主机:端口`）
-    pub target: String,
+    /// 通道编号，由主控端分配
+    pub channel_id: i32,
+    /// 被控端要连接的目标主机
+    pub host: String,
+    /// 被控端要连接的目标端口
+    pub port: i32,
+    /// 主控端通告的接收窗口
+    pub window: u32,
 }
 
-/// 服务端 -> 客户端：端口转发建立结果。
+/// 通道建立结果（字段编号与 RustDesk `PortForwardOpened` 一致）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortForwardResult {
-    pub id: u32,
-    pub ok: bool,
-    pub error: Option<String>,
+pub struct PortForwardOpened {
+    pub channel_id: i32,
+    pub success: bool,
+    pub message: String,
+    /// 被控端通告的接收窗口
+    pub window: u32,
 }
 
-/// 双向：关闭一条端口转发。
+/// 通道数据（字段编号与 RustDesk `PortForwardData` 一致）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForwardData {
+    pub channel_id: i32,
+    pub data: Vec<u8>,
+}
+
+/// 关闭通道（字段编号与 RustDesk `PortForwardClose` 一致）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortForwardClose {
-    pub id: u32,
+    pub channel_id: i32,
 }
 
-/// 编码端口转发数据帧负载：`id(4,BE) + 数据`。
-pub fn encode_port_forward_data(id: u32, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + data.len());
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
-/// 解码端口转发数据帧负载；长度不足或数据超过上限返回 `None`。
-pub fn decode_port_forward_data(payload: &[u8]) -> Option<(u32, &[u8])> {
-    if payload.len() < 4 || payload.len() - 4 > MAX_PORT_FORWARD_CHUNK {
-        return None;
-    }
-    let id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    Some((id, &payload[4..]))
+/// 扩大通道发送窗口（字段编号与 RustDesk `PortForwardWindowUpdate` 一致）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForwardWindowUpdate {
+    pub channel_id: i32,
+    pub add: u32,
 }
 
 /// 独立远程文件管理器支持的操作类型（参照 RustDesk 文件传输界面）。

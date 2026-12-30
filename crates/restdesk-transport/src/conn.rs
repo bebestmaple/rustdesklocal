@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use restdesk_protocol::clipboard::{ClipboardTransfer, encode_clipboard_transfer};
 use restdesk_protocol::frame::{FrameKind, MAX_FRAME_LEN};
+use restdesk_protocol::port_forward::MAX_PACKET as MAX_PORT_FORWARD_PACKET;
 
 use crate::cipher::FrameCipher;
 
@@ -39,6 +40,13 @@ pub fn read_frame_from<R: Read>(reader: &mut R) -> io::Result<(FrameKind, Vec<u8
             format!("未知的帧类型: {}", kind_buf[0]),
         )
     })?;
+    // 参照 RustDesk：端口转发通道帧远小于普通媒体帧，必须在分配负载前收紧上限
+    if kind == FrameKind::PortForwardChannel && total > MAX_PORT_FORWARD_PACKET {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("端口转发帧长度超出上限: {total}"),
+        ));
+    }
     let mut payload = vec![0u8; total - 1];
     if total > 1 {
         reader.read_exact(&mut payload)?;
@@ -49,7 +57,12 @@ pub fn read_frame_from<R: Read>(reader: &mut R) -> io::Result<(FrameKind, Vec<u8
 /// 向任意可写流写入一帧，并立即刷新。
 pub fn write_frame_to<W: Write>(writer: &mut W, kind: FrameKind, payload: &[u8]) -> io::Result<()> {
     let total = payload.len() + 1;
-    if total > MAX_FRAME_LEN {
+    let limit = if kind == FrameKind::PortForwardChannel {
+        MAX_PORT_FORWARD_PACKET
+    } else {
+        MAX_FRAME_LEN
+    };
+    if total > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("待发送帧长度超出上限: {total}"),
@@ -222,6 +235,23 @@ mod tests {
         let err = read_frame_from(&mut cur).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("超出上限"));
+    }
+
+    #[test]
+    fn 拒绝超长端口转发帧声明() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&((MAX_PORT_FORWARD_PACKET + 1) as u32).to_be_bytes());
+        data.push(FrameKind::PortForwardChannel.as_u8());
+        // 不追加负载：上限检查必须在分配并读取负载前完成
+        let mut cur = Cursor::new(data);
+        let err = read_frame_from(&mut cur).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("端口转发帧长度超出上限"));
+
+        let mut sink = Vec::new();
+        let huge = vec![0u8; MAX_PORT_FORWARD_PACKET];
+        let err = write_frame_to(&mut sink, FrameKind::PortForwardChannel, &huge).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

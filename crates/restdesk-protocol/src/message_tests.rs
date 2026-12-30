@@ -4,6 +4,7 @@ use super::*;
 use crate::crypto::EncryptionMode;
 use crate::frame::{PROTOCOL_VERSION, ProtocolError};
 use crate::key::KeyCode;
+use crate::port_forward::CHANNEL_WINDOW;
 
 fn varint(mut value: u64) -> Vec<u8> {
     let mut out = Vec::new();
@@ -113,6 +114,7 @@ fn 权限默认值与验证方式属性() {
         recording: false,
         camera: true,
         terminal: true,
+        tunnel: false,
     };
     let back: AuthResult = decode_msg(
         &encode_msg(&AuthResult::success_with(
@@ -1109,35 +1111,50 @@ fn 系统动作报文与结果回传编解码() {
 }
 
 #[test]
-fn 端口转发报文与数据帧编解码() {
-    let open = PortForwardOpen {
-        id: 7,
-        target: "127.0.0.1:3389".into(),
-    };
-    assert_eq!(
-        decode_msg::<PortForwardOpen>(&encode_msg(&open).unwrap()).unwrap(),
-        open
-    );
-    let result = PortForwardResult {
-        id: 7,
-        ok: false,
-        error: Some("目标不可达".into()),
-    };
-    assert_eq!(
-        decode_msg::<PortForwardResult>(&encode_msg(&result).unwrap()).unwrap(),
-        result
-    );
-    let close = PortForwardClose { id: 7 };
-    assert_eq!(
-        decode_msg::<PortForwardClose>(&encode_msg(&close).unwrap()).unwrap(),
-        close
-    );
-    let payload = encode_port_forward_data(7, b"hello");
-    assert_eq!(&payload[..4], &[0, 0, 0, 7]);
-    assert_eq!(decode_port_forward_data(&payload), Some((7, &b"hello"[..])));
-    assert!(decode_port_forward_data(&[0, 1, 2]).is_none());
-    let too_big = vec![0u8; 4 + MAX_PORT_FORWARD_CHUNK + 1];
-    assert!(decode_port_forward_data(&too_big).is_none());
+fn 端口转发通道报文按RustDesk字段编号编解码() {
+    let open = PortForwardChannel::Open(PortForwardOpen {
+        channel_id: 7,
+        host: "127.0.0.1".into(),
+        port: 3389,
+        window: CHANNEL_WINDOW,
+    });
+    let bytes = encode_msg(&open).unwrap();
+    // oneof 第一个字段（open = 1，length-delimited）的顶层键为 0x0a
+    assert_eq!(bytes[0], 0x0a);
+    assert_eq!(decode_msg::<PortForwardChannel>(&bytes).unwrap(), open);
+
+    let opened = PortForwardChannel::Opened(PortForwardOpened {
+        channel_id: 7,
+        success: false,
+        message: "目标不可达".into(),
+        window: CHANNEL_WINDOW,
+    });
+    let bytes = encode_msg(&opened).unwrap();
+    assert_eq!(bytes[0], 0x12);
+    assert_eq!(decode_msg::<PortForwardChannel>(&bytes).unwrap(), opened);
+
+    let data = PortForwardChannel::Data(PortForwardData {
+        channel_id: 7,
+        data: b"hello".to_vec(),
+    });
+    let bytes = encode_msg(&data).unwrap();
+    assert_eq!(bytes[0], 0x1a);
+    assert_eq!(decode_msg::<PortForwardChannel>(&bytes).unwrap(), data);
+
+    let close = PortForwardChannel::Close(PortForwardClose { channel_id: 7 });
+    let bytes = encode_msg(&close).unwrap();
+    assert_eq!(bytes[0], 0x22);
+    assert_eq!(decode_msg::<PortForwardChannel>(&bytes).unwrap(), close);
+
+    let update = PortForwardChannel::WindowUpdate(PortForwardWindowUpdate {
+        channel_id: 7,
+        add: 131072,
+    });
+    let bytes = encode_msg(&update).unwrap();
+    assert_eq!(bytes[0], 0x2a);
+    assert_eq!(decode_msg::<PortForwardChannel>(&bytes).unwrap(), update);
+
+    assert!(decode_msg::<PortForwardChannel>(&[]).is_err());
 }
 
 #[test]

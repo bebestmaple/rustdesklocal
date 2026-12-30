@@ -77,14 +77,7 @@ pub enum FrameKind {
     DirResponse = 26,
     /// 双向：会话文字聊天消息（参照 RustDesk 文字聊天）
     Chat = 27,
-    /// 客户端 -> 服务端：请求建立一条 TCP 端口转发（参照 RustDesk 端口转发）
-    PortForwardOpen = 28,
-    /// 服务端 -> 客户端：端口转发建立结果
-    PortForwardResult = 29,
-    /// 双向：端口转发数据（二进制：`id(4,BE) + 数据`）
-    PortForwardData = 30,
-    /// 双向：关闭一条端口转发
-    PortForwardClose = 31,
+    // 原 28/29/30/31 为已移除的旧端口转发帧，统一使用 52 PortForwardChannel（参照 RustDesk PortForwardChannel）。
     /// 双向：远程系统快捷动作（Ctrl+Alt+Del / 锁定 / 重启）及其执行结果
     SystemAction = 32,
     /// 服务端 -> 客户端：远程音频格式（Opus 采样率与声道数）
@@ -126,6 +119,8 @@ pub enum FrameKind {
     TerminalAction = 50,
     /// 服务端 -> 客户端：远程终端响应（已打开/输出数据/已关闭/错误，参照 RustDesk TerminalResponse）
     TerminalResponse = 51,
+    /// 双向：端口转发多路复用通道帧（参照 RustDesk PortForwardChannel，单帧 oneof）
+    PortForwardChannel = 52,
 }
 
 impl FrameKind {
@@ -156,10 +151,6 @@ impl FrameKind {
             25 => Some(Self::DirRequest),
             26 => Some(Self::DirResponse),
             27 => Some(Self::Chat),
-            28 => Some(Self::PortForwardOpen),
-            29 => Some(Self::PortForwardResult),
-            30 => Some(Self::PortForwardData),
-            31 => Some(Self::PortForwardClose),
             32 => Some(Self::SystemAction),
             33 => Some(Self::AudioFormat),
             34 => Some(Self::AudioFrame),
@@ -180,6 +171,7 @@ impl FrameKind {
             49 => Some(Self::VideoCodecUpdate),
             50 => Some(Self::TerminalAction),
             51 => Some(Self::TerminalResponse),
+            52 => Some(Self::PortForwardChannel),
             _ => None,
         }
     }
@@ -343,10 +335,6 @@ mod tests {
             FrameKind::DirRequest,
             FrameKind::DirResponse,
             FrameKind::Chat,
-            FrameKind::PortForwardOpen,
-            FrameKind::PortForwardResult,
-            FrameKind::PortForwardData,
-            FrameKind::PortForwardClose,
             FrameKind::SystemAction,
             FrameKind::AudioFormat,
             FrameKind::AudioFrame,
@@ -367,6 +355,7 @@ mod tests {
             FrameKind::VideoCodecUpdate,
             FrameKind::TerminalAction,
             FrameKind::TerminalResponse,
+            FrameKind::PortForwardChannel,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
@@ -375,7 +364,11 @@ mod tests {
         assert_eq!(FrameKind::from_u8(6), None);
         assert_eq!(FrameKind::from_u8(19), None);
         assert_eq!(FrameKind::from_u8(24), None);
-        assert_eq!(FrameKind::from_u8(52), None);
+        // 已删除的旧端口转发帧类型必须被拒绝
+        assert_eq!(FrameKind::from_u8(28), None);
+        assert_eq!(FrameKind::from_u8(29), None);
+        assert_eq!(FrameKind::from_u8(30), None);
+        assert_eq!(FrameKind::from_u8(31), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

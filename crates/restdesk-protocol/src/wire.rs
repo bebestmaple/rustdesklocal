@@ -14,10 +14,11 @@ use crate::message::{
     FileResult, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
     MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton,
     MultiClipboardsMsg, OpenTerminal, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
-    PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalClosed,
-    TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg, TrustGrant,
+    PortForwardChannel, PortForwardClose, PortForwardData, PortForwardOpen, PortForwardOpened,
+    PortForwardWindowUpdate, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalClosed, TerminalData,
+    TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg, TrustGrant,
     VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg,
     VoiceCallResponseMsg, WireMessage,
 };
@@ -354,6 +355,8 @@ struct PermissionsWire {
     camera: bool,
     #[prost(bool, tag = "8")]
     terminal: bool,
+    #[prost(bool, tag = "9")]
+    tunnel: bool,
 }
 
 impl PermissionsWire {
@@ -367,6 +370,7 @@ impl PermissionsWire {
             recording: value.recording,
             camera: value.camera,
             terminal: value.terminal,
+            tunnel: value.tunnel,
         }
     }
 
@@ -380,6 +384,7 @@ impl PermissionsWire {
             recording: self.recording,
             camera: self.camera,
             terminal: self.terminal,
+            tunnel: self.tunnel,
         }
     }
 }
@@ -923,72 +928,133 @@ impl WireMessage for ChatMsg {
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct PortForwardOpenWire {
-    #[prost(uint32, tag = "1")]
-    id: u32,
+    #[prost(int32, tag = "1")]
+    channel_id: i32,
     #[prost(string, tag = "2")]
-    target: String,
-}
-
-impl WireMessage for PortForwardOpen {
-    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
-        encode_proto(&PortForwardOpenWire {
-            id: self.id,
-            target: self.target.clone(),
-        })
-    }
-
-    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let wire: PortForwardOpenWire = decode_proto(bytes)?;
-        Ok(Self {
-            id: wire.id,
-            target: wire.target,
-        })
-    }
+    host: String,
+    #[prost(int32, tag = "3")]
+    port: i32,
+    #[prost(uint32, tag = "4")]
+    window: u32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-struct PortForwardResultWire {
-    #[prost(uint32, tag = "1")]
-    id: u32,
+struct PortForwardOpenedWire {
+    #[prost(int32, tag = "1")]
+    channel_id: i32,
     #[prost(bool, tag = "2")]
-    ok: bool,
-    #[prost(string, optional, tag = "3")]
-    error: Option<String>,
+    success: bool,
+    #[prost(string, tag = "3")]
+    message: String,
+    #[prost(uint32, tag = "4")]
+    window: u32,
 }
 
-impl WireMessage for PortForwardResult {
-    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
-        encode_proto(&PortForwardResultWire {
-            id: self.id,
-            ok: self.ok,
-            error: self.error.clone(),
-        })
-    }
-
-    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        let wire: PortForwardResultWire = decode_proto(bytes)?;
-        Ok(Self {
-            id: wire.id,
-            ok: wire.ok,
-            error: wire.error,
-        })
-    }
+#[derive(Clone, PartialEq, prost::Message)]
+struct PortForwardDataWire {
+    #[prost(int32, tag = "1")]
+    channel_id: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    data: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct PortForwardCloseWire {
-    #[prost(uint32, tag = "1")]
-    id: u32,
+    #[prost(int32, tag = "1")]
+    channel_id: i32,
 }
 
-impl WireMessage for PortForwardClose {
+#[derive(Clone, PartialEq, prost::Message)]
+struct PortForwardWindowUpdateWire {
+    #[prost(int32, tag = "1")]
+    channel_id: i32,
+    #[prost(uint32, tag = "2")]
+    add: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum PortForwardChannelUnionWire {
+    #[prost(message, tag = "1")]
+    Open(PortForwardOpenWire),
+    #[prost(message, tag = "2")]
+    Opened(PortForwardOpenedWire),
+    #[prost(message, tag = "3")]
+    Data(PortForwardDataWire),
+    #[prost(message, tag = "4")]
+    Close(PortForwardCloseWire),
+    #[prost(message, tag = "5")]
+    WindowUpdate(PortForwardWindowUpdateWire),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PortForwardChannelWire {
+    #[prost(oneof = "PortForwardChannelUnionWire", tags = "1, 2, 3, 4, 5")]
+    union: Option<PortForwardChannelUnionWire>,
+}
+
+impl WireMessage for PortForwardChannel {
     fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
-        encode_proto(&PortForwardCloseWire { id: self.id })
+        let union = match self {
+            Self::Open(open) => PortForwardChannelUnionWire::Open(PortForwardOpenWire {
+                channel_id: open.channel_id,
+                host: open.host.clone(),
+                port: open.port,
+                window: open.window,
+            }),
+            Self::Opened(opened) => PortForwardChannelUnionWire::Opened(PortForwardOpenedWire {
+                channel_id: opened.channel_id,
+                success: opened.success,
+                message: opened.message.clone(),
+                window: opened.window,
+            }),
+            Self::Data(data) => PortForwardChannelUnionWire::Data(PortForwardDataWire {
+                channel_id: data.channel_id,
+                data: data.data.clone(),
+            }),
+            Self::Close(close) => PortForwardChannelUnionWire::Close(PortForwardCloseWire {
+                channel_id: close.channel_id,
+            }),
+            Self::WindowUpdate(update) => {
+                PortForwardChannelUnionWire::WindowUpdate(PortForwardWindowUpdateWire {
+                    channel_id: update.channel_id,
+                    add: update.add,
+                })
+            }
+        };
+        encode_proto(&PortForwardChannelWire { union: Some(union) })
     }
 
     fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        Ok(Self {
-            id: decode_proto::<PortForwardCloseWire>(bytes)?.id,
+        let wire: PortForwardChannelWire = decode_proto(bytes)?;
+        let union = wire.union.ok_or_else(|| {
+            ProtocolError::Protobuf("端口转发通道消息缺少 union 字段".to_string())
+        })?;
+        Ok(match union {
+            PortForwardChannelUnionWire::Open(open) => Self::Open(PortForwardOpen {
+                channel_id: open.channel_id,
+                host: open.host,
+                port: open.port,
+                window: open.window,
+            }),
+            PortForwardChannelUnionWire::Opened(opened) => Self::Opened(PortForwardOpened {
+                channel_id: opened.channel_id,
+                success: opened.success,
+                message: opened.message,
+                window: opened.window,
+            }),
+            PortForwardChannelUnionWire::Data(data) => Self::Data(PortForwardData {
+                channel_id: data.channel_id,
+                data: data.data,
+            }),
+            PortForwardChannelUnionWire::Close(close) => Self::Close(PortForwardClose {
+                channel_id: close.channel_id,
+            }),
+            PortForwardChannelUnionWire::WindowUpdate(update) => {
+                Self::WindowUpdate(PortForwardWindowUpdate {
+                    channel_id: update.channel_id,
+                    add: update.add,
+                })
+            }
         })
     }
 }
