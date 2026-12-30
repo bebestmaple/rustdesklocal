@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -246,7 +247,7 @@ fn try_send_output(
 
 /// 默认 shell（与 RustDesk Windows 实现一致：优先 PowerShell 7，再 Windows PowerShell，最后 cmd）。
 #[cfg(windows)]
-fn get_default_shell() -> String {
+pub(crate) fn get_default_shell() -> String {
     let pwsh_paths = [
         "pwsh.exe",
         r"C:\Program Files\PowerShell\7\pwsh.exe",
@@ -281,7 +282,7 @@ fn get_default_shell() -> String {
 
 /// Windows 下强制 shell 使用 UTF-8 代码页（与 RustDesk 的 `configure_utf8_shell_command` 一致）。
 #[cfg(windows)]
-fn configure_utf8_shell_command(shell: &str, cmd: &mut portable_pty::CommandBuilder) {
+pub(crate) fn configure_utf8_shell_command(shell: &str, cmd: &mut portable_pty::CommandBuilder) {
     let name = std::path::Path::new(shell)
         .file_name()
         .and_then(|name| name.to_str())
@@ -308,6 +309,9 @@ fn configure_utf8_shell_command(shell: &str, cmd: &mut portable_pty::CommandBuil
 enum TerminalChild {
     Pty(Box<dyn portable_pty::Child + Send>),
     Pipe(std::process::Child),
+    /// 登录用户 token 拉起的终端 helper 进程（服务模式）
+    #[cfg(windows)]
+    Helper(crate::terminal_helper::HelperChild),
 }
 
 impl TerminalChild {
@@ -317,6 +321,8 @@ impl TerminalChild {
                 .try_wait()?
                 .map(|s| i32::try_from(s.exit_code()).unwrap_or(i32::MAX))),
             Self::Pipe(child) => Ok(child.try_wait()?.map(|s| s.code().unwrap_or(0))),
+            #[cfg(windows)]
+            Self::Helper(child) => child.try_wait(),
         }
     }
 
@@ -324,6 +330,8 @@ impl TerminalChild {
         match self {
             Self::Pty(child) => child.kill(),
             Self::Pipe(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Helper(child) => child.kill(),
         }
     }
 
@@ -331,6 +339,8 @@ impl TerminalChild {
         match self {
             Self::Pty(child) => child.wait().map(|_| ()),
             Self::Pipe(child) => child.wait().map(|_| ()),
+            #[cfg(windows)]
+            Self::Helper(child) => child.wait(),
         }
     }
 }
@@ -339,8 +349,10 @@ struct TerminalSession {
     pid: u32,
     rows: u16,
     cols: u16,
-    /// ConPTY 主端句柄；管道回退模式下为 None（不支持窗口尺寸调整）
+    /// ConPTY 主端句柄；管道回退与 helper 模式下为 None
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+    /// helper 模式下的输入命名管道（DATA/RESIZE 帧写入端）
+    helper_input: Option<Arc<Mutex<File>>>,
     child: TerminalChild,
     input_tx: SyncSender<Vec<u8>>,
     output_rx: Receiver<Vec<u8>>,
@@ -532,6 +544,28 @@ impl TerminalManager {
             pixel_width: 0,
             pixel_height: 0,
         };
+        #[cfg(windows)]
+        if let Some(helper_input) = session.helper_input.as_ref() {
+            let frame = crate::terminal_helper::encode_resize_message(rows, cols);
+            // 在锁内一次性写入完整帧，避免与输入线程 DATA 帧交错
+            let mut pipe = helper_input.lock().unwrap_or_else(|e| e.into_inner());
+            let result = pipe
+                .write_all(&frame)
+                .and_then(|_| pipe.flush())
+                .map_err(|e| format!("发送终端尺寸调整失败: {e}"));
+            drop(pipe);
+            return match result {
+                Ok(()) => {
+                    session.rows = rows;
+                    session.cols = cols;
+                    None
+                }
+                Err(message) => Some(TerminalResponseMsg::Error(TerminalError {
+                    terminal_id: resize.terminal_id,
+                    message,
+                })),
+            };
+        }
         match session.master.as_ref() {
             Some(master) => match master.resize(size) {
                 Ok(()) => {
@@ -822,7 +856,7 @@ fn terminate_session(session: &mut TerminalSession) -> i32 {
 }
 
 /// Windows 下启动 shell 的参数列表（与 RustDesk `utf8_shell_args` 一致）。
-fn utf8_shell_args(shell: &str) -> Vec<String> {
+pub(crate) fn utf8_shell_args(shell: &str) -> Vec<String> {
     let name = std::path::Path::new(shell)
         .file_name()
         .and_then(|name| name.to_str())
@@ -876,6 +910,33 @@ fn pump_reader(mut reader: Box<dyn Read + Send>, output_tx: SyncSender<Vec<u8>>,
             }
         }
     }
+}
+
+/// helper 输入管道写线程：把主控端输入帧封装为 DATA 消息写入受限命名管道。
+#[cfg(windows)]
+fn spawn_helper_writer_thread(
+    pipe: Arc<Mutex<File>>,
+    input_rx: Receiver<Vec<u8>>,
+    id: i32,
+) -> Result<(), String> {
+    thread::Builder::new()
+        .name(format!("terminal-helper-writer-{id}"))
+        .spawn(move || {
+            while let Ok(data) = input_rx.recv() {
+                if data.is_empty() {
+                    continue;
+                }
+                let frame = crate::terminal_helper::encode_data_message(&data);
+                let mut guard = pipe.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = guard.write_all(&frame) {
+                    log::warn!("终端 helper 输入管道写入失败: {err}");
+                    break;
+                }
+                let _ = guard.flush();
+            }
+        })
+        .map_err(|e| format!("启动终端 helper 写线程失败: {e}"))?;
+    Ok(())
 }
 
 /// 启动写入线程：把输入通道的数据写入 shell 标准输入。
@@ -954,6 +1015,38 @@ fn spawn_piped_shell() -> Result<(TerminalChild, ShellPipes), String> {
 /// 优先使用 RustDesk 同款 portable-pty（Windows ConPTY）；在 ConPTY 不可用的环境
 /// （如部分精简系统/受限会话）自动回退为标准管道 shell，保证基础命令交互可用。
 fn spawn_terminal(id: i32, rows: u16, cols: u16) -> Result<TerminalSession, String> {
+    // 后台服务 worker 以 SYSTEM 运行在活动会话中：优先通过登录用户 token 拉起 helper 进程
+    // （参照 RustDesk terminal_helper，解决 SYSTEM 服务创建 ConPTY + 用户进程 TUI 挂起问题）；
+    // 若无法取得登录用户 token（普通桌面进程），直接在当前进程创建本地伪终端。
+    #[cfg(windows)]
+    if let Some(token) = crate::terminal_helper::current_logon_user_token() {
+        let helper = crate::terminal_helper::launch_helper(token, id, rows, cols)?;
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
+        let (output_tx, output_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
+        let input_pipe = Arc::new(Mutex::new(helper.input_pipe));
+        spawn_helper_writer_thread(Arc::clone(&input_pipe), input_rx, id)?;
+        let output_file = helper.output_pipe;
+        thread::Builder::new()
+            .name(format!("terminal-helper-reader-{id}"))
+            .spawn(move || pump_reader(Box::new(output_file), output_tx, id))
+            .map_err(|e| format!("启动终端 helper 读线程失败: {e}"))?;
+        return Ok(TerminalSession {
+            pid: helper.pid,
+            rows,
+            cols,
+            master: None,
+            helper_input: Some(input_pipe),
+            child: TerminalChild::Helper(helper.child),
+            input_tx,
+            output_rx,
+            output_buffer: OutputBuffer::new(),
+            eof: false,
+            exited_at: None,
+            exit_code: None,
+            pending_replay: None,
+        });
+    }
+
     let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
     let (output_tx, output_rx) = mpsc::sync_channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
 
@@ -969,6 +1062,7 @@ fn spawn_terminal(id: i32, rows: u16, cols: u16) -> Result<TerminalSession, Stri
                 rows,
                 cols,
                 master: Some(master),
+                helper_input: None,
                 child,
                 input_tx,
                 output_rx,
@@ -1005,6 +1099,7 @@ fn spawn_terminal(id: i32, rows: u16, cols: u16) -> Result<TerminalSession, Stri
                 rows,
                 cols,
                 master: None,
+                helper_input: None,
                 child,
                 input_tx,
                 output_rx,

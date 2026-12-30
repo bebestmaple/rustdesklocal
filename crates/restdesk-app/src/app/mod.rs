@@ -84,6 +84,8 @@ struct ConnectDialog {
     file_transfer: bool,
     /// 是否仅打开远程终端（参照 RustDesk Terminal 独立连接）
     terminal: bool,
+    /// 远程终端断线后是否保留会话、重连时恢复 shell（对应 RustDesk terminal-persistent）
+    terminal_persistent: bool,
     /// 上次连接失败的原因
     error: Option<String>,
     /// 是否正在后台连接中

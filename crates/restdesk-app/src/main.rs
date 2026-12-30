@@ -240,6 +240,17 @@ fn main() -> ExitCode {
     restdesk_platform::system::enable_dpi_awareness();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 远程终端 helper 入口：由后台服务 worker 以登录用户令牌拉起，不启动 GUI
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some("--terminal-helper") {
+        return match restdesk_platform::terminal_helper::run_terminal_helper(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("远程终端 helper 失败: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match parse_args(&args) {
         Cli::Help => {
             print_help();

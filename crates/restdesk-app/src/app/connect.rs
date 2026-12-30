@@ -235,6 +235,7 @@ impl RustDeskLocalApp {
         let view_camera = dialog.view_camera;
         let file_transfer = dialog.file_transfer;
         let terminal = dialog.terminal;
+        let terminal_persistent = dialog.terminal_persistent;
         // 已经与该地址建立过持久终端时，重连自动携带上次的终端服务编号以恢复原 shell
         let terminal_service_id = if terminal {
             self.cfg
@@ -285,7 +286,7 @@ impl RustDeskLocalApp {
                     restdesk_protocol::ConnType::Desktop
                 };
                 opts.terminal_service_id = terminal_service_id;
-                opts.terminal_persistent = true;
+                opts.terminal_persistent = terminal_persistent;
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -318,6 +319,7 @@ impl RustDeskLocalApp {
             view_camera: false,
             file_transfer: false,
             terminal: false,
+            terminal_persistent: true,
             error: None,
             busy: false,
         });
@@ -409,6 +411,13 @@ impl RustDeskLocalApp {
                 if term.changed() && dialog.terminal {
                     dialog.view_camera = false;
                     dialog.file_transfer = false;
+                }
+                if dialog.terminal {
+                    ui.add_enabled(
+                        !dialog.busy,
+                        egui::Checkbox::new(&mut dialog.terminal_persistent, "断线后保留终端会话"),
+                    )
+                    .on_hover_text("重新连接同一地址时恢复原 shell，并重放断线前的最近输出");
                 }
             });
 

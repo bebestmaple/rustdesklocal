@@ -24,6 +24,8 @@ pub mod privacy;
 pub mod screen;
 pub mod system;
 pub mod terminal;
+#[cfg(windows)]
+pub mod terminal_helper;
 pub mod video_codec;
 pub mod virtual_display;
 pub mod whiteboard;
