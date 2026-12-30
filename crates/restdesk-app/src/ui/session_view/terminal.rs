@@ -133,10 +133,12 @@ impl TerminalUi {
         }
     }
 
+    #[cfg(test)]
     pub fn active_tab(&self) -> Option<&TerminalTab> {
         self.tabs.get(self.active)
     }
 
+    #[cfg(test)]
     pub fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
         self.tabs.get_mut(self.active)
     }
@@ -302,6 +304,7 @@ impl TerminalUi {
         self.error = Some("被控端已关闭远程终端权限".to_string());
     }
 
+    #[cfg(test)]
     pub fn take_pending_input(&mut self, terminal_id: i32) -> Vec<u8> {
         self.find_tab_index(terminal_id)
             .map(|index| std::mem::take(&mut self.tabs[index].pending_input))
