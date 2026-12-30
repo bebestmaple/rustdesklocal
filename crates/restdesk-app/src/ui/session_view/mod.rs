@@ -20,7 +20,7 @@ use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
     ClipboardEntry, ClipboardFormat, DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode,
     KeyboardMode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo, SystemActionKind,
-    VideoCodecKind, VideoCodecPreference, merged_display_info,
+    TerminalResponseMsg, VideoCodecKind, VideoCodecPreference, merged_display_info,
 };
 
 use crate::infra::file_dialog;
@@ -39,6 +39,7 @@ mod file_transfer;
 mod file_transfer_ui;
 mod individual;
 mod shortcuts;
+mod terminal;
 mod view;
 
 /// 会话界面的操作结果（返回给主应用处理）。
@@ -910,6 +911,10 @@ pub struct SessionView {
     view_camera: bool,
     /// 是否为独立文件传输会话（参照 RustDesk File Transfer）
     file_transfer: bool,
+    /// 是否为远程终端会话（参照 RustDesk Terminal）
+    terminal: bool,
+    /// 远程终端屏幕与状态
+    terminal_ui: terminal::TerminalUi,
     /// 本会话录像保存目录（来自设置页 `video-save-directory` 配置，空值回退默认目录）
     recording_dir: PathBuf,
 }
@@ -929,10 +934,11 @@ impl SessionView {
         let info = session.info().clone();
         let view_camera = session.is_view_camera();
         let file_transfer = session.is_file_transfer();
+        let terminal = session.is_terminal();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
         let mut displays = info.displays.clone();
-        if displays.is_empty() && !file_transfer {
+        if displays.is_empty() && !file_transfer && !terminal {
             displays.push(DisplayInfo {
                 index: info.display_index,
                 name: if view_camera {
@@ -950,6 +956,7 @@ impl SessionView {
         // 下拉框末尾追加“全部显示器”合并视图（摄像头与文件传输会话不提供合并视图）
         if !view_camera
             && !file_transfer
+            && !terminal
             && let Some(merged) = merged_display_info(&displays)
         {
             displays.push(merged);
@@ -957,10 +964,11 @@ impl SessionView {
         let fps = info.fps.clamp(1, 60);
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
-        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头与文件传输会话不启用
-        let audio_allowed = !view_camera && !file_transfer && session.permissions().audio;
+        // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头、文件传输与终端会话不启用
+        let audio_allowed =
+            !view_camera && !file_transfer && !terminal && session.permissions().audio;
         let audio_enabled = audio_allowed;
-        let recording_allowed = !file_transfer && session.permissions().recording;
+        let recording_allowed = !file_transfer && !terminal && session.permissions().recording;
         let video_codec_preference = session.video_codec_preference();
         let video_codec_switchable = session.video_codecs_enabled();
         let current_video_codec = session.video_codec();
@@ -974,7 +982,7 @@ impl SessionView {
             texture_size: (0, 0),
             error: None,
             stats: SessionStats::new(Instant::now()),
-            clipboard_sync: !view_camera && !file_transfer,
+            clipboard_sync: !view_camera && !file_transfer && !terminal,
             local_clipboard,
             last_clip_seq,
             last_synced_multi: None,
@@ -1052,10 +1060,19 @@ impl SessionView {
             recording_allowed,
             view_camera,
             file_transfer,
+            terminal,
+            terminal_ui: terminal::TerminalUi::new(),
             recording_dir,
         };
         if file_transfer {
             view.open_file_manager();
+        }
+        if terminal {
+            let rows = view.terminal_ui.rows as u32;
+            let cols = view.terminal_ui.cols as u32;
+            if let Err(e) = view.session.send_terminal_open(0, rows, cols) {
+                view.terminal_ui.error = Some(format!("打开远程终端失败：{e}"));
+            }
         }
         view
     }
@@ -1176,6 +1193,19 @@ impl SessionView {
     /// 被控端设备码。
     pub fn device_id(&self) -> &str {
         &self.info.device_id
+    }
+
+    /// 远程终端会话重连信息：`(被控端地址, 持久终端服务编号)`，尚未分配编号时返回 None。
+    pub fn terminal_reconnect_info(&self) -> Option<(String, String)> {
+        if !self.terminal {
+            return None;
+        }
+        let service_id = self.session.terminal_service_id();
+        if service_id.is_empty() {
+            None
+        } else {
+            Some((self.session.remote_addr().to_string(), service_id))
+        }
     }
 
     /// 发送切换控制端请求（携带一次性 UUID 与本机控制端口）。
@@ -1489,11 +1519,21 @@ impl SessionView {
                 }
                 Ok(ClientEvent::PermissionsChanged(perms)) => {
                     let was_recording_allowed = self.recording_allowed;
-                    self.recording_allowed = !self.file_transfer && perms.recording;
-                    self.clipboard_sync =
-                        !self.view_camera && !self.file_transfer && perms.clipboard;
+                    self.recording_allowed =
+                        !self.file_transfer && !self.terminal && perms.recording;
+                    self.clipboard_sync = !self.view_camera
+                        && !self.file_transfer
+                        && !self.terminal
+                        && perms.clipboard;
                     let was_audio_allowed = self.audio_allowed;
-                    self.audio_allowed = !self.view_camera && !self.file_transfer && perms.audio;
+                    self.audio_allowed =
+                        !self.view_camera && !self.file_transfer && !self.terminal && perms.audio;
+                    if self.terminal && !perms.terminal {
+                        // 被控端收回终端权限：清空活动终端并展示提示，用户可稍后重新打开
+                        self.terminal_ui.active_id = None;
+                        self.terminal_ui.status = "被控端已关闭远程终端权限".to_string();
+                        self.terminal_ui.error = Some("被控端已关闭远程终端权限".to_string());
+                    }
                     if !self.audio_allowed {
                         self.audio_enabled = false;
                         self.audio.clear();
@@ -1594,6 +1634,51 @@ impl SessionView {
                     }
                 }
                 Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
+                Ok(ClientEvent::Terminal(resp)) => match resp {
+                    TerminalResponseMsg::Opened(o) => {
+                        if o.success {
+                            self.terminal_ui.active_id = Some(o.terminal_id);
+                            self.terminal_ui.error = None;
+                            self.terminal_ui.status = format!("终端已打开（PID {}）", o.pid);
+                        } else {
+                            self.terminal_ui.active_id = None;
+                            self.terminal_ui.error = Some(if o.message.is_empty() {
+                                "打开远程终端失败".to_string()
+                            } else {
+                                o.message
+                            });
+                        }
+                    }
+                    TerminalResponseMsg::Data(d) => {
+                        if self.terminal_ui.active_id.is_none()
+                            || self.terminal_ui.active_id == Some(d.terminal_id)
+                        {
+                            self.terminal_ui.active_id = Some(d.terminal_id);
+                            self.terminal_ui.feed(&d.data);
+                        }
+                    }
+                    TerminalResponseMsg::Closed(c) => {
+                        if self.terminal_ui.active_id == Some(c.terminal_id)
+                            || self.terminal_ui.active_id.is_none()
+                        {
+                            self.terminal_ui.active_id = None;
+                            self.terminal_ui.status =
+                                format!("终端已退出（退出码 {}）", c.exit_code);
+                        }
+                    }
+                    TerminalResponseMsg::Error(e) => {
+                        self.terminal_ui.error = Some(if e.message.is_empty() {
+                            "远程终端错误".to_string()
+                        } else {
+                            e.message
+                        });
+                        if self.terminal_ui.active_id == Some(e.terminal_id)
+                            || self.terminal_ui.active_id.is_none()
+                        {
+                            self.terminal_ui.active_id = None;
+                        }
+                    }
+                },
                 Ok(ClientEvent::Disconnected(reason)) => {
                     self.audio.stop();
                     self.voice_calling = false;

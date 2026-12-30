@@ -160,6 +160,9 @@ pub struct AppConfig {
     /// 主控端按被控端设备码固定的身份公钥（TOFU，设备码 -> 公钥十六进制）
     #[serde(default)]
     pub pinned_host_identities: HashMap<String, String>,
+    /// 主控端按被控端地址保存的远程终端持久服务编号（地址 -> 服务编号，断线重连时恢复会话）
+    #[serde(default)]
+    pub terminal_services: HashMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -209,6 +212,7 @@ impl Default for AppConfig {
             host_identity_secret: String::new(),
             host_identity_secret_protected: String::new(),
             pinned_host_identities: HashMap::new(),
+            terminal_services: HashMap::new(),
         }
     }
 }

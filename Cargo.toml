@@ -54,6 +54,10 @@ shiguredo_aom = "=2026.3.0"
 tiny-skia = "0.11"
 ttf-parser = "0.25"
 fontdb = "0.23"
+# 远程终端：ConPTY 伪终端（与 RustDesk terminal_service 使用的 portable-pty 一致）
+portable-pty = "0.9"
+# 远程终端桌面端 VT100/VT220 终端屏幕模拟
+vt100 = "0.18"
 
 # 桌面 GUI（只启用 glow 渲染后端，避免引入 wgpu 以缩短编译时间）
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }

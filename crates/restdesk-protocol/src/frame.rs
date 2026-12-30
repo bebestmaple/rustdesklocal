@@ -122,6 +122,10 @@ pub enum FrameKind {
     /// 客户端 -> 服务端：会话内更新视频编解码器候选顺序（参照 RustDesk 的 `codec-preference`
     /// 会话内切换，被控端立即重建编码器并继续推流）
     VideoCodecUpdate = 49,
+    /// 客户端 -> 服务端：远程终端操作（打开/输入/调整尺寸/关闭，参照 RustDesk TerminalAction）
+    TerminalAction = 50,
+    /// 服务端 -> 客户端：远程终端响应（已打开/输出数据/已关闭/错误，参照 RustDesk TerminalResponse）
+    TerminalResponse = 51,
 }
 
 impl FrameKind {
@@ -174,6 +178,8 @@ impl FrameKind {
             47 => Some(Self::MultiClipboards),
             48 => Some(Self::VideoCodecRequest),
             49 => Some(Self::VideoCodecUpdate),
+            50 => Some(Self::TerminalAction),
+            51 => Some(Self::TerminalResponse),
             _ => None,
         }
     }
@@ -359,6 +365,8 @@ mod tests {
             FrameKind::MultiClipboards,
             FrameKind::VideoCodecRequest,
             FrameKind::VideoCodecUpdate,
+            FrameKind::TerminalAction,
+            FrameKind::TerminalResponse,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }
@@ -367,7 +375,7 @@ mod tests {
         assert_eq!(FrameKind::from_u8(6), None);
         assert_eq!(FrameKind::from_u8(19), None);
         assert_eq!(FrameKind::from_u8(24), None);
-        assert_eq!(FrameKind::from_u8(50), None);
+        assert_eq!(FrameKind::from_u8(52), None);
         assert_eq!(FrameKind::from_u8(255), None);
     }
 

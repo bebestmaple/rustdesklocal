@@ -23,6 +23,7 @@ pub mod keymap;
 pub mod privacy;
 pub mod screen;
 pub mod system;
+pub mod terminal;
 pub mod video_codec;
 pub mod virtual_display;
 pub mod whiteboard;
@@ -75,6 +76,9 @@ pub use screen::{
     CompositeScreenSource, ScreenCaptureOptions, ScreenFrame, ScreenSource, SyntheticScreenSource,
     bgra_rows_to_rgb, create_screen_source, create_screen_source_for,
     create_screen_source_for_with_options, create_screen_source_with_options, list_displays,
+};
+pub use terminal::{
+    TerminalManager, acquire_terminal_service, finish_terminal_service, release_terminal_service,
 };
 pub use whiteboard::{
     WhiteboardCursor, WhiteboardEvent, WhiteboardHandle, WhiteboardSink, argb_to_rgba,

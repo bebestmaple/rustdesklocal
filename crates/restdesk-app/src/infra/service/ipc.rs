@@ -111,6 +111,7 @@ pub enum PermissionIpc {
     Audio,
     Recording,
     Camera,
+    Terminal,
 }
 
 impl PermissionIpc {
@@ -124,6 +125,7 @@ impl PermissionIpc {
             Self::Audio => restdesk_protocol::PermissionKind::Audio,
             Self::Recording => restdesk_protocol::PermissionKind::Recording,
             Self::Camera => restdesk_protocol::PermissionKind::Camera,
+            Self::Terminal => restdesk_protocol::PermissionKind::Terminal,
         }
     }
 }
@@ -209,6 +211,9 @@ pub struct ActiveClientView {
     /// 是否为独立文件传输会话（参照 RustDesk File Transfer）
     #[serde(default)]
     pub file_transfer: bool,
+    /// 是否为远程终端会话（参照 RustDesk Terminal）
+    #[serde(default)]
+    pub terminal: bool,
 }
 
 /// 被控端收到切换控制端请求后，待桌面端取出并发起反向连接的任务。

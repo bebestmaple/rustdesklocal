@@ -24,6 +24,7 @@ rand.workspace = true
 jpeg-encoder.workspace = true
 image.workspace = true
 eframe.workspace = true
+vt100.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true

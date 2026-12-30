@@ -59,6 +59,9 @@ impl SessionView {
         if self.file_transfer {
             return self.show_file_transfer(ui);
         }
+        if self.terminal {
+            return self.show_terminal(ui);
+        }
         let mut action = SessionAction::None;
 
         // 支持把文件或目录直接拖进窗口发送到被控端

@@ -33,15 +33,17 @@ use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
     AuthResult, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
-    ClipboardFormat, ConnType, CursorDataMsg, CursorPositionMsg, DirOp, DirRequest, DirResponse,
-    DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone,
-    FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
-    MultiClipboardsMsg, OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
-    PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VideoCodecPreference,
-    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, decode_file_chunk, decode_msg,
-    decode_video_payload, encode_file_chunk, encode_msg, is_valid_switch_uuid,
+    ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg, CursorPositionMsg, DirOp, DirRequest,
+    DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel,
+    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA,
+    MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal, OwnedVideoFrame, PermissionInfoMsg,
+    Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardResult, PrivacyMode, PrivacyMsg,
+    QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg,
+    TerminalData, TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind,
+    VideoCodecPreference, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
+    compress_terminal_data, decode_file_chunk, decode_msg, decode_video_payload,
+    decompress_terminal_data, encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -300,6 +302,10 @@ pub struct ConnectOptions {
     pub hardware_codec_enabled: bool,
     /// 主控端视频编解码器偏好（对应 RustDesk 的 `codec-preference`）
     pub video_codec_preference: VideoCodecPreference,
+    /// 远程终端持久服务编号（重连时携带上次收到的 service_id；空表示新建）
+    pub terminal_service_id: String,
+    /// 远程终端是否请求断线后保留会话（参照 RustDesk terminal_persistent）
+    pub terminal_persistent: bool,
 }
 
 impl ConnectOptions {
@@ -325,6 +331,8 @@ impl ConnectOptions {
             video_codecs_enabled: false,
             hardware_codec_enabled: true,
             video_codec_preference: VideoCodecPreference::Auto,
+            terminal_service_id: String::new(),
+            terminal_persistent: true,
         }
     }
 
@@ -706,6 +714,8 @@ pub enum ClientEvent {
     FileTransfer(FileTransferUpdate),
     /// 收到新控制端下发的切回控制端请求（仅切换回连建立的会话可收到一次）
     SwitchBack,
+    /// 远程终端响应（已打开/输出数据/已关闭/错误；数据已在读线程解压）
+    Terminal(TerminalResponseMsg),
     /// 连接已断开（含原因）
     Disconnected(String),
 }
@@ -805,6 +815,10 @@ pub struct ClientSession {
     host_identity_pub: String,
     /// 本次会话视频编解码运行时状态（当前编码、偏好、候选列表，支持会话内切换）
     video_codec_runtime: Arc<Mutex<VideoCodecRuntime>>,
+    /// 远程终端持久服务编号（由被控端 TerminalOpened 下发，重连时复用）
+    terminal_service_id: Arc<RwLock<String>>,
+    /// 本次会话连接的目标地址（用于桌面端按地址保存终端持久服务编号）
+    remote_addr: String,
 }
 
 impl ClientSession {
@@ -819,6 +833,7 @@ impl ClientSession {
             ));
         }
         let is_switch = !switch_uuid.is_empty();
+        let remote_addr = options.addr.to_string();
         let mut conn = Conn::connect(options.addr, Some(options.connect_timeout))?;
         conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         conn.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -911,6 +926,8 @@ impl ClientSession {
             conn_type: options.conn_type,
             client_ephemeral_pub: client_ephemeral.public_hex(),
             video_codecs: advertised_video_codecs.clone(),
+            terminal_service_id: options.terminal_service_id.trim().to_string(),
+            terminal_persistent: options.terminal_persistent,
         };
         if !is_switch && challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
@@ -1032,6 +1049,9 @@ impl ClientSession {
             negotiated_video_codec,
         )));
         let thread_video_codec = Arc::clone(&video_codec_runtime);
+        let terminal_service_id =
+            Arc::new(RwLock::new(options.terminal_service_id.trim().to_string()));
+        let thread_terminal_service_id = Arc::clone(&terminal_service_id);
         let reader = thread::Builder::new()
             .name("restdesk-client-read".to_string())
             .spawn(move || {
@@ -1051,6 +1071,7 @@ impl ClientSession {
                     thread_permissions,
                     initial_display,
                     thread_video_codec,
+                    thread_terminal_service_id,
                 );
             })?;
 
@@ -1078,7 +1099,22 @@ impl ClientSession {
             voice,
             host_identity_pub: challenge.host_identity_pub.clone(),
             video_codec_runtime,
+            terminal_service_id,
+            remote_addr,
         })
+    }
+
+    /// 本次会话连接的目标地址（`IP:端口` 字符串）。
+    pub fn remote_addr(&self) -> &str {
+        &self.remote_addr
+    }
+
+    /// 远程终端持久服务编号（重连时携带，空表示尚未收到被控端分配）。
+    pub fn terminal_service_id(&self) -> String {
+        self.terminal_service_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 本次会话当前实际生效的视频编码格式。
@@ -1193,6 +1229,58 @@ impl ClientSession {
         self.info.conn_type == ConnType::FileTransfer
     }
 
+    /// 本次会话是否为远程终端会话（参照 RustDesk Terminal 连接）。
+    pub fn is_terminal(&self) -> bool {
+        self.info.conn_type == ConnType::Terminal
+    }
+
+    /// 发送一条终端操作帧（TerminalAction）。
+    fn send_terminal_action(&self, action: &TerminalActionMsg) -> Result<(), String> {
+        if !self.is_terminal() {
+            return Err("当前不是远程终端会话".to_string());
+        }
+        let payload = encode_msg(action).map_err(|e| e.to_string())?;
+        write_locked(&self.writer, FrameKind::TerminalAction, &payload).map_err(|e| e.to_string())
+    }
+
+    /// 打开远程终端（`terminal_id = 0` 表示由被控端自动分配编号）。
+    pub fn send_terminal_open(&self, terminal_id: i32, rows: u32, cols: u32) -> Result<(), String> {
+        self.send_terminal_action(&TerminalActionMsg::Open(OpenTerminal {
+            terminal_id,
+            rows,
+            cols,
+        }))
+    }
+
+    /// 向远程终端发送键盘输入（超过阈值自动压缩）。
+    pub fn send_terminal_data(&self, terminal_id: i32, data: &[u8]) -> Result<(), String> {
+        let (data, compressed) = compress_terminal_data(data);
+        self.send_terminal_action(&TerminalActionMsg::Data(TerminalData {
+            terminal_id,
+            data,
+            compressed,
+        }))
+    }
+
+    /// 调整远程终端窗口尺寸。
+    pub fn send_terminal_resize(
+        &self,
+        terminal_id: i32,
+        rows: u32,
+        cols: u32,
+    ) -> Result<(), String> {
+        self.send_terminal_action(&TerminalActionMsg::Resize(ResizeTerminal {
+            terminal_id,
+            rows,
+            cols,
+        }))
+    }
+
+    /// 关闭远程终端。
+    pub fn send_terminal_close(&self, terminal_id: i32) -> Result<(), String> {
+        self.send_terminal_action(&TerminalActionMsg::Close(CloseTerminal { terminal_id }))
+    }
+
     /// 本次认证新授予的受信任设备令牌（如通过 2FA 并记住设备）。
     pub fn trust_grant(&self) -> Option<&TrustGrant> {
         self.trust_grant.as_ref()
@@ -1231,6 +1319,9 @@ impl ClientSession {
         if self.is_file_transfer() {
             return Err("文件传输会话不支持远程输入".to_string());
         }
+        if self.is_terminal() {
+            return Err("远程终端会话不支持键鼠输入".to_string());
+        }
         let payload = encode_msg(event).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::Input, &payload).map_err(|e| e.to_string())
     }
@@ -1242,6 +1333,9 @@ impl ClientSession {
         }
         if self.is_file_transfer() {
             return Err("文件传输会话不支持剪贴板同步".to_string());
+        }
+        if self.is_terminal() {
+            return Err("远程终端会话不支持剪贴板同步".to_string());
         }
         Ok(())
     }
@@ -2516,6 +2610,7 @@ fn reader_loop(
     permissions: Arc<RwLock<Permissions>>,
     mut current_display: u32,
     video_codec_runtime: Arc<Mutex<VideoCodecRuntime>>,
+    terminal_service_id: Arc<RwLock<String>>,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -2682,6 +2777,38 @@ fn reader_loop(
                             if let Ok(text) = ChatMsg::sanitize(&msg.text) {
                                 let _ = tx.send(ClientEvent::Chat(text));
                             }
+                        }
+                    }
+                    FrameKind::TerminalResponse => {
+                        match decode_msg::<TerminalResponseMsg>(&payload) {
+                            Ok(mut msg) => {
+                                if let TerminalResponseMsg::Opened(opened) = &msg {
+                                    if opened.success && !opened.service_id.is_empty() {
+                                        *terminal_service_id
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            opened.service_id.clone();
+                                    }
+                                }
+                                if let TerminalResponseMsg::Data(data) = &mut msg {
+                                    if data.compressed {
+                                        match decompress_terminal_data(&data.data) {
+                                            Ok(raw) => {
+                                                data.data = raw;
+                                                data.compressed = false;
+                                            }
+                                            Err(e) => {
+                                                log::warn!("终端输出解压失败: {e}");
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                if tx.send(ClientEvent::Terminal(msg)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => log::debug!("解析终端响应失败: {e}"),
                         }
                     }
                     FrameKind::SystemAction => {

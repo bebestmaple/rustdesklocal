@@ -82,6 +82,8 @@ struct ConnectDialog {
     view_camera: bool,
     /// 是否仅传输文件（参照 RustDesk File Transfer 独立连接）
     file_transfer: bool,
+    /// 是否仅打开远程终端（参照 RustDesk Terminal 独立连接）
+    terminal: bool,
     /// 上次连接失败的原因
     error: Option<String>,
     /// 是否正在后台连接中

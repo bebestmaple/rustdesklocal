@@ -112,6 +112,7 @@ fn 权限默认值与验证方式属性() {
         audio: true,
         recording: false,
         camera: true,
+        terminal: true,
     };
     let back: AuthResult = decode_msg(
         &encode_msg(&AuthResult::success_with(
@@ -188,6 +189,8 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
             VideoCodecKind::Vp9,
             VideoCodecKind::Av1,
         ],
+        terminal_service_id: "ts_abc".into(),
+        terminal_persistent: true,
     };
     let bytes = encode_msg(&req).unwrap();
     assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
@@ -207,6 +210,8 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
     assert!(!back.remember_device);
     assert_eq!(back.conn_type, ConnType::Desktop);
     assert!(back.video_codecs.is_empty());
+    assert_eq!(back.terminal_service_id, "");
+    assert!(!back.terminal_persistent);
     assert_eq!(
         decode_msg::<AuthRequest>(&encode_msg(&req).unwrap())
             .unwrap()
@@ -1530,4 +1535,106 @@ fn 会话内视频编码更新报文往返与校验() {
     assert!(VideoCodecUpdateMsg::decode_protobuf(&too_long).is_err());
     let duplicate = field_len(1, &[1, 1]);
     assert!(VideoCodecUpdateMsg::decode_protobuf(&duplicate).is_err());
+}
+
+#[test]
+fn 终端动作与响应消息编解码往返() {
+    let actions = vec![
+        TerminalActionMsg::Open(OpenTerminal {
+            terminal_id: 0,
+            rows: 30,
+            cols: 120,
+        }),
+        TerminalActionMsg::Data(TerminalData {
+            terminal_id: 3,
+            data: b"dir\r\n".to_vec(),
+            compressed: false,
+        }),
+        TerminalActionMsg::Resize(ResizeTerminal {
+            terminal_id: 3,
+            rows: 40,
+            cols: 132,
+        }),
+        TerminalActionMsg::Close(CloseTerminal { terminal_id: 3 }),
+    ];
+    for action in actions {
+        let bytes = encode_msg(&action).unwrap();
+        assert_eq!(decode_msg::<TerminalActionMsg>(&bytes).unwrap(), action);
+    }
+
+    let responses = vec![
+        TerminalResponseMsg::Opened(TerminalOpened {
+            terminal_id: 1,
+            success: true,
+            message: "ok".into(),
+            pid: 4321,
+            service_id: "svc-1".into(),
+            persistent_sessions: vec![1, 2],
+            replay_terminal_output: true,
+        }),
+        TerminalResponseMsg::Data(TerminalData {
+            terminal_id: 1,
+            data: vec![0x1b, b'[', b'H'],
+            compressed: false,
+        }),
+        TerminalResponseMsg::Closed(TerminalClosed {
+            terminal_id: 1,
+            exit_code: 0,
+        }),
+        TerminalResponseMsg::Error(TerminalError {
+            terminal_id: 1,
+            message: "spawn failed".into(),
+        }),
+    ];
+    for response in responses {
+        let bytes = encode_msg(&response).unwrap();
+        assert_eq!(decode_msg::<TerminalResponseMsg>(&bytes).unwrap(), response);
+    }
+    // 空 union 非法
+    assert!(TerminalActionMsg::decode_protobuf(&[]).is_err());
+    assert!(TerminalResponseMsg::decode_protobuf(&[]).is_err());
+}
+
+#[test]
+fn 终端连接类型与权限编码接入() {
+    assert_eq!(ConnType::Terminal.code(), 3);
+    assert_eq!(i32::from(ConnType::Terminal), 3);
+    let mut perms = Permissions::all();
+    assert!(perms.get(PermissionKind::Terminal));
+    perms.set(PermissionKind::Terminal, false);
+    assert!(!perms.terminal);
+    let encoded = encode_msg(&AuthResult::success_with(
+        sample_session_info(),
+        false,
+        perms.clone(),
+    ))
+    .unwrap();
+    let decoded: AuthResult = decode_msg(&encoded).unwrap();
+    assert_eq!(decoded.permissions, perms);
+    assert_eq!(
+        AuthFail::TerminalNotAllowed.zh_message(),
+        "被控端未允许远程终端"
+    );
+}
+
+#[test]
+fn 终端数据压缩阈值与解压上限() {
+    // 未超过 512 字节不压缩
+    let small = b"hello".to_vec();
+    let (out, compressed) = compress_terminal_data(&small);
+    assert!(!compressed);
+    assert_eq!(out, small);
+
+    // 大量重复文本压缩后更小
+    let large = "终端输出测试 ".repeat(200).into_bytes();
+    let (packed, compressed) = compress_terminal_data(&large);
+    assert!(compressed);
+    assert!(packed.len() < large.len());
+    assert_eq!(decompress_terminal_data(&packed).unwrap(), large);
+
+    // 解压炸弹超过上限被拒绝
+    let bomb = vec![b'a'; MAX_TERMINAL_DATA + 1024];
+    let (packed, compressed) = compress_terminal_data(&bomb);
+    assert!(compressed);
+    assert!(decompress_terminal_data(&packed).is_err());
 }

@@ -22,7 +22,7 @@ use restdesk_protocol::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, CLIPBOARD_FORMAT_EXCEL_XML, ClipboardEntry,
     ClipboardFormat, ConnType, CursorDataMsg, EncryptionMode, FrameKind, InputEvent, KeyCode,
     MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, SystemActionKind,
-    VerificationMethod,
+    TerminalResponseMsg, VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -452,6 +452,8 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         conn_type: restdesk_protocol::ConnType::Desktop,
         client_ephemeral_pub: client_ephemeral.public_hex(),
         video_codecs: Vec::new(),
+        terminal_service_id: String::new(),
+        terminal_persistent: false,
     };
     conn.write_frame(FrameKind::Auth, &encode_msg(&req).unwrap())
         .unwrap();
@@ -3520,6 +3522,224 @@ fn 文件传输连接在未授权时返回明确原因() {
     host.stop();
 }
 
+/// 构造远程终端连接参数。
+fn terminal_options(
+    addr: std::net::SocketAddr,
+    password: &str,
+    client_name: &str,
+) -> ConnectOptions {
+    let mut opts = ConnectOptions::new(addr, password, client_name);
+    opts.conn_type = ConnType::Terminal;
+    opts
+}
+
+#[test]
+fn 远程终端连接仅开放终端权限并可交互与收回权限() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880026");
+    let mut session = ClientSession::connect(terminal_options(addr, "880026", "终端主控端"))
+        .expect("远程终端连接应成功");
+    assert!(session.is_terminal());
+    assert_eq!(session.info().conn_type, ConnType::Terminal);
+    assert!(session.info().displays.is_empty(), "终端会话不枚举显示器");
+    let perms = session.permissions();
+    assert!(perms.terminal);
+    assert!(!perms.keyboard_mouse, "终端会话不应开放键鼠控制");
+    assert!(!perms.clipboard, "终端会话不应开放剪贴板同步");
+    assert!(!perms.file_transfer, "终端会话不应开放文件传输");
+    assert!(!perms.privacy_mode, "终端会话不应开放隐私屏");
+    assert!(!perms.audio, "终端会话不应开放远程音频");
+    assert!(!perms.recording, "终端会话不应开放会话录制");
+    assert!(!perms.camera, "终端会话不应开放查看摄像头");
+    assert!(
+        state.active().is_some_and(|active| active.is_terminal()),
+        "被控端应标记为远程终端会话"
+    );
+    assert_eq!(
+        backend.screen_created_count(),
+        0,
+        "终端会话不应创建屏幕采集源"
+    );
+    assert_eq!(backend.camera_created_count(), 0);
+
+    // 不推流、不接受普通键鼠与剪贴板
+    assert!(
+        wait_for(&session, Duration::from_millis(200), |ev| matches!(
+            ev,
+            ClientEvent::Frame(_)
+        ))
+        .is_none(),
+        "终端会话不应收到视频帧"
+    );
+    let input_err = session
+        .send_input(&InputEvent::MouseMove { x: 10, y: 10 })
+        .unwrap_err();
+    assert!(input_err.contains("远程终端"), "错误信息: {input_err}");
+    let clip_err = session.send_clipboard("hidden").unwrap_err();
+    assert!(clip_err.contains("远程终端"), "错误信息: {clip_err}");
+    assert!(
+        backend.input_events().is_empty(),
+        "终端会话不应注入键鼠事件"
+    );
+
+    // 打开真实本地 shell，发送命令并收到回显输出
+    session
+        .send_terminal_open(0, 24, 80)
+        .expect("发送打开终端请求应成功");
+    let opened = match wait_for(&session, Duration::from_secs(8), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Opened(o)) if o.success
+        )
+    }) {
+        Some(ClientEvent::Terminal(TerminalResponseMsg::Opened(opened))) => opened,
+        other => panic!("应收到 TerminalOpened: {other:?}"),
+    };
+    let terminal_id = opened.terminal_id;
+    assert!(terminal_id > 0, "被控端应分配终端编号");
+    assert!(opened.pid > 0, "被控端应返回 shell 进程号");
+
+    sleep(Duration::from_millis(600));
+    let marker = "RESTDESK_TERMINAL_E2E_8842";
+    session
+        .send_terminal_data(terminal_id, format!("echo {marker}\r\n").as_bytes())
+        .expect("发送终端输入应成功");
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match session.events().try_recv() {
+            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
+                assert!(!data.compressed, "主控端读线程应完成解压");
+                assert_eq!(data.terminal_id, terminal_id);
+                collected.extend_from_slice(&data.data);
+                if String::from_utf8_lossy(&collected).contains(marker) {
+                    break;
+                }
+            }
+            Ok(_) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&collected);
+    assert!(
+        text.contains(marker),
+        "终端输出中未找到回显标记，已收到: {text:?}"
+    );
+
+    // 调整窗口尺寸并关闭终端
+    session
+        .send_terminal_resize(terminal_id, 30, 100)
+        .expect("发送调整尺寸请求应成功");
+    session
+        .send_terminal_close(terminal_id)
+        .expect("发送关闭终端请求应成功");
+    let closed = wait_for(&session, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Closed(c)) if c.terminal_id == terminal_id
+        )
+    });
+    assert!(closed.is_some(), "应收到终端关闭响应");
+
+    // 被控端可实时收回远程终端权限，收回后拒绝新的终端操作并清理会话
+    session
+        .send_terminal_open(0, 24, 80)
+        .expect("再次打开终端请求应成功");
+    let second = match wait_for(&session, Duration::from_secs(8), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Opened(o)) if o.success
+        )
+    }) {
+        Some(ClientEvent::Terminal(TerminalResponseMsg::Opened(opened))) => opened,
+        other => panic!("应收到第二次 TerminalOpened: {other:?}"),
+    };
+    assert!(state.set_active_permission(PermissionKind::Terminal, false));
+    let mut saw_permission_revoked = false;
+    let mut saw_terminal_revoked = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(saw_permission_revoked && saw_terminal_revoked) {
+        match wait_for(&session, Duration::from_millis(200), |ev| {
+            matches!(
+                ev,
+                ClientEvent::PermissionsChanged(p) if !p.terminal
+            ) || matches!(
+                ev,
+                ClientEvent::Terminal(TerminalResponseMsg::Error(e))
+                    if e.terminal_id == second.terminal_id
+            )
+        }) {
+            Some(ClientEvent::PermissionsChanged(p)) => {
+                assert!(!p.terminal);
+                saw_permission_revoked = true;
+            }
+            Some(ClientEvent::Terminal(TerminalResponseMsg::Error(e))) => {
+                assert!(e.message.contains("终端"), "错误信息: {}", e.message);
+                saw_terminal_revoked = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_permission_revoked, "主控端应实时收到终端权限收回");
+    assert!(
+        saw_terminal_revoked,
+        "不发送任何终端操作，被控端也应主动推送终端错误并销毁终端服务"
+    );
+    session
+        .send_terminal_data(second.terminal_id, b"echo nope\r\n")
+        .expect("发送输入帧应成功");
+    let denied = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Error(e))
+                if e.terminal_id == second.terminal_id
+        )
+    });
+    match denied {
+        Some(ClientEvent::Terminal(TerminalResponseMsg::Error(e))) => {
+            assert!(e.message.contains("终端"), "错误信息: {}", e.message);
+        }
+        other => panic!("应收到终端权限已关闭的错误响应: {other:?}"),
+    }
+    // 终端会话不能借机开启其他权限
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, true));
+    let active = state.active().expect("应有活跃终端会话");
+    assert!(!active.permissions().terminal);
+    assert!(
+        !active.permissions().keyboard_mouse,
+        "终端会话不应被开启键鼠权限"
+    );
+
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 远程终端连接在未授权时返回明确原因() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880027");
+    let mut perms = Permissions::all();
+    perms.set(PermissionKind::Terminal, false);
+    state.set_default_permissions(perms);
+    let err = match ClientSession::connect(terminal_options(addr, "880027", "无权限主控端")) {
+        Ok(mut s) => {
+            s.close();
+            panic!("未授权远程终端时本应连接失败");
+        }
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        ConnectError::Auth(AuthFail::TerminalNotAllowed)
+    ));
+    assert!(wait_until(Duration::from_secs(3), || !state.is_busy()));
+    assert_eq!(backend.screen_created_count(), 0);
+    assert_eq!(backend.camera_created_count(), 0);
+    host.stop();
+}
+
 #[test]
 fn 远端光标位置与形状按变化增量同步() {
     let backend = TestBackend::new(64, 48).with_cursor(TestBackend::synthetic_cursor(32, 24, true));
@@ -4105,5 +4325,145 @@ fn 会话内热切换硬件编解码开关并收到解码帧() {
     assert_eq!(session.video_codec(), hardware_codec);
 
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 持久远程终端断线后重连恢复同一会话并重放输出() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880028");
+
+    let mut first = ClientSession::connect(terminal_options(addr, "880028", "持久终端主控端"))
+        .expect("首次终端连接应成功");
+    first
+        .send_terminal_open(0, 24, 80)
+        .expect("发送打开终端请求应成功");
+    let opened = match wait_for(&first, Duration::from_secs(8), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Opened(o)) if o.success
+        )
+    }) {
+        Some(ClientEvent::Terminal(TerminalResponseMsg::Opened(o))) => o,
+        other => panic!("应收到 TerminalOpened: {other:?}"),
+    };
+    let service_id = opened.service_id.clone();
+    assert!(!service_id.is_empty(), "被控端应分配持久终端服务编号");
+    assert_eq!(first.terminal_service_id(), service_id);
+    let terminal_id = opened.terminal_id;
+    let pid = opened.pid;
+
+    sleep(Duration::from_millis(600));
+    let marker = "RESTDESK_PERSIST_E2E_5173";
+    first
+        .send_terminal_data(terminal_id, format!("echo {marker}\r\n").as_bytes())
+        .expect("发送终端输入应成功");
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match first.events().try_recv() {
+            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
+                collected.extend_from_slice(&data.data);
+                if String::from_utf8_lossy(&collected).contains(marker) {
+                    break;
+                }
+            }
+            Ok(_) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&collected).contains(marker),
+        "首次连接应收到命令回显"
+    );
+
+    // 断开连接但请求保留持久终端
+    first.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+
+    // 新连接携带上次 service_id 重连：open(0) 应恢复同一 shell 并重放断线前输出
+    let mut opts = terminal_options(addr, "880028", "重连终端主控端");
+    opts.terminal_service_id = service_id.clone();
+    opts.terminal_persistent = true;
+    let mut second = ClientSession::connect(opts).expect("重连终端连接应成功");
+    second
+        .send_terminal_open(0, 24, 80)
+        .expect("发送重连打开终端请求应成功");
+    let reopened = match wait_for(&second, Duration::from_secs(8), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Opened(o)) if o.success
+        )
+    }) {
+        Some(ClientEvent::Terminal(TerminalResponseMsg::Opened(o))) => o,
+        other => panic!("应收到重连 TerminalOpened: {other:?}"),
+    };
+    assert_eq!(reopened.terminal_id, terminal_id, "应恢复原终端编号");
+    assert_eq!(reopened.pid, pid, "应恢复同一 shell 进程");
+    assert_eq!(reopened.service_id, service_id);
+    assert!(reopened.replay_terminal_output, "应标记重放缓存输出");
+
+    let mut replayed = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match second.events().try_recv() {
+            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
+                assert_eq!(data.terminal_id, terminal_id);
+                replayed.extend_from_slice(&data.data);
+                if String::from_utf8_lossy(&replayed).contains(marker) {
+                    break;
+                }
+            }
+            Ok(_) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&replayed).contains(marker),
+        "重连后应重放断线前的命令输出，已收到: {:?}",
+        String::from_utf8_lossy(&replayed)
+    );
+
+    // 重连后继续在同一 shell 中执行命令
+    let marker2 = "RESTDESK_PERSIST_E2E_AFTER";
+    second
+        .send_terminal_data(terminal_id, format!("echo {marker2}\r\n").as_bytes())
+        .expect("重连后发送输入应成功");
+    let mut after = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match second.events().try_recv() {
+            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
+                after.extend_from_slice(&data.data);
+                if String::from_utf8_lossy(&after).contains(marker2) {
+                    break;
+                }
+            }
+            Ok(_) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&after).contains(marker2),
+        "重连后的同一 shell 应继续输出命令回显"
+    );
+
+    // 显式关闭终端结束持久会话
+    second
+        .send_terminal_close(terminal_id)
+        .expect("发送关闭终端请求应成功");
+    assert!(
+        wait_for(&second, Duration::from_secs(5), |ev| matches!(
+            ev,
+            ClientEvent::Terminal(TerminalResponseMsg::Closed(c)) if c.terminal_id == terminal_id
+        ))
+        .is_some(),
+        "应收到终端关闭响应"
+    );
+    second.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
     host.stop();
 }

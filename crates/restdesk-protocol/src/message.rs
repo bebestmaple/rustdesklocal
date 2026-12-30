@@ -112,6 +112,8 @@ pub enum ConnType {
     ViewCamera,
     /// 仅传输文件（参照 RustDesk 的 File Transfer 独立连接，不采集屏幕也不接受键鼠输入）
     FileTransfer,
+    /// 远程终端（参照 RustDesk 的 Terminal 独立连接，仅收发终端数据与窗口尺寸）
+    Terminal,
 }
 
 impl ConnType {
@@ -121,6 +123,7 @@ impl ConnType {
             Self::Desktop => 0,
             Self::ViewCamera => 1,
             Self::FileTransfer => 2,
+            Self::Terminal => 3,
         }
     }
 }
@@ -151,6 +154,9 @@ pub struct Permissions {
     /// 允许主控端查看被控端摄像头（参照 RustDesk 的 enable-camera 权限）
     #[serde(default = "default_true")]
     pub camera: bool,
+    /// 允许主控端打开远程终端（参照 RustDesk 的 enable-terminal 权限）
+    #[serde(default = "default_true")]
+    pub terminal: bool,
 }
 
 /// 会话期间被控端实时下发的权限快照（参照 RustDesk 的 `PermissionInfo`）。
@@ -186,11 +192,13 @@ pub enum PermissionKind {
     Recording,
     /// 查看摄像头（参照 RustDesk 的 enable-camera 权限）
     Camera,
+    /// 远程终端（参照 RustDesk 的 enable-terminal 权限）
+    Terminal,
 }
 
 impl PermissionKind {
     /// 全部权限细项（界面按固定顺序展示）。
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::KeyboardMouse,
         Self::Clipboard,
         Self::FileTransfer,
@@ -198,6 +206,7 @@ impl PermissionKind {
         Self::Audio,
         Self::Recording,
         Self::Camera,
+        Self::Terminal,
     ];
 
     /// 中文名称。
@@ -210,6 +219,7 @@ impl PermissionKind {
             Self::Audio => "远程音频",
             Self::Recording => "会话录制",
             Self::Camera => "查看摄像头",
+            Self::Terminal => "远程终端",
         }
     }
 }
@@ -225,6 +235,7 @@ impl Permissions {
             audio: true,
             recording: true,
             camera: true,
+            terminal: true,
         }
     }
 
@@ -238,6 +249,7 @@ impl Permissions {
             PermissionKind::Audio => self.audio,
             PermissionKind::Recording => self.recording,
             PermissionKind::Camera => self.camera,
+            PermissionKind::Terminal => self.terminal,
         }
     }
 
@@ -251,6 +263,7 @@ impl Permissions {
             PermissionKind::Audio => self.audio = enabled,
             PermissionKind::Recording => self.recording = enabled,
             PermissionKind::Camera => self.camera = enabled,
+            PermissionKind::Terminal => self.terminal = enabled,
         }
     }
 }
@@ -305,6 +318,10 @@ pub struct AuthRequest {
     pub client_ephemeral_pub: String,
     /// 主控端支持的视频编码格式（按偏好排序；JPEG 始终作为回退，无需列出）
     pub video_codecs: Vec<VideoCodecKind>,
+    /// 远程终端持久服务编号（重连时携带上次 `TerminalOpened.service_id`，普通连接留空）
+    pub terminal_service_id: String,
+    /// 远程终端是否请求断线后保留会话（参照 RustDesk 的 terminal_persistent 选项）
+    pub terminal_persistent: bool,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
@@ -365,6 +382,8 @@ pub enum AuthFail {
     CameraUnavailable,
     /// 被控端未授予文件传输权限
     FileTransferNotAllowed,
+    /// 被控端未授予远程终端权限
+    TerminalNotAllowed,
     /// 握手密钥参数非法或 transcript 签名失败
     HandshakeFailed,
 }
@@ -389,6 +408,7 @@ impl AuthFail {
             Self::CameraNotAllowed => "被控端未允许查看摄像头",
             Self::CameraUnavailable => "被控端没有可用的摄像头",
             Self::FileTransferNotAllowed => "被控端未允许文件传输",
+            Self::TerminalNotAllowed => "被控端未允许远程终端",
             Self::HandshakeFailed => "握手密钥参数非法或身份签名校验失败",
         }
     }
@@ -1850,6 +1870,121 @@ pub struct FileResult {
     pub path: Option<String>,
     /// 失败原因
     pub reason: Option<String>,
+}
+
+/// 终端输出压缩阈值（参照 RustDesk terminal_service 的 `COMPRESS_THRESHOLD`）。
+pub const TERMINAL_COMPRESS_THRESHOLD: usize = 512;
+/// 解压后终端数据的最大字节数，防止恶意压缩帧耗尽内存。
+pub const MAX_TERMINAL_DATA: usize = 1024 * 1024;
+
+/// 客户端 -> 服务端（TerminalAction）：关闭终端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseTerminal {
+    pub terminal_id: i32,
+}
+
+/// 客户端 -> 服务端：打开终端请求（`terminal_id = 0` 表示由被控端分配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenTerminal {
+    pub terminal_id: i32,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// 客户端 -> 服务端：调整终端窗口尺寸。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeTerminal {
+    pub terminal_id: i32,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// 双向终端数据块（输入或输出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalData {
+    pub terminal_id: i32,
+    pub data: Vec<u8>,
+    /// 数据是否经过 zlib 压缩（接近 RustDesk 在超过阈值时压缩、且压缩后更小才标记的做法）
+    pub compressed: bool,
+}
+
+/// 客户端 -> 服务端：终端操作（对应 RustDesk 的 TerminalAction oneof）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalActionMsg {
+    Open(OpenTerminal),
+    Data(TerminalData),
+    Resize(ResizeTerminal),
+    Close(CloseTerminal),
+}
+
+/// 服务端 -> 客户端：终端已打开。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TerminalOpened {
+    pub terminal_id: i32,
+    pub success: bool,
+    pub message: String,
+    pub pid: u32,
+    /// 持久终端服务 ID（对照 RustDesk 字段保留；当前为空表示随会话结束清理）
+    pub service_id: String,
+    /// 可恢复的持久会话编号列表
+    pub persistent_sessions: Vec<i32>,
+    /// 下一条数据响应是否在重放缓存输出
+    pub replay_terminal_output: bool,
+}
+
+/// 服务端 -> 客户端：终端已关闭。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalClosed {
+    pub terminal_id: i32,
+    pub exit_code: i32,
+}
+
+/// 服务端 -> 客户端：终端错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalError {
+    pub terminal_id: i32,
+    pub message: String,
+}
+
+/// 服务端 -> 客户端：终端响应（对应 RustDesk 的 TerminalResponse oneof）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalResponseMsg {
+    Opened(TerminalOpened),
+    Data(TerminalData),
+    Closed(TerminalClosed),
+    Error(TerminalError),
+}
+
+/// 按 RustDesk 终端服务的阈值策略压缩输出：仅超过阈值且压缩后确实更小时才采用压缩。
+pub fn compress_terminal_data(data: &[u8]) -> (Vec<u8>, bool) {
+    use std::io::Write;
+    if data.len() <= TERMINAL_COMPRESS_THRESHOLD {
+        return (data.to_vec(), false);
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    if encoder.write_all(data).is_ok() {
+        if let Ok(compressed) = encoder.finish() {
+            if compressed.len() < data.len() {
+                return (compressed, true);
+            }
+        }
+    }
+    (data.to_vec(), false)
+}
+
+/// 解压终端输出（带解压后大小上限）。
+pub fn decompress_terminal_data(data: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    use std::io::Read;
+    let decoder = flate2::read::ZlibDecoder::new(data);
+    let mut limited = decoder.take((MAX_TERMINAL_DATA + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| ProtocolError::Protobuf(format!("终端数据解压失败: {e}")))?;
+    if out.len() > MAX_TERMINAL_DATA {
+        return Err(ProtocolError::FrameTooLarge(out.len()));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

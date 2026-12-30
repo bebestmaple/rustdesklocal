@@ -20,3 +20,4 @@ image.workspace = true
 cpal.workspace = true
 shiguredo_libvpx.workspace = true
 shiguredo_aom.workspace = true
+portable-pty.workspace = true

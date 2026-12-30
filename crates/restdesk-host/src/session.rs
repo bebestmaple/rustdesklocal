@@ -25,8 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
     AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
-    ScreenSource, VideoCodec, VideoEncoder, codec_bitrate_kbps, create_video_encoder, rgba_to_png,
-    supported_video_encode_codecs,
+    ScreenSource, TerminalManager, VideoCodec, VideoEncoder, acquire_terminal_service,
+    codec_bitrate_kbps, create_video_encoder, finish_terminal_service, release_terminal_service,
+    rgba_to_png, supported_video_encode_codecs,
 };
 use restdesk_protocol::auth::{NONCE_BYTES, random_hex, sha256_hex, to_hex};
 use restdesk_protocol::clipboard::ClipboardChunkReassembler;
@@ -43,10 +44,11 @@ use restdesk_protocol::message::{
     InputEvent, MAX_PORT_FORWARD_CHUNK, MouseButton, MultiClipboardsMsg, PermissionInfoMsg,
     PermissionKind, Permissions, PingMsg, PongMsg, PortForwardClose, PortForwardOpen,
     PortForwardResult, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TestDelayMsg,
-    VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
-    decode_file_chunk, decode_msg, decode_port_forward_data, encode_file_chunk, encode_msg,
-    encode_port_forward_data, encode_video_payload,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg,
+    TerminalError, TerminalResponseMsg, TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage, decode_file_chunk, decode_msg,
+    decode_port_forward_data, encode_file_chunk, encode_msg, encode_port_forward_data,
+    encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -454,8 +456,34 @@ pub fn handle_connection(
     }
     let view_camera = req.conn_type == ConnType::ViewCamera;
     let file_transfer = req.conn_type == ConnType::FileTransfer;
+    let terminal = req.conn_type == ConnType::Terminal;
+    let terminal_requested_service_id = req.terminal_service_id.clone();
+    let terminal_requested_persistent = req.terminal_persistent;
     let client_info = session_guard.client();
     let permissions_handle = client_info.permissions_handle();
+    if terminal {
+        // 参照 RustDesk Terminal 独立连接：仅需远程终端权限，其余交互权限固定关闭
+        let current_permissions = client_info.permissions();
+        if !current_permissions.terminal {
+            log::info!("被控端未允许远程终端，拒绝 {peer}");
+            reject(&mut conn, AuthFail::TerminalNotAllowed);
+            return;
+        }
+        client_info.mark_terminal();
+        let restricted = Permissions {
+            keyboard_mouse: false,
+            clipboard: false,
+            file_transfer: false,
+            privacy_mode: false,
+            audio: false,
+            recording: false,
+            camera: false,
+            terminal: true,
+        };
+        *permissions_handle
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = restricted;
+    }
     if file_transfer {
         // 参照 RustDesk File Transfer 独立连接：仅需文件传输权限，其余交互权限固定关闭
         let current_permissions = client_info.permissions();
@@ -473,6 +501,7 @@ pub fn handle_connection(
             audio: false,
             recording: false,
             camera: false,
+            terminal: false,
         };
         *permissions_handle
             .write()
@@ -495,6 +524,7 @@ pub fn handle_connection(
             audio: false,
             recording: current_permissions.recording,
             camera: true,
+            terminal: false,
         };
         restricted.set(PermissionKind::Recording, current_permissions.recording);
         *permissions_handle
@@ -506,12 +536,16 @@ pub fn handle_connection(
     let mut displays;
     let cur_display_raw: DisplayInfo;
     let screen: Box<dyn ScreenSource>;
-    if file_transfer {
-        // 独立文件传输不枚举显示器、不创建采集源
+    if file_transfer || terminal {
+        // 独立文件传输/远程终端会话不枚举显示器、不创建采集源
         displays = Vec::new();
         cur_display_raw = DisplayInfo {
             index: 0,
-            name: "文件传输".to_string(),
+            name: if terminal {
+                "远程终端".to_string()
+            } else {
+                "文件传输".to_string()
+            },
             width: 1,
             height: 1,
             origin_x: 0,
@@ -714,6 +748,8 @@ pub fn handle_connection(
             "摄像头"
         } else if file_transfer {
             "文件传输"
+        } else if terminal {
+            "远程终端"
         } else {
             "屏幕"
         },
@@ -754,7 +790,7 @@ pub fn handle_connection(
     // 被控端自动录制传入会话（对应 RustDesk 的 allow-auto-record-incoming）：
     // 由被控端本机设置决定，不依赖主控端录制权限，录像写入被控端录像目录。
     let incoming_recorder: Option<Arc<RecorderSwitch>> =
-        if !file_transfer && state.auto_record_incoming() {
+        if !file_transfer && !terminal && state.auto_record_incoming() {
             let switch = Arc::new(RecorderSwitch::new());
             let dir = state.recording_dir();
             match switch.start(
@@ -793,7 +829,7 @@ pub fn handle_connection(
     };
     let cursor_argb = str2color(&cursor_color_source, 0xff);
     let mut whiteboard: Option<restdesk_platform::WhiteboardHandle> = None;
-    let producer: Option<thread::JoinHandle<()>> = if file_transfer {
+    let producer: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -827,7 +863,7 @@ pub fn handle_connection(
             .map_err(|e| log::warn!("启动被控端推流线程失败: {e}"))
             .ok()
     };
-    let clip_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+    let clip_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -857,7 +893,7 @@ pub fn handle_connection(
 
     // 主控端下发的音频开关（默认开启，与 RustDesk 一致）
     let controller_audio_on = Arc::new(AtomicBool::new(true));
-    let audio_thread = if !file_transfer && backend.supports_audio() {
+    let audio_thread = if !file_transfer && !terminal && backend.supports_audio() {
         let backend = Arc::clone(&backend);
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
@@ -894,7 +930,7 @@ pub fn handle_connection(
         cur_display.width,
         cur_display.height,
     );
-    let privacy_monitor: Option<thread::JoinHandle<()>> = if file_transfer {
+    let privacy_monitor: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let privacy = Arc::clone(&privacy);
@@ -912,10 +948,10 @@ pub fn handle_connection(
     let mut file_rx = FileReceiver::new(state.receive_dir().to_path_buf());
     // 本机 -> 主控端的文字聊天发送线程（参照 RustDesk 会话内文字聊天）
     let (host_chat_tx, host_chat_rx) = mpsc::channel::<String>();
-    if !file_transfer {
+    if !file_transfer && !terminal {
         state.set_chat_sender(Some(host_chat_tx));
     }
-    let chat_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+    let chat_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -965,10 +1001,10 @@ pub fn handle_connection(
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     // 本机 -> 新控制端的切回控制端请求（仅通过切换回连建立的会话允许发送）
     let (switch_back_tx, switch_back_rx) = mpsc::channel::<()>();
-    if !file_transfer {
+    if !file_transfer && !terminal {
         state.set_switch_back_sender(Some(switch_back_tx));
     }
-    let switch_back_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+    let switch_back_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -997,7 +1033,8 @@ pub fn handle_connection(
             .ok()
     };
     // 远端鼠标光标同步线程：独立于推流循环，屏幕静止时也能持续发送位置与形状变化
-    let cursor_thread: Option<thread::JoinHandle<()>> = if file_transfer || view_camera {
+    let cursor_thread: Option<thread::JoinHandle<()>> = if file_transfer || view_camera || terminal
+    {
         None
     } else {
         let backend = Arc::clone(&backend);
@@ -1013,7 +1050,7 @@ pub fn handle_connection(
     };
     let mut current_display = cur_display.clone();
     // 显示器/摄像头热插拔监视线程：列表变化时更新共享列表并推送 DisplayList
-    let display_list_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+    let display_list_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let backend = Arc::clone(&backend);
@@ -1029,7 +1066,7 @@ pub fn handle_connection(
             .ok()
     };
     // 语音通话应答线程：轮询本机界面的接听/拒绝决定并回发 VoiceCallResponse
-    let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer {
+    let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -1068,6 +1105,97 @@ pub fn handle_connection(
             })
             .map_err(|e| log::warn!("启动被控端语音通话线程失败: {e}"))
             .ok()
+    };
+    // 远程终端会话：本机 PTY 管理器与输出泵线程（参照 RustDesk terminal_service）
+    let terminal_manager: Option<Arc<Mutex<TerminalManager>>> = if terminal {
+        let fallback_id = format!("ts_{}", random_hex(16));
+        match acquire_terminal_service(
+            &terminal_requested_service_id,
+            fallback_id,
+            terminal_requested_persistent,
+        ) {
+            Ok(manager) => Some(manager),
+            Err(e) => {
+                // 异常编号（过长/服务数量达到上限）时回退到本连接独立的临时服务，保证终端仍可用
+                log::warn!("获取持久终端服务失败，改用临时服务: {e}");
+                let manager = Arc::new(Mutex::new(TerminalManager::new(format!(
+                    "ts_{}",
+                    random_hex(16)
+                ))));
+                manager
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_persistent(false);
+                Some(manager)
+            }
+        }
+    } else {
+        None
+    };
+    let terminal_service_id: Option<String> = terminal_manager.as_ref().map(|manager| {
+        manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .service_id()
+            .to_string()
+    });
+    let terminal_thread: Option<thread::JoinHandle<()>> = match terminal_manager.as_ref() {
+        Some(manager) => {
+            let manager = Arc::clone(manager);
+            let writer = Arc::clone(&writer);
+            let stop = Arc::clone(&stop);
+            let permissions = Arc::clone(&permissions_handle);
+            let service_id = terminal_service_id.clone();
+            thread::Builder::new()
+                .name("restdesk-host-terminal".to_string())
+                .spawn(move || {
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // 被控端在会话中关闭“远程终端”权限时立即通知主控端并销毁终端服务，
+                        // 无需等待主控端下一次发送终端操作（参照 RustDesk 权限实时生效）
+                        if !permissions
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .terminal
+                        {
+                            let mut ids = lock_mutex(&manager).terminal_ids();
+                            if ids.is_empty() {
+                                ids.push(0);
+                            }
+                            for terminal_id in ids {
+                                let response = TerminalResponseMsg::Error(TerminalError {
+                                    terminal_id,
+                                    message: "远程终端权限已被被控端收回".to_string(),
+                                });
+                                let _ = send_terminal_response(&writer, &response);
+                            }
+                            if let Some(service_id) = service_id.as_deref() {
+                                release_terminal_service(service_id, &manager);
+                            } else {
+                                lock_mutex(&manager).shutdown_all();
+                            }
+                            break;
+                        }
+                        let outputs = lock_mutex(&manager).poll_outputs();
+                        let mut disconnected = false;
+                        for response in outputs {
+                            if send_terminal_response(&writer, &response).is_err() {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        if disconnected {
+                            break;
+                        }
+                        sleep_interruptible(Duration::from_millis(10), &stop);
+                    }
+                })
+                .map_err(|e| log::warn!("启动被控端终端输出线程失败: {e}"))
+                .ok()
+        }
+        None => None,
     };
     // 语音通话期间播放主控端发来的麦克风音频（收到 AudioFormat 时惰性创建）
     let mut voice_player: Option<AudioPlayer> = None;
@@ -1112,6 +1240,15 @@ pub fn handle_connection(
                     ) =>
                 {
                     log::debug!("查看摄像头会话忽略非摄像头消息: {kind:?}");
+                }
+                // 参照 RustDesk：Terminal 独立会话只允许终端操作与心跳/断开帧
+                _ if terminal
+                    && !matches!(
+                        kind,
+                        FrameKind::Ping | FrameKind::Bye | FrameKind::TerminalAction
+                    ) =>
+                {
+                    log::debug!("远程终端会话忽略非终端消息: {kind:?}");
                 }
                 FrameKind::Input => match decode_msg::<InputEvent>(&payload) {
                     Ok(ev) => {
@@ -1900,6 +2037,53 @@ pub fn handle_connection(
                     Ok(_) => log::warn!("收到非法的切换控制端请求（UUID 或端口无效），忽略"),
                     Err(e) => log::debug!("解析切换控制端请求失败: {e}"),
                 },
+                FrameKind::TerminalAction => match decode_msg::<TerminalActionMsg>(&payload) {
+                    Ok(action) => {
+                        let terminal_id = terminal_action_id(&action);
+                        if !permission_enabled(&permissions_handle, PermissionKind::Terminal) {
+                            if let Some(manager) = terminal_manager.as_ref() {
+                                if let Some(service_id) = terminal_service_id.as_deref() {
+                                    release_terminal_service(service_id, manager);
+                                } else {
+                                    lock_mutex(manager.as_ref()).shutdown_all();
+                                }
+                            }
+                            let resp = TerminalResponseMsg::Error(TerminalError {
+                                terminal_id,
+                                message: "被控端已关闭远程终端权限".to_string(),
+                            });
+                            if send_terminal_response(&writer, &resp).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(manager) = terminal_manager.as_ref() else {
+                            log::debug!("非终端会话收到 TerminalAction，忽略");
+                            continue;
+                        };
+                        let response = {
+                            let mut manager = lock_mutex(manager);
+                            let response = manager.handle_action(action);
+                            // 对关闭/错误等立即响应，同时顺带回收已经到达的输出
+                            let mut responses = manager.poll_outputs();
+                            if let Some(response) = response {
+                                responses.insert(0, response);
+                            }
+                            responses
+                        };
+                        let mut disconnected = false;
+                        for response in response {
+                            if send_terminal_response(&writer, &response).is_err() {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        if disconnected {
+                            break;
+                        }
+                    }
+                    Err(e) => log::debug!("解析终端操作失败: {e}"),
+                },
                 FrameKind::Bye => {
                     if let Ok(bye) = decode_msg::<ByeMsg>(&payload) {
                         bye_reason = bye.reason;
@@ -1963,6 +2147,20 @@ pub fn handle_connection(
         let _ = h.join();
     }
     if let Some(h) = display_list_thread {
+        let _ = h.join();
+    }
+    if let Some(manager) = terminal_manager.as_ref() {
+        let keep_alive = manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_persistent();
+        if let Some(service_id) = terminal_service_id.as_deref() {
+            finish_terminal_service(service_id, manager, keep_alive);
+        } else {
+            lock_mutex(manager.as_ref()).shutdown_all();
+        }
+    }
+    if let Some(h) = terminal_thread {
         let _ = h.join();
     }
     if let Some(h) = permission_thread {
@@ -2193,6 +2391,26 @@ fn download_worker(
     if let Ok(bytes) = encode_msg(&FileDone { id }) {
         let _ = write_locked(writer, FrameKind::FileDone, &bytes);
     }
+}
+
+/// 提取终端操作针对的 terminal_id，便于在权限被收回时回发错误。
+fn terminal_action_id(action: &TerminalActionMsg) -> i32 {
+    match action {
+        TerminalActionMsg::Open(open) => open.terminal_id,
+        TerminalActionMsg::Data(data) => data.terminal_id,
+        TerminalActionMsg::Resize(resize) => resize.terminal_id,
+        TerminalActionMsg::Close(close) => close.terminal_id,
+    }
+}
+
+/// 编码并发送一条终端响应。
+fn send_terminal_response(
+    writer: &Mutex<Conn>,
+    response: &TerminalResponseMsg,
+) -> Result<(), restdesk_protocol::ProtocolError> {
+    let bytes = encode_msg(response)?;
+    write_locked(writer, FrameKind::TerminalResponse, &bytes)
+        .map_err(|e| restdesk_protocol::ProtocolError::Protobuf(format!("发送终端响应失败: {e}")))
 }
 
 /// 隐私屏监视线程：轮询遮罩状态，本机按 Ctrl+P 解除后同步给主控端。

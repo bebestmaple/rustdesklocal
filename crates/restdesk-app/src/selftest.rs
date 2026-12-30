@@ -110,7 +110,8 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             | Ok(ClientEvent::FileTransfer(_))
             | Ok(ClientEvent::CursorPosition { .. })
             | Ok(ClientEvent::CursorData(_))
-            | Ok(ClientEvent::VideoCodecChanged(_)) => {}
+            | Ok(ClientEvent::VideoCodecChanged(_))
+            | Ok(ClientEvent::Terminal(_)) => {}
             Ok(ClientEvent::Disconnected(reason)) => {
                 disconnected = Some(reason);
                 break;

@@ -173,6 +173,23 @@ impl RustDeskLocalApp {
                 switch_back_ids.push(tab.id);
             }
         }
+        // 保存远程终端会话分配的持久服务编号，下次连接同一地址时自动恢复原 shell
+        let mut terminal_services_changed = false;
+        for tab in &self.sessions {
+            if let Some((addr, service_id)) = tab.view.terminal_reconnect_info() {
+                if self.cfg.terminal_services.get(&addr).map(String::as_str)
+                    != Some(service_id.as_str())
+                {
+                    self.cfg.terminal_services.insert(addr, service_id);
+                    terminal_services_changed = true;
+                }
+            }
+        }
+        if terminal_services_changed {
+            if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                log::warn!("保存远程终端服务编号失败: {e}");
+            }
+        }
         for (id, reason) in ended_sessions {
             self.close_session(ctx, id);
             self.push_toast(format!("远程会话已结束：{reason}"), true);

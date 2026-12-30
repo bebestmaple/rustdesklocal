@@ -415,7 +415,7 @@ impl RustDeskLocalApp {
                                     "已持续：{} 秒",
                                     client.elapsed_secs
                                 )));
-                                if !client.file_transfer {
+                                if !client.file_transfer && !client.terminal {
                                     ui.label(theme::muted(format!(
                                         "已推送：{} 帧 · {} · {:.1} fps",
                                         client.frames,
@@ -459,6 +459,23 @@ impl RustDeskLocalApp {
                                             );
                                         }
                                     }
+                                } else if client.terminal {
+                                    ui.label(theme::muted(format!(
+                                        "传输加密：{}",
+                                        if client.encrypted { "加密" } else { "明文" }
+                                    )));
+                                    let mut terminal = client.permissions.terminal;
+                                    if ui.checkbox(&mut terminal, "远程终端").changed() {
+                                        if let Err(e) = self.host_set_active_permission(
+                                            PermissionKind::Terminal,
+                                            terminal,
+                                        ) {
+                                            self.push_toast(
+                                                format!("切换会话权限失败：{e}"),
+                                                true,
+                                            );
+                                        }
+                                    }
                                 } else {
                                     ui.label(theme::muted(format!(
                                         "隐私屏：{}",
@@ -487,10 +504,18 @@ impl RustDeskLocalApp {
                                         perms.set(kind, enabled);
                                     }
                                 }
-                                if !client.view_camera && !client.file_transfer && ui.button("打开文字聊天").clicked() {
+                                if !client.view_camera
+                                    && !client.file_transfer
+                                    && !client.terminal
+                                    && ui.button("打开文字聊天").clicked()
+                                {
                                     self.host_chat_open = true;
                                 }
-                                if !client.view_camera && !client.file_transfer && client.from_switch {
+                                if !client.view_camera
+                                    && !client.file_transfer
+                                    && !client.terminal
+                                    && client.from_switch
+                                {
                                     ui.add_space(4.0);
                                     let btn = egui::Button::new(
                                         RichText::new("切回控制端").color(Color32::WHITE),

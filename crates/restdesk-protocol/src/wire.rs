@@ -8,16 +8,18 @@ use crate::frame::ProtocolError;
 use crate::key::KeyCode;
 use crate::message::{
     ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ConnType, CursorDataMsg,
+    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg,
     CursorPositionMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg,
     DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
     FileResult, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
     MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton,
-    MultiClipboardsMsg, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardClose,
-    PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TestDelayMsg, TrustGrant, VerificationMethod, VideoCodecKind,
-    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
+    MultiClipboardsMsg, OpenTerminal, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
+    PortForwardClose, PortForwardOpen, PortForwardResult, PrivacyMode, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalClosed,
+    TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg, TrustGrant,
+    VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, WireMessage,
 };
 
 fn encode_proto<M: prost::Message>(msg: &M) -> Result<Vec<u8>, ProtocolError> {
@@ -81,7 +83,7 @@ macro_rules! wire_enum {
 wire_enum!(EncryptionMode { Preferred => 0, Off => 1, Required => 2 });
 wire_enum!(ApprovalMode { Password => 0, Click => 1, Both => 2 });
 wire_enum!(VerificationMethod { Both => 0, OneTime => 1, Permanent => 2 });
-wire_enum!(ConnType { Desktop => 0, ViewCamera => 1, FileTransfer => 2 });
+wire_enum!(ConnType { Desktop => 0, ViewCamera => 1, FileTransfer => 2, Terminal => 3 });
 wire_enum!(AuthFail {
     BadPassword => 0,
     Busy => 1,
@@ -99,6 +101,7 @@ wire_enum!(AuthFail {
     CameraNotAllowed => 13,
     CameraUnavailable => 14,
     FileTransferNotAllowed => 15,
+    TerminalNotAllowed => 17,
     HandshakeFailed => 16,
 });
 wire_enum!(ClipboardFormat {
@@ -251,6 +254,10 @@ struct AuthRequestWire {
     client_ephemeral_pub: String,
     #[prost(int32, repeated, tag = "13")]
     video_codecs: Vec<i32>,
+    #[prost(string, tag = "14")]
+    terminal_service_id: String,
+    #[prost(bool, tag = "15")]
+    terminal_persistent: bool,
 }
 
 impl WireMessage for AuthRequest {
@@ -273,6 +280,8 @@ impl WireMessage for AuthRequest {
                 .iter()
                 .map(|c| i32::from(c.code()))
                 .collect(),
+            terminal_service_id: self.terminal_service_id.clone(),
+            terminal_persistent: self.terminal_persistent,
         })
     }
 
@@ -297,6 +306,8 @@ impl WireMessage for AuthRequest {
                 .filter_map(|c| u8::try_from(c).ok())
                 .filter_map(crate::message::VideoCodecKind::from_code_opt)
                 .collect(),
+            terminal_service_id: wire.terminal_service_id,
+            terminal_persistent: wire.terminal_persistent,
         })
     }
 }
@@ -341,6 +352,8 @@ struct PermissionsWire {
     recording: bool,
     #[prost(bool, tag = "7")]
     camera: bool,
+    #[prost(bool, tag = "8")]
+    terminal: bool,
 }
 
 impl PermissionsWire {
@@ -353,6 +366,7 @@ impl PermissionsWire {
             audio: value.audio,
             recording: value.recording,
             camera: value.camera,
+            terminal: value.terminal,
         }
     }
 
@@ -365,6 +379,7 @@ impl PermissionsWire {
             audio: self.audio,
             recording: self.recording,
             camera: self.camera,
+            terminal: self.terminal,
         }
     }
 }
@@ -1867,5 +1882,227 @@ impl WireMessage for VideoCodecUpdateMsg {
             ));
         }
         Ok(msg)
+    }
+}
+
+// ============================== 远程终端 ==============================
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct OpenTerminalWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+    #[prost(uint32, tag = "2")]
+    rows: u32,
+    #[prost(uint32, tag = "3")]
+    cols: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ResizeTerminalWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+    #[prost(uint32, tag = "2")]
+    rows: u32,
+    #[prost(uint32, tag = "3")]
+    cols: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TerminalDataWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    data: Vec<u8>,
+    #[prost(bool, tag = "3")]
+    compressed: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct CloseTerminalWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum TerminalActionUnion {
+    #[prost(message, tag = "1")]
+    Open(OpenTerminalWire),
+    #[prost(message, tag = "2")]
+    Data(TerminalDataWire),
+    #[prost(message, tag = "3")]
+    Resize(ResizeTerminalWire),
+    #[prost(message, tag = "4")]
+    Close(CloseTerminalWire),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TerminalActionWire {
+    #[prost(oneof = "TerminalActionUnion", tags = "1, 2, 3, 4")]
+    union: Option<TerminalActionUnion>,
+}
+
+impl WireMessage for TerminalActionMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        let union = match self {
+            Self::Open(open) => TerminalActionUnion::Open(OpenTerminalWire {
+                terminal_id: open.terminal_id,
+                rows: open.rows,
+                cols: open.cols,
+            }),
+            Self::Data(data) => TerminalActionUnion::Data(TerminalDataWire {
+                terminal_id: data.terminal_id,
+                data: data.data.clone(),
+                compressed: data.compressed,
+            }),
+            Self::Resize(resize) => TerminalActionUnion::Resize(ResizeTerminalWire {
+                terminal_id: resize.terminal_id,
+                rows: resize.rows,
+                cols: resize.cols,
+            }),
+            Self::Close(close) => TerminalActionUnion::Close(CloseTerminalWire {
+                terminal_id: close.terminal_id,
+            }),
+        };
+        encode_proto(&TerminalActionWire { union: Some(union) })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire: TerminalActionWire = decode_proto(bytes)?;
+        match wire.union {
+            Some(TerminalActionUnion::Open(open)) => Ok(Self::Open(OpenTerminal {
+                terminal_id: open.terminal_id,
+                rows: open.rows,
+                cols: open.cols,
+            })),
+            Some(TerminalActionUnion::Data(data)) => Ok(Self::Data(TerminalData {
+                terminal_id: data.terminal_id,
+                data: data.data,
+                compressed: data.compressed,
+            })),
+            Some(TerminalActionUnion::Resize(resize)) => Ok(Self::Resize(ResizeTerminal {
+                terminal_id: resize.terminal_id,
+                rows: resize.rows,
+                cols: resize.cols,
+            })),
+            Some(TerminalActionUnion::Close(close)) => Ok(Self::Close(CloseTerminal {
+                terminal_id: close.terminal_id,
+            })),
+            None => Err(ProtocolError::Protobuf(
+                "TerminalAction 缺少 union 字段".to_string(),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TerminalOpenedWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+    #[prost(bool, tag = "2")]
+    success: bool,
+    #[prost(string, tag = "3")]
+    message: String,
+    #[prost(uint32, tag = "4")]
+    pid: u32,
+    #[prost(string, tag = "5")]
+    service_id: String,
+    #[prost(int32, repeated, tag = "6")]
+    persistent_sessions: Vec<i32>,
+    #[prost(bool, tag = "7")]
+    replay_terminal_output: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TerminalClosedWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+    #[prost(int32, tag = "2")]
+    exit_code: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TerminalErrorWire {
+    #[prost(int32, tag = "1")]
+    terminal_id: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+enum TerminalResponseUnion {
+    #[prost(message, tag = "1")]
+    Opened(TerminalOpenedWire),
+    #[prost(message, tag = "2")]
+    Data(TerminalDataWire),
+    #[prost(message, tag = "3")]
+    Closed(TerminalClosedWire),
+    #[prost(message, tag = "4")]
+    Error(TerminalErrorWire),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TerminalResponseWire {
+    #[prost(oneof = "TerminalResponseUnion", tags = "1, 2, 3, 4")]
+    union: Option<TerminalResponseUnion>,
+}
+
+impl WireMessage for TerminalResponseMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        let union = match self {
+            Self::Opened(opened) => TerminalResponseUnion::Opened(TerminalOpenedWire {
+                terminal_id: opened.terminal_id,
+                success: opened.success,
+                message: opened.message.clone(),
+                pid: opened.pid,
+                service_id: opened.service_id.clone(),
+                persistent_sessions: opened.persistent_sessions.clone(),
+                replay_terminal_output: opened.replay_terminal_output,
+            }),
+            Self::Data(data) => TerminalResponseUnion::Data(TerminalDataWire {
+                terminal_id: data.terminal_id,
+                data: data.data.clone(),
+                compressed: data.compressed,
+            }),
+            Self::Closed(closed) => TerminalResponseUnion::Closed(TerminalClosedWire {
+                terminal_id: closed.terminal_id,
+                exit_code: closed.exit_code,
+            }),
+            Self::Error(error) => TerminalResponseUnion::Error(TerminalErrorWire {
+                terminal_id: error.terminal_id,
+                message: error.message.clone(),
+            }),
+        };
+        encode_proto(&TerminalResponseWire { union: Some(union) })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire: TerminalResponseWire = decode_proto(bytes)?;
+        match wire.union {
+            Some(TerminalResponseUnion::Opened(opened)) => Ok(Self::Opened(TerminalOpened {
+                terminal_id: opened.terminal_id,
+                success: opened.success,
+                message: opened.message,
+                pid: opened.pid,
+                service_id: opened.service_id,
+                persistent_sessions: opened.persistent_sessions,
+                replay_terminal_output: opened.replay_terminal_output,
+            })),
+            Some(TerminalResponseUnion::Data(data)) => Ok(Self::Data(TerminalData {
+                terminal_id: data.terminal_id,
+                data: data.data,
+                compressed: data.compressed,
+            })),
+            Some(TerminalResponseUnion::Closed(closed)) => Ok(Self::Closed(TerminalClosed {
+                terminal_id: closed.terminal_id,
+                exit_code: closed.exit_code,
+            })),
+            Some(TerminalResponseUnion::Error(error)) => Ok(Self::Error(TerminalError {
+                terminal_id: error.terminal_id,
+                message: error.message,
+            })),
+            None => Err(ProtocolError::Protobuf(
+                "TerminalResponse 缺少 union 字段".to_string(),
+            )),
+        }
     }
 }

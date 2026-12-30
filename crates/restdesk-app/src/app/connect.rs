@@ -234,6 +234,17 @@ impl RustDeskLocalApp {
         let encryption = dialog.encryption;
         let view_camera = dialog.view_camera;
         let file_transfer = dialog.file_transfer;
+        let terminal = dialog.terminal;
+        // 已经与该地址建立过持久终端时，重连自动携带上次的终端服务编号以恢复原 shell
+        let terminal_service_id = if terminal {
+            self.cfg
+                .terminal_services
+                .get(&addr.to_string())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let client_device_id = self.cfg.device_id.clone();
         let now = Self::now_secs();
         let trust_tokens = self
@@ -268,9 +279,13 @@ impl RustDeskLocalApp {
                     restdesk_protocol::ConnType::ViewCamera
                 } else if file_transfer {
                     restdesk_protocol::ConnType::FileTransfer
+                } else if terminal {
+                    restdesk_protocol::ConnType::Terminal
                 } else {
                     restdesk_protocol::ConnType::Desktop
                 };
+                opts.terminal_service_id = terminal_service_id;
+                opts.terminal_persistent = true;
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -302,6 +317,7 @@ impl RustDeskLocalApp {
             encryption: self.cfg.encryption_mode,
             view_camera: false,
             file_transfer: false,
+            terminal: false,
             error: None,
             busy: false,
         });
@@ -376,6 +392,7 @@ impl RustDeskLocalApp {
                     .on_hover_text("连接后仅查看被控端摄像头画面，不进入桌面控制");
                 if cam.changed() && dialog.view_camera {
                     dialog.file_transfer = false;
+                    dialog.terminal = false;
                 }
                 let ft = ui.add_enabled(
                     !dialog.busy,
@@ -383,6 +400,15 @@ impl RustDeskLocalApp {
                 );
                 if ft.changed() && dialog.file_transfer {
                     dialog.view_camera = false;
+                    dialog.terminal = false;
+                }
+                let term = ui.add_enabled(
+                    !dialog.busy,
+                    egui::Checkbox::new(&mut dialog.terminal, "远程终端"),
+                );
+                if term.changed() && dialog.terminal {
+                    dialog.view_camera = false;
+                    dialog.file_transfer = false;
                 }
             });
 
