@@ -1,4 +1,5 @@
 use super::*;
+use restdesk_protocol::TerminalOpened;
 use std::num::NonZeroU16;
 
 /// vt100 0.18 的尺寸参数要求非零，统一做下限保护。
@@ -6,44 +7,53 @@ fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v.max(1)).unwrap()
 }
 
-/// 远程终端界面状态：本地 vt100 屏幕缓存 + 当前会话中的终端编号。
-pub(super) struct TerminalUi {
-    parser: vt100::Parser,
-    /// 被控端分配的终端编号（打开成功后才有值）
-    pub active_id: Option<i32>,
-    /// 底部状态提示
-    pub status: String,
-    /// 错误提示（红色显示）
-    pub error: Option<String>,
+/// 一个本地终端标签页：对应被控端持久服务中的一个终端编号。
+pub(super) struct TerminalTab {
+    /// 被控端分配的终端编号（打开成功或恢复会话时已知）
+    pub id: Option<i32>,
+    /// 请求打开时携带的编号（0 表示由被控端分配）
+    pub requested_id: i32,
+    /// 是否正在等待服务端打开响应
+    pub opening: bool,
+    /// 本地 vt100 屏幕缓存
+    pub parser: vt100::Parser,
     /// 当前屏幕尺寸（行、列）
     pub rows: u16,
     pub cols: u16,
+    /// 标签状态提示
+    pub status: String,
+    /// 标签错误提示（红色显示）
+    pub error: Option<String>,
+    /// 终端打开前用户输入暂存，打开成功后按顺序发送（参照 RustDesk 输入缓冲）
+    pub pending_input: Vec<u8>,
+    /// 本地稳定的标签标识，用于 egui 控件与输入焦点隔离
+    pub local_key: u64,
 }
 
-impl TerminalUi {
-    pub fn new() -> Self {
+impl TerminalTab {
+    fn new(id: Option<i32>, requested_id: i32, local_key: u64, status: String) -> Self {
         let rows = 24;
         let cols = 80;
         Self {
+            id,
+            requested_id,
+            opening: true,
             parser: vt100::Parser::new(nz(rows), nz(cols), 0),
-            active_id: None,
-            status: "正在打开远程终端…".to_string(),
-            error: None,
             rows,
             cols,
+            status,
+            error: None,
+            pending_input: Vec::new(),
+            local_key,
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.active_id.is_some()
+        self.id.is_some() && !self.opening
     }
 
     pub fn feed(&mut self, data: &[u8]) {
         self.parser.process(data);
-    }
-
-    pub fn reset_screen(&mut self) {
-        self.parser = vt100::Parser::new(nz(self.rows), nz(self.cols), 0);
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -53,6 +63,249 @@ impl TerminalUi {
         self.rows = rows;
         self.cols = cols;
         self.parser.screen_mut().set_size(nz(rows), nz(cols));
+    }
+}
+
+/// 打开响应处理结果：新绑定的终端编号、需要发送的暂存输入与需要恢复的会话编号。
+pub(super) struct OpenOutcome {
+    pub terminal_id: Option<i32>,
+    pub pending_input: Vec<u8>,
+    pub restore_ids: Vec<i32>,
+}
+
+/// 远程终端界面状态：多个终端标签页 + 当前活动标签（参照 RustDesk 终端多标签）。
+pub(super) struct TerminalUi {
+    pub tabs: Vec<TerminalTab>,
+    pub active: usize,
+    /// 无活动标签时的全局状态提示（全部终端退出或权限被收回）
+    pub notice: String,
+    /// 全局错误提示（无活动标签时显示）
+    pub error: Option<String>,
+    next_local: u64,
+}
+
+impl TerminalUi {
+    pub fn new() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            notice: "尚未打开远程终端".to_string(),
+            error: None,
+            next_local: 1,
+        }
+    }
+
+    fn allocate_local_key(&mut self) -> u64 {
+        let key = self.next_local;
+        self.next_local = self.next_local.wrapping_add(1).max(1);
+        key
+    }
+
+    /// 新建本地终端标签页并激活，返回初始尺寸。
+    pub fn open_new_tab(&mut self) -> (u16, u16) {
+        let key = self.allocate_local_key();
+        let tab = TerminalTab::new(None, 0, key, "正在打开远程终端…".to_string());
+        let dims = (tab.rows, tab.cols);
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.notice.clear();
+        self.error = None;
+        dims
+    }
+
+    fn add_restore_tab(&mut self, id: i32) {
+        let key = self.allocate_local_key();
+        let tab = TerminalTab::new(Some(id), id, key, format!("正在恢复终端 #{id}…"));
+        self.tabs.push(tab);
+    }
+
+    pub fn has_tab_id(&self, id: i32) -> bool {
+        self.tabs.iter().any(|tab| tab.id == Some(id))
+    }
+
+    pub fn find_tab_index(&self, id: i32) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == Some(id))
+    }
+
+    pub fn set_active(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&TerminalTab> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    pub fn remove_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if self.active > index {
+            self.active -= 1;
+        }
+    }
+
+    pub fn tab_label(&self, index: usize) -> String {
+        match self.tabs.get(index).and_then(|tab| tab.id) {
+            Some(id) => format!("终端 #{id}"),
+            None => format!("终端 {}", index + 1),
+        }
+    }
+
+    /// 处理服务端 TerminalOpened：绑定新建/恢复标签，并将对端返回的其他持久会话加入恢复列表。
+    pub fn on_opened(&mut self, opened: &TerminalOpened) -> OpenOutcome {
+        if !opened.success {
+            let message = if opened.message.is_empty() {
+                "打开远程终端失败".to_string()
+            } else {
+                opened.message.clone()
+            };
+            self.on_open_error(opened.terminal_id, &message);
+            return OpenOutcome {
+                terminal_id: None,
+                pending_input: Vec::new(),
+                restore_ids: Vec::new(),
+            };
+        }
+
+        let id = opened.terminal_id;
+        let existing = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == Some(id))
+            .or_else(|| {
+                (self.active < self.tabs.len()
+                    && self.tabs[self.active].id.is_none()
+                    && self.tabs[self.active].opening)
+                    .then_some(self.active)
+            })
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|tab| tab.id.is_none() && tab.opening)
+            });
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                let key = self.allocate_local_key();
+                let tab = TerminalTab::new(Some(id), id, key, String::new());
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            }
+        };
+        let pending_input = {
+            let tab = &mut self.tabs[index];
+            tab.id = Some(id);
+            tab.opening = false;
+            tab.error = None;
+            tab.status = if opened.message.is_empty() || opened.message == "Terminal opened" {
+                format!("终端已打开（PID {}）", opened.pid)
+            } else {
+                format!("{}（PID {}）", opened.message, opened.pid)
+            };
+            std::mem::take(&mut tab.pending_input)
+        };
+        self.notice.clear();
+        self.error = None;
+
+        let mut restore_ids = Vec::new();
+        for restore_id in &opened.persistent_sessions {
+            if *restore_id <= 0 || *restore_id == id || self.has_tab_id(*restore_id) {
+                continue;
+            }
+            self.add_restore_tab(*restore_id);
+            restore_ids.push(*restore_id);
+        }
+        OpenOutcome {
+            terminal_id: Some(id),
+            pending_input,
+            restore_ids,
+        }
+    }
+
+    /// 处理打开或操作错误：优先定位对应编号的标签，其次定位正在打开的标签。
+    pub fn on_open_error(&mut self, terminal_id: i32, message: &str) {
+        let index = if terminal_id > 0 {
+            self.find_tab_index(terminal_id).or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|tab| tab.id.is_none() && tab.requested_id == terminal_id)
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            (self.active < self.tabs.len()
+                && self.tabs[self.active].id.is_none()
+                && self.tabs[self.active].opening)
+                .then_some(self.active)
+        })
+        .or_else(|| {
+            self.tabs
+                .iter()
+                .position(|tab| tab.id.is_none() && tab.opening)
+        });
+        if let Some(index) = index {
+            let tab = &mut self.tabs[index];
+            tab.opening = false;
+            tab.error = Some(message.to_string());
+            tab.status = "终端打开失败，可关闭标签后重试".to_string();
+        } else {
+            self.error = Some(message.to_string());
+        }
+    }
+
+    /// 把输出写入对应终端标签；若标签尚未创建（例如恢复列表缺失）则自动补建。
+    pub fn on_data(&mut self, terminal_id: i32, data: &[u8]) {
+        if let Some(index) = self.find_tab_index(terminal_id) {
+            self.tabs[index].feed(data);
+            return;
+        }
+        let key = self.allocate_local_key();
+        let mut tab = TerminalTab::new(Some(terminal_id), terminal_id, key, String::new());
+        tab.opening = false;
+        tab.feed(data);
+        self.tabs.push(tab);
+        if self.tabs.len() == 1 {
+            self.active = 0;
+        }
+    }
+
+    /// 终端进程退出：参照 RustDesk 自动关闭对应标签。
+    pub fn on_closed(&mut self, terminal_id: i32, exit_code: i32) -> bool {
+        let Some(index) = self.find_tab_index(terminal_id) else {
+            return false;
+        };
+        self.remove_tab(index);
+        if self.tabs.is_empty() {
+            self.notice = format!("终端已退出（退出码 {exit_code}）");
+            self.error = None;
+        }
+        true
+    }
+
+    /// 被控端收回终端权限时清空所有标签。
+    pub fn revoke_permission(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+        self.notice = "被控端已关闭远程终端权限".to_string();
+        self.error = Some("被控端已关闭远程终端权限".to_string());
+    }
+
+    pub fn take_pending_input(&mut self, terminal_id: i32) -> Vec<u8> {
+        self.find_tab_index(terminal_id)
+            .map(|index| std::mem::take(&mut self.tabs[index].pending_input))
+            .unwrap_or_default()
     }
 }
 
@@ -182,12 +435,59 @@ fn terminal_color(color: vt100::Color, default: Color32) -> Color32 {
     }
 }
 
+/// 关闭终端标签时是否需要保留远端会话等待重连恢复（参照 RustDesk 终端标签关闭规则）：
+/// 仅持久模式、当前为最后一个标签且已关联远端终端编号时保留，其余情况发送 Close 销毁。
+pub(super) fn should_keep_session_on_tab_close(
+    persistent: bool,
+    tab_count: usize,
+    has_remote_id: bool,
+) -> bool {
+    persistent && tab_count <= 1 && has_remote_id
+}
+
 impl SessionView {
-    /// 绘制远程终端界面（工具条 + vt100 屏幕），返回用户操作。
+    /// 打开一个新的远程终端标签页并发送打开请求。
+    pub(super) fn open_terminal_tab(&mut self) {
+        let (rows, cols) = self.terminal_ui.open_new_tab();
+        if let Err(e) = self.session.send_terminal_open(0, rows as u32, cols as u32) {
+            self.terminal_ui
+                .on_open_error(0, &format!("打开远程终端失败：{e}"));
+        }
+    }
+
+    /// 关闭终端标签页：沿用 RustDesk 持久模式规则，关闭最后一个标签时不向被控端发送 Close，
+    /// 而是保留会话等待断线重连恢复；关闭非最后一个标签时立即销毁对应远端终端。
+    pub(super) fn close_terminal_tab(&mut self, index: usize) {
+        let Some(tab) = self.terminal_ui.tabs.get(index) else {
+            return;
+        };
+        let id = tab.id;
+        let keep_for_reconnect = should_keep_session_on_tab_close(
+            self.terminal_persistent,
+            self.terminal_ui.tabs.len(),
+            id.is_some(),
+        );
+        if !keep_for_reconnect {
+            if let Some(id) = id {
+                if let Err(e) = self.session.send_terminal_close(id) {
+                    log::warn!("关闭远程终端 #{id} 失败: {e}");
+                }
+            }
+        }
+        self.terminal_ui.remove_tab(index);
+        if keep_for_reconnect {
+            self.terminal_ui.notice = "终端会话已保留，断线重连后可恢复".to_string();
+        } else if self.terminal_ui.tabs.is_empty() {
+            self.terminal_ui.notice = "终端已关闭".to_string();
+        }
+    }
+
+    /// 绘制远程终端界面（工具条 + 标签页 + vt100 屏幕），返回用户操作。
     pub(super) fn show_terminal(&mut self, ui: &mut egui::Ui) -> SessionAction {
         let mut action = SessionAction::None;
-        let mut toggle_open = false;
-        let mut toggle_close = false;
+        let mut select_tab: Option<usize> = None;
+        let mut close_tab: Option<usize> = None;
+        let mut new_tab = false;
 
         egui::Panel::top("restdesk-terminal-toolbar")
             .frame(
@@ -213,44 +513,45 @@ impl SessionView {
                     };
                     ui.label(RichText::new(enc_text).small());
                     ui.separator();
-                    if let Some(active_id) = self.terminal_ui.active_id {
-                        ui.label(theme::muted(format!("终端 #{active_id}")));
-                        if ui.button("关闭终端").clicked() {
-                            toggle_close = true;
+                    let tabs: Vec<(usize, String, bool)> = self
+                        .terminal_ui
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            (
+                                i,
+                                self.terminal_ui.tab_label(i),
+                                i == self.terminal_ui.active,
+                            )
+                        })
+                        .collect();
+                    for (index, label, selected) in tabs {
+                        if ui.selectable_label(selected, label).clicked() {
+                            select_tab = Some(index);
                         }
-                    } else if ui.button("重新打开终端").clicked() {
-                        toggle_open = true;
+                        if ui.small_button("×").on_hover_text("关闭终端标签").clicked() {
+                            close_tab = Some(index);
+                        }
                     }
+                    if ui.button("+ 新建终端").clicked() {
+                        new_tab = true;
+                    }
+                    ui.separator();
                     if ui.button("断开会话").clicked() {
                         action = SessionAction::Disconnect;
                     }
                 });
             });
 
-        if toggle_close {
-            if let Some(active_id) = self.terminal_ui.active_id {
-                match self.session.send_terminal_close(active_id) {
-                    Ok(()) => {
-                        self.terminal_ui.active_id = None;
-                        self.terminal_ui.status = "终端已关闭，可点击“重新打开终端”".to_string();
-                    }
-                    Err(e) => {
-                        self.terminal_ui.error = Some(format!("关闭终端失败：{e}"));
-                    }
-                }
-            }
+        if let Some(index) = select_tab {
+            self.terminal_ui.set_active(index);
         }
-        if toggle_open {
-            self.terminal_ui.reset_screen();
-            self.terminal_ui.error = None;
-            self.terminal_ui.status = "正在打开远程终端…".to_string();
-            if let Err(e) = self.session.send_terminal_open(
-                0,
-                self.terminal_ui.rows as u32,
-                self.terminal_ui.cols as u32,
-            ) {
-                self.terminal_ui.error = Some(format!("打开终端失败：{e}"));
-            }
+        if let Some(index) = close_tab {
+            self.close_terminal_tab(index);
+        }
+        if new_tab {
+            self.open_terminal_tab();
         }
 
         egui::CentralPanel::default()
@@ -260,14 +561,40 @@ impl SessionView {
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
-                if let Some(err) = &self.terminal_ui.error {
-                    ui.label(RichText::new(err).color(colors::DANGER));
-                }
-                if !self.terminal_ui.is_open() {
+                if self.terminal_ui.tabs.is_empty() {
+                    if let Some(err) = &self.terminal_ui.error {
+                        ui.label(RichText::new(err).color(colors::DANGER));
+                    }
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(&self.terminal_ui.status)
+                            RichText::new(&self.terminal_ui.notice)
+                                .color(Color32::from_rgb(0xd8, 0xde, 0xe9))
+                                .size(15.0),
+                        );
+                        ui.add_space(8.0);
+                        if ui.button("新建终端").clicked() {
+                            new_tab = true;
+                        }
+                    });
+                    if new_tab {
+                        self.open_terminal_tab();
+                    }
+                    return;
+                }
+
+                let active = self.terminal_ui.active.min(self.terminal_ui.tabs.len() - 1);
+                self.terminal_ui.active = active;
+                let session = &self.session;
+                let tab = &mut self.terminal_ui.tabs[active];
+                if let Some(err) = &tab.error {
+                    ui.label(RichText::new(err).color(colors::DANGER));
+                }
+                if !tab.is_open() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(&tab.status)
                                 .color(Color32::from_rgb(0xd8, 0xde, 0xe9))
                                 .size(15.0),
                         );
@@ -285,12 +612,11 @@ impl SessionView {
                 let avail = ui.available_size();
                 let rows = ((avail.y / row_h).floor() as i64).clamp(2, 500) as u16;
                 let cols = ((avail.x / col_w).floor() as i64).clamp(10, 1000) as u16;
-                if rows != self.terminal_ui.rows || cols != self.terminal_ui.cols {
-                    self.terminal_ui.resize(rows, cols);
-                    if let Some(active_id) = self.terminal_ui.active_id {
+                if rows != tab.rows || cols != tab.cols {
+                    tab.resize(rows, cols);
+                    if let Some(active_id) = tab.id {
                         if let Err(e) =
-                            self.session
-                                .send_terminal_resize(active_id, rows as u32, cols as u32)
+                            session.send_terminal_resize(active_id, rows as u32, cols as u32)
                         {
                             log::warn!("发送终端尺寸变更失败: {e}");
                         }
@@ -299,7 +625,11 @@ impl SessionView {
 
                 let size = egui::vec2(cols as f32 * col_w, rows as f32 * row_h);
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                let input_id = ui.make_persistent_id(("restdesk-terminal-input", self.instance_id));
+                let input_id = ui.make_persistent_id((
+                    "restdesk-terminal-input",
+                    self.instance_id,
+                    tab.local_key,
+                ));
                 let response = ui.interact(rect, input_id, egui::Sense::click());
                 if response.clicked() {
                     response.request_focus();
@@ -307,7 +637,7 @@ impl SessionView {
                 let focused = response.has_focus();
 
                 if focused {
-                    let app_cursor = self.terminal_ui.parser.screen().application_cursor();
+                    let app_cursor = tab.parser.screen().application_cursor();
                     let mut input = Vec::new();
                     ui.ctx().input(|i| {
                         for ev in &i.events {
@@ -337,10 +667,12 @@ impl SessionView {
                         }
                     });
                     if !input.is_empty() {
-                        if let Some(active_id) = self.terminal_ui.active_id {
-                            if let Err(e) = self.session.send_terminal_data(active_id, &input) {
-                                self.terminal_ui.error = Some(format!("发送终端输入失败：{e}"));
+                        if let Some(active_id) = tab.id {
+                            if let Err(e) = session.send_terminal_data(active_id, &input) {
+                                tab.error = Some(format!("发送终端输入失败：{e}"));
                             }
+                        } else {
+                            tab.pending_input.extend_from_slice(&input);
                         }
                     }
                 }
@@ -349,7 +681,7 @@ impl SessionView {
                 paint_terminal_screen(
                     &painter,
                     rect,
-                    self.terminal_ui.parser.screen(),
+                    tab.parser.screen(),
                     col_w,
                     row_h,
                     font_size,
@@ -511,6 +843,18 @@ mod tests {
     use super::*;
     use egui::{Key, Modifiers};
 
+    fn opened(id: i32, sessions: Vec<i32>) -> TerminalOpened {
+        TerminalOpened {
+            terminal_id: id,
+            success: true,
+            message: "Terminal opened".to_string(),
+            pid: 1000 + id as u32,
+            service_id: "ts_test".to_string(),
+            persistent_sessions: sessions,
+            replay_terminal_output: false,
+        }
+    }
+
     #[test]
     fn 终端按键映射常见控制序列() {
         assert_eq!(
@@ -542,13 +886,101 @@ mod tests {
     }
 
     #[test]
-    fn 终端状态应用尺寸与屏幕输出() {
-        let mut state = TerminalUi::new();
-        state.resize(30, 100);
-        assert_eq!(state.rows, 30);
-        assert_eq!(state.cols, 100);
-        state.feed(b"hello terminal\r\n");
-        let contents = state.parser.screen().contents();
+    fn 终端标签应用尺寸与屏幕输出() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        let outcome = ui.on_opened(&opened(1, Vec::new()));
+        assert_eq!(outcome.terminal_id, Some(1));
+        let tab = ui.active_tab_mut().unwrap();
+        tab.resize(30, 100);
+        assert_eq!(tab.rows, 30);
+        assert_eq!(tab.cols, 100);
+        tab.feed(b"hello terminal\r\n");
+        let contents = tab.parser.screen().contents();
         assert!(contents.contains("hello terminal"));
+    }
+
+    #[test]
+    fn 终端多标签新建切换与关闭() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        ui.on_opened(&opened(1, Vec::new()));
+        ui.open_new_tab();
+        ui.on_opened(&opened(2, Vec::new()));
+        assert_eq!(ui.tabs.len(), 2);
+        assert_eq!(ui.tabs[0].id, Some(1));
+        assert_eq!(ui.tabs[1].id, Some(2));
+        assert_eq!(ui.active, 1);
+        ui.set_active(0);
+        assert_eq!(ui.active_tab().unwrap().id, Some(1));
+        // 关闭非活动标签后当前活动标签仍指向原终端
+        ui.remove_tab(1);
+        assert_eq!(ui.active, 0);
+        assert_eq!(ui.active_tab().unwrap().id, Some(1));
+        // 关闭最后一个标签后回到空状态
+        ui.set_active(0);
+        ui.remove_tab(0);
+        assert!(ui.tabs.is_empty());
+    }
+
+    #[test]
+    fn 终端持久会话打开响应自动补建恢复标签() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        let outcome = ui.on_opened(&opened(1, vec![2, 3]));
+        assert_eq!(outcome.terminal_id, Some(1));
+        assert_eq!(outcome.restore_ids, vec![2, 3]);
+        assert_eq!(ui.tabs.len(), 3);
+        assert!(ui.has_tab_id(2) && ui.has_tab_id(3));
+        // 恢复标签尚未收到 Opened 时保持 opening，不重复创建
+        let outcome = ui.on_opened(&opened(1, vec![2, 3]));
+        assert!(outcome.restore_ids.is_empty());
+        assert_eq!(ui.tabs.len(), 3);
+        let outcome = ui.on_opened(&opened(2, Vec::new()));
+        assert_eq!(outcome.terminal_id, Some(2));
+        assert!(!ui.tabs[ui.find_tab_index(2).unwrap()].opening);
+    }
+
+    #[test]
+    fn 终端输入在打开完成前暂存并在打开后取出() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        ui.active_tab_mut()
+            .unwrap()
+            .pending_input
+            .extend_from_slice(b"ls\r");
+        let outcome = ui.on_opened(&opened(7, Vec::new()));
+        assert_eq!(outcome.pending_input, b"ls\r");
+        assert!(ui.take_pending_input(7).is_empty());
+    }
+
+    #[test]
+    fn 终端标签关闭时仅在持久模式且最后一个标签保留远端会话() {
+        assert!(should_keep_session_on_tab_close(true, 1, true));
+        assert!(!should_keep_session_on_tab_close(true, 2, true));
+        assert!(!should_keep_session_on_tab_close(false, 1, true));
+        assert!(!should_keep_session_on_tab_close(true, 1, false));
+    }
+
+    #[test]
+    fn 终端输出与退出按编号定位标签() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        ui.on_opened(&opened(1, Vec::new()));
+        ui.open_new_tab();
+        ui.on_opened(&opened(2, Vec::new()));
+        ui.on_data(1, b"first-tab-output\r\n");
+        let idx1 = ui.find_tab_index(1).unwrap();
+        assert!(
+            ui.tabs[idx1]
+                .parser
+                .screen()
+                .contents()
+                .contains("first-tab-output")
+        );
+        assert!(ui.on_closed(2, 0));
+        assert_eq!(ui.find_tab_index(2), None);
+        assert_eq!(ui.tabs.len(), 1);
+        assert!(!ui.on_closed(99, 1));
     }
 }

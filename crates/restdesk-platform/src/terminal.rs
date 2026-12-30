@@ -1390,4 +1390,41 @@ mod tests {
         assert!(String::from_utf8_lossy(&after).contains(marker2));
         manager.shutdown_all();
     }
+
+    #[test]
+    fn 持久终端重连返回多个会话列表并可逐个恢复() {
+        let mut manager = TerminalManager::new("ts_multi_test");
+        manager.set_persistent(true);
+        let open = |manager: &mut TerminalManager, id: i32| match manager.handle_action(
+            TerminalActionMsg::Open(OpenTerminal {
+                terminal_id: id,
+                rows: 24,
+                cols: 80,
+            }),
+        ) {
+            Some(TerminalResponseMsg::Opened(o)) => o,
+            other => panic!("预期 Opened，实际: {other:?}"),
+        };
+        let first = open(&mut manager, 0);
+        assert!(first.success);
+        let second = open(&mut manager, 0);
+        assert!(second.success);
+        assert_ne!(first.terminal_id, second.terminal_id);
+        assert_eq!(manager.session_count(), 2);
+
+        // 断线重连首次 open(0) 恢复一个终端并通过 persistent_sessions 告知其余会话编号
+        manager.mark_needs_session_sync();
+        let reopened = open(&mut manager, 0);
+        assert_eq!(reopened.terminal_id, first.terminal_id);
+        assert_eq!(reopened.persistent_sessions, vec![second.terminal_id]);
+
+        // 客户端按列表逐个发送原编号打开，恢复同一 shell 且不再返回额外列表
+        let restored = open(&mut manager, second.terminal_id);
+        assert!(restored.success);
+        assert_eq!(restored.terminal_id, second.terminal_id);
+        assert_eq!(restored.pid, second.pid);
+        assert!(restored.persistent_sessions.is_empty());
+        assert_eq!(manager.session_count(), 2);
+        manager.shutdown_all();
+    }
 }

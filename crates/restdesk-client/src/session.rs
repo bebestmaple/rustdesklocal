@@ -817,6 +817,8 @@ pub struct ClientSession {
     video_codec_runtime: Arc<Mutex<VideoCodecRuntime>>,
     /// 远程终端持久服务编号（由被控端 TerminalOpened 下发，重连时复用）
     terminal_service_id: Arc<RwLock<String>>,
+    /// 本次终端会话是否在断线后保留（对应 RustDesk terminal_persistent）
+    terminal_persistent: bool,
     /// 本次会话连接的目标地址（用于桌面端按地址保存终端持久服务编号）
     remote_addr: String,
 }
@@ -1100,6 +1102,7 @@ impl ClientSession {
             host_identity_pub: challenge.host_identity_pub.clone(),
             video_codec_runtime,
             terminal_service_id,
+            terminal_persistent: options.terminal_persistent,
             remote_addr,
         })
     }
@@ -1115,6 +1118,11 @@ impl ClientSession {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// 本次远程终端会话断线后是否保留。
+    pub fn terminal_persistent(&self) -> bool {
+        self.terminal_persistent
     }
 
     /// 本次会话当前实际生效的视频编码格式。

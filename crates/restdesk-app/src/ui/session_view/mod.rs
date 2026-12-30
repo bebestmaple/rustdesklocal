@@ -913,7 +913,9 @@ pub struct SessionView {
     file_transfer: bool,
     /// 是否为远程终端会话（参照 RustDesk Terminal）
     terminal: bool,
-    /// 远程终端屏幕与状态
+    /// 远程终端是否断线后保留（对应 RustDesk terminal_persistent）
+    terminal_persistent: bool,
+    /// 远程终端多个标签页与当前活动终端状态
     terminal_ui: terminal::TerminalUi,
     /// 本会话录像保存目录（来自设置页 `video-save-directory` 配置，空值回退默认目录）
     recording_dir: PathBuf,
@@ -935,6 +937,7 @@ impl SessionView {
         let view_camera = session.is_view_camera();
         let file_transfer = session.is_file_transfer();
         let terminal = session.is_terminal();
+        let terminal_persistent = session.terminal_persistent();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
         let mut displays = info.displays.clone();
@@ -1061,6 +1064,7 @@ impl SessionView {
             view_camera,
             file_transfer,
             terminal,
+            terminal_persistent,
             terminal_ui: terminal::TerminalUi::new(),
             recording_dir,
         };
@@ -1068,11 +1072,7 @@ impl SessionView {
             view.open_file_manager();
         }
         if terminal {
-            let rows = view.terminal_ui.rows as u32;
-            let cols = view.terminal_ui.cols as u32;
-            if let Err(e) = view.session.send_terminal_open(0, rows, cols) {
-                view.terminal_ui.error = Some(format!("打开远程终端失败：{e}"));
-            }
+            view.open_terminal_tab();
         }
         view
     }
@@ -1529,10 +1529,8 @@ impl SessionView {
                     self.audio_allowed =
                         !self.view_camera && !self.file_transfer && !self.terminal && perms.audio;
                     if self.terminal && !perms.terminal {
-                        // 被控端收回终端权限：清空活动终端并展示提示，用户可稍后重新打开
-                        self.terminal_ui.active_id = None;
-                        self.terminal_ui.status = "被控端已关闭远程终端权限".to_string();
-                        self.terminal_ui.error = Some("被控端已关闭远程终端权限".to_string());
+                        // 被控端收回终端权限：清空全部终端标签并展示提示
+                        self.terminal_ui.revoke_permission();
                     }
                     if !self.audio_allowed {
                         self.audio_enabled = false;
@@ -1636,47 +1634,52 @@ impl SessionView {
                 Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
                 Ok(ClientEvent::Terminal(resp)) => match resp {
                     TerminalResponseMsg::Opened(o) => {
+                        let outcome = self.terminal_ui.on_opened(&o);
                         if o.success {
-                            self.terminal_ui.active_id = Some(o.terminal_id);
-                            self.terminal_ui.error = None;
-                            self.terminal_ui.status = format!("终端已打开（PID {}）", o.pid);
-                        } else {
-                            self.terminal_ui.active_id = None;
-                            self.terminal_ui.error = Some(if o.message.is_empty() {
-                                "打开远程终端失败".to_string()
-                            } else {
-                                o.message
-                            });
+                            if let Some(id) = outcome.terminal_id {
+                                if !outcome.pending_input.is_empty() {
+                                    if let Err(e) =
+                                        self.session.send_terminal_data(id, &outcome.pending_input)
+                                    {
+                                        self.terminal_ui
+                                            .on_open_error(id, &format!("发送终端输入失败：{e}"));
+                                    }
+                                }
+                            }
+                            for restore_id in outcome.restore_ids {
+                                let (rows, cols) = self
+                                    .terminal_ui
+                                    .tabs
+                                    .iter()
+                                    .find(|tab| tab.id == Some(restore_id))
+                                    .map(|tab| (tab.rows, tab.cols))
+                                    .unwrap_or((24, 80));
+                                if let Err(e) = self.session.send_terminal_open(
+                                    restore_id,
+                                    rows as u32,
+                                    cols as u32,
+                                ) {
+                                    self.terminal_ui.on_open_error(
+                                        restore_id,
+                                        &format!("恢复远程终端失败：{e}"),
+                                    );
+                                }
+                            }
                         }
                     }
                     TerminalResponseMsg::Data(d) => {
-                        if self.terminal_ui.active_id.is_none()
-                            || self.terminal_ui.active_id == Some(d.terminal_id)
-                        {
-                            self.terminal_ui.active_id = Some(d.terminal_id);
-                            self.terminal_ui.feed(&d.data);
-                        }
+                        self.terminal_ui.on_data(d.terminal_id, &d.data);
                     }
                     TerminalResponseMsg::Closed(c) => {
-                        if self.terminal_ui.active_id == Some(c.terminal_id)
-                            || self.terminal_ui.active_id.is_none()
-                        {
-                            self.terminal_ui.active_id = None;
-                            self.terminal_ui.status =
-                                format!("终端已退出（退出码 {}）", c.exit_code);
-                        }
+                        self.terminal_ui.on_closed(c.terminal_id, c.exit_code);
                     }
                     TerminalResponseMsg::Error(e) => {
-                        self.terminal_ui.error = Some(if e.message.is_empty() {
+                        let message = if e.message.is_empty() {
                             "远程终端错误".to_string()
                         } else {
                             e.message
-                        });
-                        if self.terminal_ui.active_id == Some(e.terminal_id)
-                            || self.terminal_ui.active_id.is_none()
-                        {
-                            self.terminal_ui.active_id = None;
-                        }
+                        };
+                        self.terminal_ui.on_open_error(e.terminal_id, &message);
                     }
                 },
                 Ok(ClientEvent::Disconnected(reason)) => {
