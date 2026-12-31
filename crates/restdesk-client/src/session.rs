@@ -41,9 +41,10 @@ use restdesk_protocol::message::{
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal,
     SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg,
     TerminalActionMsg, TerminalData, TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind,
-    VideoCodecPreference, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
-    compress_terminal_data, decode_file_chunk, decode_msg, decode_video_payload,
-    decompress_terminal_data, encode_file_chunk, encode_msg, is_valid_switch_uuid,
+    VideoCodecPreference, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, compress_terminal_data, decode_file_chunk, decode_msg,
+    decode_video_payload, decompress_terminal_data, encode_file_chunk, encode_msg,
+    is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -720,6 +721,14 @@ pub enum ClientEvent {
         state: BlockInputState,
         details: String,
     },
+    /// 被控端对切换虚拟显示器请求的回执（参照 RustDesk ToggleVirtualDisplay 行为）
+    VirtualDisplay {
+        display: i32,
+        on: bool,
+        ok: bool,
+        count: u32,
+        error: String,
+    },
     /// 被控端音频格式（开始或恢复系统声音采集时下发）
     AudioFormat { sample_rate: u32, channels: u16 },
     /// 一帧 Opus 编码的远程音频（10ms）
@@ -837,6 +846,10 @@ pub struct ClientSession {
     remote_addr: String,
     /// 本次独立端口转发会话登录时绑定的目标（`主机:端口`）
     port_forward_target: Option<String>,
+    /// 被控端是否支持虚拟显示器（参照 RustDesk platform_additions.idd_impl）
+    virtual_display_supported: bool,
+    /// 登录时被控端当前活动虚拟显示器数量（对应 amyuni_virtual_displays）
+    virtual_display_initial_count: u32,
 }
 
 impl ClientSession {
@@ -1000,6 +1013,8 @@ impl ClientSession {
         }
         let permissions = Arc::new(RwLock::new(result.permissions));
         let trust_grant = result.trust_grant.clone();
+        let virtual_display_supported = result.virtual_display_supported;
+        let virtual_display_initial_count = result.virtual_display_count;
         if encrypted && !use_encryption {
             return Err(ConnectError::Protocol(
                 "被控端启用了未协商的传输加密".to_string(),
@@ -1135,7 +1150,34 @@ impl ClientSession {
             terminal_persistent: options.terminal_persistent,
             remote_addr,
             port_forward_target,
+            virtual_display_supported,
+            virtual_display_initial_count,
         })
+    }
+
+    /// 被控端是否支持远程切换虚拟显示器（仅 Windows 后台服务模式为真）。
+    pub fn virtual_display_supported(&self) -> bool {
+        self.virtual_display_supported
+    }
+
+    /// 登录时被控端当前活动的虚拟显示器数量。
+    pub fn virtual_display_initial_count(&self) -> u32 {
+        self.virtual_display_initial_count
+    }
+
+    /// 请求被控端切换虚拟显示器（参照 RustDesk ToggleVirtualDisplay）。
+    ///
+    /// `display=-1` 表示拔出全部；Amyuni 方案下 `on=true` 增加一块，`on=false` 移除一块。
+    /// 最终结果以被控端回发的 [`ClientEvent::VirtualDisplay`] 为准。
+    pub fn send_virtual_display(&self, display: i32, on: bool) -> Result<(), String> {
+        let payload = encode_msg(&VirtualDisplayMsg {
+            display,
+            on,
+            ..Default::default()
+        })
+        .map_err(|e| format!("编码虚拟显示器请求失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::VirtualDisplay, &payload)
+            .map_err(|e| format!("发送虚拟显示器请求失败：{e}"))
     }
 
     /// 本次会话连接的目标地址（`IP:端口` 字符串）。
@@ -2757,6 +2799,30 @@ fn reader_loop(
                                 .send(ClientEvent::BlockInputState {
                                     state: msg.block_input_state,
                                     details: msg.details,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    FrameKind::VirtualDisplay => {
+                        if let Ok(msg) = decode_msg::<VirtualDisplayMsg>(&payload) {
+                            log::info!(
+                                "被控端虚拟显示器回执：display={} on={} ok={} count={} error={}",
+                                msg.display,
+                                msg.on,
+                                msg.ok,
+                                msg.count,
+                                msg.error
+                            );
+                            if tx
+                                .send(ClientEvent::VirtualDisplay {
+                                    display: msg.display,
+                                    on: msg.on,
+                                    ok: msg.ok,
+                                    count: msg.count,
+                                    error: msg.error,
                                 })
                                 .is_err()
                             {

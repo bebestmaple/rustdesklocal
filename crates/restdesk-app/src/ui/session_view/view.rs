@@ -98,6 +98,7 @@ impl SessionView {
         let mut toggle_audio = false;
         let mut toggle_voice_call = false;
         let mut toggle_recording = false;
+        let mut virtual_display_action: Option<(i32, bool)> = None;
 
         // ---------- 顶部工具条 ----------
         egui::Panel::top("restdesk-session-toolbar")
@@ -165,6 +166,50 @@ impl SessionView {
                         {
                             individual_changed = Some(individual);
                         }
+                    }
+                    // 参照 RustDesk 显示菜单中的虚拟显示器子菜单：Amyuni 方案为数量加减与“拔出全部”，
+                    // 隐私屏开启时禁用操作
+                    if self.can_manage_virtual_display() {
+                        let count = self.virtual_display_count;
+                        let busy = self.privacy_requested || self.privacy_input_locked;
+                        ui.menu_button(format!("虚拟显示器 ({count})"), |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !busy && count > 0,
+                                        egui::Button::new("−"),
+                                    )
+                                    .on_hover_text("移除一块虚拟显示器")
+                                    .clicked()
+                                {
+                                    virtual_display_action = Some((0, false));
+                                    ui.close();
+                                }
+                                ui.label(count.to_string());
+                                if ui
+                                    .add_enabled(
+                                        !busy && count < 4,
+                                        egui::Button::new("+"),
+                                    )
+                                    .on_hover_text("添加一块虚拟显示器")
+                                    .clicked()
+                                {
+                                    virtual_display_action = Some((0, true));
+                                    ui.close();
+                                }
+                            });
+                            ui.separator();
+                            if ui
+                                .add_enabled(!busy && count > 0, egui::Button::new("拔出全部"))
+                                .on_hover_text("拔出全部虚拟显示器")
+                                .clicked()
+                            {
+                                virtual_display_action = Some((-1, false));
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("虚拟显示器（参照 RustDesk，仅后台服务模式支持）");
                     }
 
                     // 画质预设下拉框
@@ -577,6 +622,9 @@ impl SessionView {
         }
         if let Some(index) = display_changed {
             self.select_display(ui.ctx(), index);
+        }
+        if let Some((display, on)) = virtual_display_action {
+            self.toggle_virtual_display(display, on);
         }
         if let Some((batch, index)) = pull_one {
             self.pull_remote_clipboard_one(batch, index);

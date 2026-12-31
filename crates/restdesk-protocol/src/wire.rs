@@ -19,8 +19,8 @@ use crate::message::{
     PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo,
     SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg,
     TerminalClosed, TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg,
-    TrustGrant, VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, WireMessage,
+    TrustGrant, VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
 };
 
 fn encode_proto<M: prost::Message>(msg: &M) -> Result<Vec<u8>, ProtocolError> {
@@ -521,6 +521,10 @@ struct AuthResultWire {
     host_signature: String,
     #[prost(int32, tag = "8")]
     video_codec: i32,
+    #[prost(bool, tag = "9")]
+    virtual_display_supported: bool,
+    #[prost(uint32, tag = "10")]
+    virtual_display_count: u32,
 }
 
 impl WireMessage for AuthResult {
@@ -534,6 +538,8 @@ impl WireMessage for AuthResult {
             trust_grant: self.trust_grant.as_ref().map(TrustGrant::to_wire),
             host_signature: self.host_signature.clone(),
             video_codec: i32::from(self.video_codec.code()),
+            virtual_display_supported: self.virtual_display_supported,
+            virtual_display_count: self.virtual_display_count,
         })
     }
 
@@ -554,6 +560,8 @@ impl WireMessage for AuthResult {
                 .ok()
                 .and_then(crate::message::VideoCodecKind::from_code_opt)
                 .unwrap_or(crate::message::VideoCodecKind::Jpeg),
+            virtual_display_supported: wire.virtual_display_supported,
+            virtual_display_count: wire.virtual_display_count,
         })
     }
 }
@@ -1823,6 +1831,45 @@ impl WireMessage for BackNotificationMsg {
         Ok(Self {
             block_input_state,
             details: wire.details,
+        })
+    }
+}
+
+/// 线上格式对齐 RustDesk `ToggleVirtualDisplay`：字段 1 为显示器序号，字段 2 为开关；
+/// 字段 3/4/5 为本实现的回执扩展（成功、操作后数量、错误说明）。
+#[derive(Clone, PartialEq, prost::Message)]
+struct VirtualDisplayMsgWire {
+    #[prost(int32, tag = "1")]
+    display: i32,
+    #[prost(bool, tag = "2")]
+    on: bool,
+    #[prost(bool, tag = "3")]
+    ok: bool,
+    #[prost(uint32, tag = "4")]
+    count: u32,
+    #[prost(string, tag = "5")]
+    error: String,
+}
+
+impl WireMessage for VirtualDisplayMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_proto(&VirtualDisplayMsgWire {
+            display: self.display,
+            on: self.on,
+            ok: self.ok,
+            count: self.count,
+            error: self.error.clone(),
+        })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire = decode_proto::<VirtualDisplayMsgWire>(bytes)?;
+        Ok(Self {
+            display: wire.display,
+            on: wire.on,
+            ok: wire.ok,
+            count: wire.count,
+            error: wire.error,
         })
     }
 }

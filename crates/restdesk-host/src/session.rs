@@ -45,9 +45,9 @@ use restdesk_protocol::message::{
     PermissionKind, Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMsg, QualityMsg,
     RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
     SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalError, TerminalResponseMsg,
-    TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
-    WireMessage, decode_file_chunk, decode_msg, encode_file_chunk, encode_msg,
-    encode_video_payload,
+    TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, WireMessage, decode_file_chunk, decode_msg, encode_file_chunk,
+    encode_msg, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -795,13 +795,25 @@ pub fn handle_connection(
     // 记录本次登录回复中实际下发给主控端的权限快照；权限监视线程以此为基线，
     // 避免登录完成到监视线程启动之间发生的权限变更被漏发。
     let sent_permissions = client_info.permissions();
+    // 参照 RustDesk `get_platform_additions`：仅后台服务模式上报虚拟显示器能力与当前数量
+    let virtual_display_supported = !view_camera
+        && !file_transfer
+        && !terminal
+        && !port_forward
+        && backend.supports_virtual_display();
+    let virtual_display_initial_count = if virtual_display_supported {
+        backend.virtual_display_count()
+    } else {
+        0
+    };
     if write_msg(
         &mut conn,
         FrameKind::AuthResult,
         &AuthResult::success_with(info, encrypted, sent_permissions)
             .with_trust_grant(trust_grant)
             .with_host_signature(host_signature)
-            .with_video_codec(negotiated_kind),
+            .with_video_codec(negotiated_kind)
+            .with_virtual_display(virtual_display_supported, virtual_display_initial_count),
     )
     .is_err()
     {
@@ -1321,6 +1333,8 @@ pub fn handle_connection(
     let mut voice_player: Option<AudioPlayer> = None;
     let mut current_index = display_index;
     let mut bye_reason = String::new();
+    // 本会话是否成功切换过虚拟显示器；会话结束时参照 RustDesk `reset_all()` 全部拔出
+    let mut virtual_display_touched = false;
     // 当前会话端口转发多路复用状态（仅独立端口转发连接创建，每条通道使用独立工作线程）
     let port_forward_mux = port_forward_login_target.map(|target| {
         crate::port_forward::PortForwardMux::new(Arc::clone(&writer), Arc::clone(&stop), target)
@@ -1708,6 +1722,70 @@ pub fn handle_connection(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                FrameKind::VirtualDisplay => {
+                    if let Ok(msg) = decode_msg::<VirtualDisplayMsg>(&payload) {
+                        // 参照 RustDesk `toggle_virtual_display`：未授予键鼠权限时拒绝；
+                        // 不支持的平台返回错误说明；失败与成功都回执给主控端。
+                        let result: Result<u32, String> = if view_camera
+                            || file_transfer
+                            || terminal
+                            || port_forward
+                        {
+                            Err("当前会话类型不支持虚拟显示器".to_string())
+                        } else if !permission_enabled(
+                            &permissions_handle,
+                            PermissionKind::KeyboardMouse,
+                        ) {
+                            log::info!(
+                                "键鼠权限未开启，拒绝虚拟显示器请求: display={} on={}",
+                                msg.display,
+                                msg.on
+                            );
+                            Err("对端拒绝（键鼠权限未开启）".to_string())
+                        } else if !backend.supports_virtual_display() {
+                            Err("被控端不支持虚拟显示器（需要 Windows 10 2004 及以上并在后台服务模式下运行）".to_string())
+                        } else {
+                            match backend.toggle_virtual_display(msg.display, msg.on) {
+                                Ok(count) => {
+                                    virtual_display_touched = true;
+                                    log::info!(
+                                        "虚拟显示器操作成功：display={} on={} 当前数量={count}",
+                                        msg.display,
+                                        msg.on
+                                    );
+                                    Ok(count)
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "虚拟显示器操作失败：display={} on={} 错误={e}",
+                                        msg.display,
+                                        msg.on
+                                    );
+                                    Err(e)
+                                }
+                            }
+                        };
+                        let resp = match result {
+                            Ok(count) => VirtualDisplayMsg {
+                                display: msg.display,
+                                on: msg.on,
+                                ok: true,
+                                count,
+                                error: String::new(),
+                            },
+                            Err(error) => VirtualDisplayMsg {
+                                display: msg.display,
+                                on: msg.on,
+                                ok: false,
+                                count: backend.virtual_display_count(),
+                                error,
+                            },
+                        };
+                        if let Ok(bytes) = encode_msg(&resp) {
+                            let _ = write_locked(&writer, FrameKind::VirtualDisplay, &bytes);
                         }
                     }
                 }
@@ -2247,6 +2325,13 @@ pub fn handle_connection(
             Err(e) => log::warn!("会话结束恢复被控端本机用户输入失败: {e}"),
         }
         *lock_mutex(&block_input_active) = false;
+    }
+    // 参照 RustDesk：远程连接全部断开时复位虚拟显示器，避免遗留额外显示器
+    if virtual_display_touched {
+        match backend.reset_virtual_displays() {
+            Ok(()) => log::info!("会话结束，已复位全部虚拟显示器"),
+            Err(e) => log::warn!("会话结束复位虚拟显示器失败: {e}"),
+        }
     }
     stop.store(true, Ordering::Relaxed);
     if let Some(port_forward) = port_forward_mux.as_ref() {

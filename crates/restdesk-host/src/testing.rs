@@ -48,6 +48,16 @@ pub struct TestBackend {
     block_input_calls: Arc<Mutex<Vec<bool>>>,
     /// 测试注入：阻止用户输入失败时的错误文字
     block_input_error: Arc<Mutex<Option<String>>>,
+    /// 测试观测：是否模拟支持虚拟显示器（默认不支持，避免普通会话显示该入口）
+    virtual_display_supported: Arc<AtomicBool>,
+    /// 测试观测：当前活动的虚拟显示器数量
+    virtual_display_count: Arc<AtomicUsize>,
+    /// 测试观测：每次 `toggle_virtual_display` 调用的 (display, on)
+    virtual_display_calls: Arc<Mutex<Vec<(i32, bool)>>>,
+    /// 测试注入：虚拟显示器操作失败时的错误文字
+    virtual_display_error: Arc<Mutex<Option<String>>>,
+    /// 测试观测：会话结束调用 `reset_virtual_displays` 的次数
+    virtual_display_reset_calls: Arc<AtomicUsize>,
 }
 
 impl TestBackend {
@@ -96,7 +106,45 @@ impl TestBackend {
             block_input_active: Arc::new(AtomicBool::new(false)),
             block_input_calls: Arc::new(Mutex::new(Vec::new())),
             block_input_error: Arc::new(Mutex::new(None)),
+            virtual_display_supported: Arc::new(AtomicBool::new(false)),
+            virtual_display_count: Arc::new(AtomicUsize::new(0)),
+            virtual_display_calls: Arc::new(Mutex::new(Vec::new())),
+            virtual_display_error: Arc::new(Mutex::new(None)),
+            virtual_display_reset_calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// 启用模拟虚拟显示器支持并设置初始活动数量（默认 0 块）。
+    pub fn with_virtual_display(mut self, count: usize) -> Self {
+        self.virtual_display_supported = Arc::new(AtomicBool::new(true));
+        self.virtual_display_count = Arc::new(AtomicUsize::new(count));
+        self
+    }
+
+    /// 测试观测：虚拟显示器操作记录 (display, on)。
+    pub fn virtual_display_calls(&self) -> Vec<(i32, bool)> {
+        self.virtual_display_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 测试观测：当前活动虚拟显示器数量。
+    pub fn virtual_display_count_value(&self) -> usize {
+        self.virtual_display_count.load(Ordering::SeqCst)
+    }
+
+    /// 测试观测：会话结束复位虚拟显示器的次数。
+    pub fn virtual_display_reset_calls(&self) -> usize {
+        self.virtual_display_reset_calls.load(Ordering::SeqCst)
+    }
+
+    /// 设置后虚拟显示器操作返回该错误（`None` 恢复正常模拟）。
+    pub fn set_virtual_display_error(&self, error: Option<&str>) {
+        *self
+            .virtual_display_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error.map(str::to_string);
     }
 
     /// 注入初始鼠标光标快照（用于远端光标同步集成测试）。
@@ -582,6 +630,54 @@ impl HostBackend for TestBackend {
             return Err(err);
         }
         self.block_input_active.store(enabled, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn supports_virtual_display(&self) -> bool {
+        self.virtual_display_supported.load(Ordering::SeqCst)
+    }
+
+    fn virtual_display_count(&self) -> u32 {
+        self.virtual_display_count.load(Ordering::SeqCst) as u32
+    }
+
+    fn toggle_virtual_display(&self, display: i32, on: bool) -> Result<u32, String> {
+        self.virtual_display_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((display, on));
+        if let Some(err) = self
+            .virtual_display_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(err);
+        }
+        if on {
+            let current = self.virtual_display_count.load(Ordering::SeqCst);
+            if current >= 4 {
+                return Err("最多只能同时插入 4 块虚拟显示器".to_string());
+            }
+            self.virtual_display_count
+                .store(current + 1, Ordering::SeqCst);
+        } else if display == -1 {
+            self.virtual_display_count.store(0, Ordering::SeqCst);
+        } else {
+            let current = self.virtual_display_count.load(Ordering::SeqCst);
+            if current == 0 {
+                return Err("当前没有由本程序管理的虚拟显示器".to_string());
+            }
+            self.virtual_display_count
+                .store(current - 1, Ordering::SeqCst);
+        }
+        Ok(self.virtual_display_count() as u32)
+    }
+
+    fn reset_virtual_displays(&self) -> Result<(), String> {
+        self.virtual_display_reset_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.virtual_display_count.store(0, Ordering::SeqCst);
         Ok(())
     }
 

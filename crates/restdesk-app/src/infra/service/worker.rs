@@ -239,6 +239,36 @@ impl HostBackend for ServiceBackend {
     fn set_block_input(&self, enabled: bool) -> Result<(), String> {
         SystemBackend.set_block_input(enabled)
     }
+
+    /// 参照 RustDesk `is_self_service_running()` + `idd_impl`：仅后台服务模式上报支持
+    /// 虚拟显示器（Windows 10 2004 及以上），本地直连模式不显示该入口。
+    fn supports_virtual_display(&self) -> bool {
+        restdesk_platform::virtual_display::virtual_display_supported()
+    }
+
+    fn virtual_display_count(&self) -> u32 {
+        restdesk_platform::virtual_display::virtual_display_active_count() as u32
+    }
+
+    /// 参照 RustDesk `toggle_virtual_display`：Amyuni 方案下 `on=true` 增加一块，
+    /// `display=-1` 拔出全部，其余 `on=false` 移除一块；返回操作后的活动数量。
+    fn toggle_virtual_display(&self, display: i32, on: bool) -> Result<u32, String> {
+        if on {
+            restdesk_platform::virtual_display::plug_in_virtual_display()
+                .map_err(|e| e.to_string())?;
+        } else if display == -1 {
+            restdesk_platform::virtual_display::remove_all_virtual_displays()
+                .map_err(|e| e.to_string())?;
+        } else {
+            restdesk_platform::virtual_display::plug_out_virtual_display()
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(restdesk_platform::virtual_display::virtual_display_active_count() as u32)
+    }
+
+    fn reset_virtual_displays(&self) -> Result<(), String> {
+        restdesk_platform::virtual_display::remove_all_virtual_displays().map_err(|e| e.to_string())
+    }
 }
 
 /// worker 运行时状态：持有被控端、发现服务、配置与最近快照。

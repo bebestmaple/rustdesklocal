@@ -102,6 +102,7 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             | Ok(ClientEvent::PermissionsChanged(_))
             | Ok(ClientEvent::Chat(_))
             | Ok(ClientEvent::BlockInputState { .. })
+            | Ok(ClientEvent::VirtualDisplay { .. })
             | Ok(ClientEvent::SystemAction { .. })
             | Ok(ClientEvent::AudioFormat { .. })
             | Ok(ClientEvent::AudioFrame(_))

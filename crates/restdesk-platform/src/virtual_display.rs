@@ -156,11 +156,44 @@ pub fn plug_out_virtual_display() -> Result<usize, PlatformError> {
     }
 }
 
+/// 当前系统是否支持虚拟显示器（参照 RustDesk `is_virtual_display_supported`：
+/// Windows 10 2004 及以上；驱动可由可执行文件附带驱动包按需安装）。
+pub fn virtual_display_supported() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_win10_2004_or_newer()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 当前活动虚拟显示器数量（参照 RustDesk `amyuni_idd::get_monitor_count`）。
+pub fn virtual_display_active_count() -> usize {
+    #[cfg(windows)]
+    {
+        win::detect().1
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// 强制拔出全部虚拟显示器并清空期望状态（应用退出/会话结束时调用）。
+///
+/// 参照 RustDesk `amyuni_idd::reset_all()`：`plug_out_monitor(-1, true, false)` 会按
+/// 当前活动/期望数量逐块拔出，而不是只发一次拔出请求。
 pub fn remove_all_virtual_displays() -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
-        win::plug_monitor(false)?;
+        let active = win::detect().1;
+        let expected = expected_monitor_count();
+        let count = active.max(expected);
+        for _ in 0..count {
+            let _ = win::plug_monitor(false);
+        }
         EXPECTED_MONITORS.store(0, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
@@ -935,7 +968,19 @@ mod tests {
                 ensure_driver_installed(),
                 Err(PlatformError::Unsupported(_))
             ));
+            assert!(!virtual_display_supported());
+            assert_eq!(virtual_display_active_count(), 0);
+            assert!(matches!(
+                remove_all_virtual_displays(),
+                Err(PlatformError::Unsupported(_))
+            ));
         }
+    }
+
+    #[test]
+    fn 虚拟显示器能力与活动数量查询可安全调用() {
+        let _ = virtual_display_supported();
+        let _ = virtual_display_active_count();
     }
 
     #[test]

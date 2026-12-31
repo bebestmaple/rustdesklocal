@@ -822,6 +822,10 @@ pub struct SessionView {
     block_input_allowed: bool,
     /// 当前是否已阻止被控端本机用户输入（以被控端 BackNotification 回执为准）
     block_input_active: bool,
+    /// 被控端是否支持远程切换虚拟显示器（仅 Windows 后台服务模式）
+    virtual_display_supported: bool,
+    /// 被控端当前活动的虚拟显示器数量（参照 RustDesk `amyuni_virtual_displays`）
+    virtual_display_count: u32,
     /// 被控端显示器列表
     displays: Vec<DisplayInfo>,
     /// 当前采集的显示器序号
@@ -1014,6 +1018,17 @@ impl SessionView {
             && !port_forward
             && session_permissions.keyboard_mouse
             && session_permissions.block_input;
+        // 参照 RustDesk `showVirtualDisplayMenu`：仅被控端支持（后台服务模式）、桌面会话才显示
+        let virtual_display_supported = !view_camera
+            && !file_transfer
+            && !terminal
+            && !port_forward
+            && session.virtual_display_supported();
+        let virtual_display_count = if virtual_display_supported {
+            session.virtual_display_initial_count()
+        } else {
+            0
+        };
         let video_codec_preference = session.video_codec_preference();
         let video_codec_switchable = session.video_codecs_enabled();
         let current_video_codec = session.video_codec();
@@ -1058,6 +1073,8 @@ impl SessionView {
             privacy_message: None,
             block_input_allowed,
             block_input_active: false,
+            virtual_display_supported,
+            virtual_display_count,
             current_display,
             main_display: current_display,
             displays_as_individual_windows,
@@ -1593,6 +1610,15 @@ impl SessionView {
                 }
                 Ok(ClientEvent::BlockInputState { state, details }) => {
                     self.apply_block_input_state(state, &details);
+                }
+                Ok(ClientEvent::VirtualDisplay {
+                    display,
+                    on,
+                    ok,
+                    count,
+                    error,
+                }) => {
+                    self.apply_virtual_display_result(display, on, ok, count, &error);
                 }
                 Ok(ClientEvent::PermissionsChanged(perms)) => {
                     let was_recording_allowed = self.recording_allowed;

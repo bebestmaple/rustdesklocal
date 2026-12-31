@@ -123,6 +123,8 @@ pub enum FrameKind {
     PortForwardChannel = 52,
     /// 服务端 -> 客户端：后台操作结果通知（参照 RustDesk BackNotification，当前用于阻止用户输入回执）
     BackNotification = 53,
+    /// 双向：切换虚拟显示器（参照 RustDesk ToggleVirtualDisplay；`display=-1` 表示拔出全部）
+    VirtualDisplay = 54,
 }
 
 impl FrameKind {
@@ -175,6 +177,7 @@ impl FrameKind {
             51 => Some(Self::TerminalResponse),
             52 => Some(Self::PortForwardChannel),
             53 => Some(Self::BackNotification),
+            54 => Some(Self::VirtualDisplay),
             _ => None,
         }
     }
@@ -360,6 +363,7 @@ mod tests {
             FrameKind::TerminalResponse,
             FrameKind::PortForwardChannel,
             FrameKind::BackNotification,
+            FrameKind::VirtualDisplay,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }

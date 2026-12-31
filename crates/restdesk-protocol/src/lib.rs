@@ -51,10 +51,10 @@ pub use message::{
     SystemActionKind, SystemActionMsg, TERMINAL_COMPRESS_THRESHOLD, TerminalActionMsg,
     TerminalClosed, TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg,
     TrustGrant, TrustedClient, VerificationMethod, VideoCodecKind, VideoCodecPreference,
-    VideoCodecUpdateMsg, VideoFrameData, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
-    compress_terminal_data, decode_file_chunk, decode_msg, decode_video_payload,
-    decompress_terminal_data, encode_file_chunk, encode_msg, encode_video_payload,
-    generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
+    VideoCodecUpdateMsg, VideoFrameData, VirtualDisplayMsg, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, WireMessage, compress_terminal_data, decode_file_chunk, decode_msg,
+    decode_video_payload, decompress_terminal_data, encode_file_chunk, encode_msg,
+    encode_video_payload, generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
 };
 pub use netaddr::{is_lan_ip, is_lan_ipv4};
 pub use netfilter::{

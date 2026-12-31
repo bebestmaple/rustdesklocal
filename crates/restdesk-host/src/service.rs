@@ -120,6 +120,30 @@ pub trait HostBackend: Send + Sync {
         Err("当前平台不支持阻止用户输入".to_string())
     }
 
+    /// 是否支持远程切换虚拟显示器（参照 RustDesk `platform_additions.idd_impl`：
+    /// 仅 Windows 后台服务模式上报，本地直连模式默认不支持）。
+    fn supports_virtual_display(&self) -> bool {
+        false
+    }
+
+    /// 当前活动的虚拟显示器数量（供登录回复与操作回执上报）。
+    fn virtual_display_count(&self) -> u32 {
+        0
+    }
+
+    /// 切换虚拟显示器（参照 RustDesk `ToggleVirtualDisplay`）：
+    /// `display=-1` 表示拔出全部；`on=true` 增加一块；`on=false` 移除一块。
+    /// 返回操作后的活动虚拟显示器数量。
+    fn toggle_virtual_display(&self, display: i32, on: bool) -> Result<u32, String> {
+        let _ = (display, on);
+        Err("当前平台不支持虚拟显示器".to_string())
+    }
+
+    /// 会话结束时复位全部虚拟显示器（参照 RustDesk 远程连接全部关闭时 `reset_all()`）。
+    fn reset_virtual_displays(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// 是否支持系统音频采集（Windows 上默认支持 WASAPI 环回）。
     fn supports_audio(&self) -> bool {
         false

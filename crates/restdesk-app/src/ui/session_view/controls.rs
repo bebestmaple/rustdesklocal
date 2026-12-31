@@ -343,6 +343,69 @@ impl SessionView {
         }
     }
 
+    /// 是否可显示并操作虚拟显示器菜单（参照 RustDesk `showVirtualDisplayMenu`：
+    /// 被控端支持虚拟显示器、具备键鼠权限且非只读；隐私屏开启时菜单仍显示但按钮禁用）。
+    pub(super) fn can_manage_virtual_display(&self) -> bool {
+        if self.view_camera || self.file_transfer || self.terminal || self.port_forward {
+            return false;
+        }
+        self.virtual_display_supported
+            && !self.read_only
+            && self.session.permissions().keyboard_mouse
+    }
+
+    /// 请求被控端切换虚拟显示器（参照 RustDesk `ToggleVirtualDisplay`）。
+    ///
+    /// `display=-1` 拔出全部；`on=true` 增加一块；其余 `on=false` 移除一块。
+    pub(super) fn toggle_virtual_display(&mut self, display: i32, on: bool) {
+        if !self.can_manage_virtual_display() {
+            self.set_notice("当前会话不可切换虚拟显示器（需桌面会话、键鼠权限并关闭只读）");
+            return;
+        }
+        if self.privacy_requested || self.privacy_input_locked {
+            self.set_notice("隐私屏开启时不能切换虚拟显示器");
+            return;
+        }
+        match self.session.send_virtual_display(display, on) {
+            Ok(()) => self.set_notice(if on {
+                "正在添加虚拟显示器…"
+            } else if display == -1 {
+                "正在拔出全部虚拟显示器…"
+            } else {
+                "正在移除虚拟显示器…"
+            }),
+            Err(e) => self.set_notice(format!("发送虚拟显示器请求失败：{e}")),
+        }
+    }
+
+    /// 应用被控端回执的虚拟显示器操作结果与最新数量。
+    pub(super) fn apply_virtual_display_result(
+        &mut self,
+        display: i32,
+        on: bool,
+        ok: bool,
+        count: u32,
+        error: &str,
+    ) {
+        self.virtual_display_count = count;
+        if ok {
+            self.set_notice(if on {
+                format!("已添加虚拟显示器（当前 {count} 块）")
+            } else if display == -1 {
+                "已拔出全部虚拟显示器".to_string()
+            } else {
+                format!("已移除虚拟显示器（当前 {count} 块）")
+            });
+        } else {
+            let reason = if error.trim().is_empty() {
+                "未知错误"
+            } else {
+                error.trim()
+            };
+            self.set_notice(format!("虚拟显示器操作失败：{reason}"));
+        }
+    }
+
     /// 应用被控端回执的阻止用户输入状态（参照 RustDesk BackNotification.BlockInputState）。
     pub(super) fn apply_block_input_state(&mut self, state: BlockInputState, details: &str) {
         let detail = details.trim();

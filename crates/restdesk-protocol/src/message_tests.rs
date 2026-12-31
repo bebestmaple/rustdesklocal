@@ -335,16 +335,22 @@ fn 认证结果携带受信任设备授权与缺省值() {
         }));
     let back: AuthResult = decode_msg(&encode_msg(&r).unwrap()).unwrap();
     assert_eq!(back.video_codec, VideoCodecKind::Jpeg);
+    let g = back.trust_grant.clone().unwrap();
+    assert_eq!(g.token, "abc");
+    assert_eq!(g.expires_at, 123);
     let r_hw = r.clone().with_video_codec(VideoCodecKind::Hevc);
     let back_hw: AuthResult = decode_msg(&encode_msg(&r_hw).unwrap()).unwrap();
     assert_eq!(back_hw.video_codec, VideoCodecKind::Hevc);
-    let g = back.trust_grant.unwrap();
-    assert_eq!(g.token, "abc");
-    assert_eq!(g.expires_at, 123);
+    let r_vd = r.clone().with_virtual_display(true, 2);
+    let back_vd: AuthResult = decode_msg(&encode_msg(&r_vd).unwrap()).unwrap();
+    assert!(back_vd.virtual_display_supported);
+    assert_eq!(back_vd.virtual_display_count, 2);
     // 缺省字段可解析且未授权时为 None
     let old: AuthResult = decode_msg(&[0x08, 0x01]).unwrap();
     assert!(old.trust_grant.is_none());
     assert!(old.reason.is_none());
+    assert!(!old.virtual_display_supported);
+    assert_eq!(old.virtual_display_count, 0);
     assert_eq!(old.permissions, Permissions::all());
 }
 
@@ -1304,6 +1310,50 @@ fn 阻止用户输入回执_protobuf_往返与状态映射() {
         Some(crate::FrameKind::BackNotification)
     );
     assert_eq!(crate::FrameKind::BackNotification.as_u8(), 53);
+}
+
+#[test]
+fn 虚拟显示器开关请求与回执_protobuf_往返() {
+    use crate::message::VirtualDisplayMsg;
+
+    // 请求：线上字段对齐 RustDesk ToggleVirtualDisplay（display=1, on=2）
+    let req = VirtualDisplayMsg {
+        display: -1,
+        on: false,
+        ok: false,
+        count: 0,
+        error: String::new(),
+    };
+    let encoded = encode_msg(&req).unwrap();
+    assert_eq!(decode_msg::<VirtualDisplayMsg>(&encoded).unwrap(), req);
+
+    let resp = VirtualDisplayMsg {
+        display: 0,
+        on: true,
+        ok: true,
+        count: 3,
+        error: String::new(),
+    };
+    assert_eq!(
+        decode_msg::<VirtualDisplayMsg>(&encode_msg(&resp).unwrap()).unwrap(),
+        resp
+    );
+    let fail = VirtualDisplayMsg {
+        display: 0,
+        on: true,
+        ok: false,
+        count: 2,
+        error: "最多只能同时插入 4 块虚拟显示器".to_string(),
+    };
+    assert_eq!(
+        decode_msg::<VirtualDisplayMsg>(&encode_msg(&fail).unwrap()).unwrap(),
+        fail
+    );
+    assert_eq!(
+        crate::FrameKind::from_u8(54),
+        Some(crate::FrameKind::VirtualDisplay)
+    );
+    assert_eq!(crate::FrameKind::VirtualDisplay.as_u8(), 54);
 }
 
 #[test]

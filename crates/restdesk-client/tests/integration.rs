@@ -1957,6 +1957,212 @@ fn 阻止用户输入失败与缺少权限时回执失败状态() {
 }
 
 #[test]
+fn 虚拟显示器可增减全部拔出且会话结束后复位() {
+    let backend = TestBackend::new(64, 48).with_virtual_display(1);
+    let (mut host, state, addr) = start_test_host(&backend, "880091");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880091", "主控端")).unwrap();
+    // 参照 RustDesk platform_additions：登录时上报支持与当前活动数量
+    assert!(session.virtual_display_supported());
+    assert_eq!(session.virtual_display_initial_count(), 1);
+
+    // 增加一块：Amyuni 计数式，display 传 0 也按新增处理
+    session.send_virtual_display(0, true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::VirtualDisplay {
+                on: true,
+                ok: true,
+                count: 2,
+                ..
+            }
+        )
+    });
+    assert!(ev.is_some(), "应收到添加虚拟显示器成功回执");
+    assert_eq!(backend.virtual_display_calls(), vec![(0, true)]);
+    assert_eq!(backend.virtual_display_count_value(), 2);
+
+    // 可连续增加到上限 4 块，第 5 次被拒绝且数量保持不变
+    session.send_virtual_display(0, true).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::VirtualDisplay {
+                    on: true,
+                    ok: true,
+                    count: 3,
+                    ..
+                }
+            )
+        })
+        .is_some()
+    );
+    session.send_virtual_display(0, true).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::VirtualDisplay {
+                    on: true,
+                    ok: true,
+                    count: 4,
+                    ..
+                }
+            )
+        })
+        .is_some()
+    );
+    session.send_virtual_display(0, true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::VirtualDisplay {
+                on: true,
+                ok: false,
+                count: 4,
+                ..
+            }
+        )
+    });
+    match ev {
+        Some(ClientEvent::VirtualDisplay { error, .. }) => {
+            assert!(error.contains("4"), "超过上限应返回明确错误: {error}");
+        }
+        other => panic!("应收到超过上限失败回执，实际 {other:?}"),
+    }
+    assert_eq!(backend.virtual_display_count_value(), 4);
+
+    // 移除一块
+    session.send_virtual_display(0, false).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::VirtualDisplay {
+                    on: false,
+                    ok: true,
+                    count: 3,
+                    ..
+                }
+            )
+        })
+        .is_some(),
+        "应收到移除虚拟显示器成功回执"
+    );
+    assert_eq!(backend.virtual_display_count_value(), 3);
+
+    // 拔出全部（display=-1，对齐 RustDesk kAllVirtualDisplay）
+    session.send_virtual_display(-1, false).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::VirtualDisplay {
+                    on: false,
+                    ok: true,
+                    count: 0,
+                    ..
+                }
+            )
+        })
+        .is_some(),
+        "应收到拔出全部虚拟显示器成功回执"
+    );
+    assert_eq!(backend.virtual_display_count_value(), 0);
+
+    // 再次添加后断开会话：收尾必须复位全部虚拟显示器
+    session.send_virtual_display(0, true).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::VirtualDisplay {
+                    on: true,
+                    ok: true,
+                    count: 1,
+                    ..
+                }
+            )
+        })
+        .is_some()
+    );
+    session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            !state.is_busy()
+                && backend.virtual_display_count_value() == 0
+                && backend.virtual_display_reset_calls() >= 1
+        }),
+        "会话结束时必须复位虚拟显示器并释放会话占位"
+    );
+    host.stop();
+}
+
+#[test]
+fn 虚拟显示器失败与缺少权限时回执失败且不支持平台直接拒绝() {
+    // 被控端不支持虚拟显示器（本地直连模式）：登录上报 false，操作直接返回错误
+    let plain = TestBackend::new(64, 48);
+    let (mut host, _state, addr) = start_test_host(&plain, "880092");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880092", "主控端")).unwrap();
+    assert!(!session.virtual_display_supported());
+    assert_eq!(session.virtual_display_initial_count(), 0);
+    session.send_virtual_display(0, true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(ev, ClientEvent::VirtualDisplay { ok: false, .. })
+    });
+    match ev {
+        Some(ClientEvent::VirtualDisplay { error, count, .. }) => {
+            assert!(error.contains("不支持"), "应说明不支持原因: {error}");
+            assert_eq!(count, 0);
+        }
+        other => panic!("应收到不支持回执，实际 {other:?}"),
+    }
+    assert!(plain.virtual_display_calls().is_empty());
+    session.close();
+    host.stop();
+
+    // 被控端支持但平台调用失败、以及键鼠权限被收回时均回执失败且不执行操作
+    let backend = TestBackend::new(64, 48).with_virtual_display(0);
+    let (mut host, state, addr) = start_test_host(&backend, "880093");
+    backend.set_virtual_display_error(Some("模拟驱动失败"));
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880093", "主控端")).unwrap();
+    assert!(session.virtual_display_supported());
+
+    session.send_virtual_display(0, true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(ev, ClientEvent::VirtualDisplay { ok: false, .. })
+    });
+    match ev {
+        Some(ClientEvent::VirtualDisplay { error, .. }) => {
+            assert!(error.contains("模拟驱动失败"), "应回传平台错误: {error}");
+        }
+        other => panic!("应收到平台失败回执，实际 {other:?}"),
+    }
+    assert_eq!(backend.virtual_display_calls(), vec![(0, true)]);
+
+    // 键鼠权限被收回后拒绝请求，不再调用平台
+    backend.set_virtual_display_error(None);
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, false));
+    session.send_virtual_display(0, true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(ev, ClientEvent::VirtualDisplay { ok: false, .. })
+    });
+    match ev {
+        Some(ClientEvent::VirtualDisplay { error, .. }) => {
+            assert!(error.contains("键鼠"), "应说明缺少键鼠权限: {error}");
+        }
+        other => panic!("应收到权限拒绝回执，实际 {other:?}"),
+    }
+    assert_eq!(backend.virtual_display_calls(), vec![(0, true)]);
+    session.close();
+    host.stop();
+}
+
+#[test]
 fn 文件传输会话中收回文件权限立即断开连接() {
     let backend = TestBackend::new(64, 48);
     let recv = TempDir::new("ft-revoke");

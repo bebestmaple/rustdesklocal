@@ -541,6 +541,11 @@ pub struct AuthResult {
     pub host_signature: String,
     /// 本次会话协商使用的视频编码格式（JPEG 表示回退软件编码）
     pub video_codec: VideoCodecKind,
+    /// 被控端是否支持切换虚拟显示器（参照 RustDesk `platform_additions.idd_impl`：
+    /// 仅在 Windows 后台服务模式运行时上报，本地直连模式为 false）
+    pub virtual_display_supported: bool,
+    /// 被控端当前活动的虚拟显示器数量（对应 RustDesk `amyuni_virtual_displays`）
+    pub virtual_display_count: u32,
 }
 
 impl AuthResult {
@@ -565,7 +570,16 @@ impl AuthResult {
             trust_grant: None,
             host_signature: String::new(),
             video_codec: VideoCodecKind::Jpeg,
+            virtual_display_supported: false,
+            virtual_display_count: 0,
         }
+    }
+
+    /// 附带被控端虚拟显示器能力与当前数量（参照 RustDesk platform_additions）。
+    pub fn with_virtual_display(mut self, supported: bool, count: u32) -> Self {
+        self.virtual_display_supported = supported;
+        self.virtual_display_count = count;
+        self
     }
 
     /// 附带被控端握手签名。
@@ -597,6 +611,8 @@ impl AuthResult {
             trust_grant: None,
             host_signature: String::new(),
             video_codec: VideoCodecKind::Jpeg,
+            virtual_display_supported: false,
+            virtual_display_count: 0,
         }
     }
 }
@@ -1771,6 +1787,25 @@ pub struct BackNotificationMsg {
     pub block_input_state: BlockInputState,
     /// 失败时的补充说明
     pub details: String,
+}
+
+/// 主控端 -> 被控端：切换虚拟显示器请求，或服务端回执。
+///
+/// 参照 RustDesk `ToggleVirtualDisplay`：`display=-1` 表示拔出全部虚拟显示器，
+/// Amyuni 方案下 `on=true` 表示增加一块（最多 4 块），`on=false` 且 `display>=0`
+/// 表示移除一块。回执额外携带 `ok/error` 与操作后的活动虚拟显示器数量 `count`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualDisplayMsg {
+    /// 虚拟显示器序号；`-1` 表示全部拔出
+    pub display: i32,
+    /// 是否启用（增加/移除）
+    pub on: bool,
+    /// 被控端回执：本次操作是否成功
+    pub ok: bool,
+    /// 被控端回执：操作后的活动虚拟显示器数量
+    pub count: u32,
+    /// 被控端回执：失败原因
+    pub error: String,
 }
 
 /// 客户端 <-> 服务端：语音通话请求/关闭（参照 RustDesk `VoiceCallRequest`）。
