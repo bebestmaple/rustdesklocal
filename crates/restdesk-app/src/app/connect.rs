@@ -429,6 +429,125 @@ impl RustDeskLocalApp {
         });
     }
 
+    /// 右键设备卡片选择「RDP」：打开连接对话框并预选 RDP 与已保存的 RDP 设置。
+    pub(super) fn open_rdp_connect_dialog(&mut self, title: String, addr: String) {
+        self.open_connect_dialog(title, addr);
+        if let Some(dialog) = &mut self.connect_dialog {
+            dialog.rdp = true;
+            dialog.view_camera = false;
+            dialog.file_transfer = false;
+            dialog.terminal = false;
+            dialog.port_forward = false;
+        }
+    }
+
+    /// 右键设备卡片选择「RDP 设置…」：打开独立的 RDP 设置对话框。
+    pub(super) fn open_rdp_settings_dialog(&mut self, title: String, addr: String) {
+        let rdp = self.cfg.rdp_settings(&addr);
+        self.rdp_settings_dialog = Some(RdpSettingsDialog {
+            title,
+            addr,
+            port: rdp.port.to_string(),
+            username: rdp.username,
+            password: rdp.password,
+            password_visible: false,
+            error: None,
+        });
+    }
+
+    /// 独立的 RDP 设置对话框（参照 RustDesk peer 卡片右键菜单的「RDP Settings」）。
+    pub(super) fn show_rdp_settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.rdp_settings_dialog.take() else {
+            return;
+        };
+        // 0 = 保持打开，1 = 取消关闭，2 = 保存并关闭
+        let mut outcome = 0u8;
+        let modal = egui::Modal::new(Id::unique("restdesk-rdp-settings-dialog")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.heading("RDP 设置");
+            ui.add_space(6.0);
+            ui.label(theme::muted(format!("设备：{}", dialog.title)));
+            ui.label(theme::muted(format!("地址：{}", dialog.addr)));
+            ui.add_space(8.0);
+            ui.label(RichText::new("端口").size(13.0));
+            let enter_from_port = ui
+                .add(
+                    egui::TextEdit::singleline(&mut dialog.port)
+                        .hint_text("3389")
+                        .desired_width(f32::INFINITY),
+                )
+                .lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(4.0);
+            ui.label(RichText::new("用户名").size(13.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.username)
+                    .hint_text("可选")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("密码").size(13.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.password)
+                    .password(!dialog.password_visible)
+                    .hint_text("可选")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(&mut dialog.password_visible, "显示密码");
+            if let Some(err) = &dialog.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("× {err}")).color(colors::DANGER));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::primary_button("保存")).clicked() || enter_from_port {
+                        outcome = 2;
+                    }
+                    if ui.button("取消").clicked() {
+                        outcome = 1;
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            outcome = 1;
+        }
+        match outcome {
+            1 => {}
+            2 => {
+                let port = match dialog.port.trim().parse::<u32>() {
+                    Ok(p) if (1..=65_535).contains(&p) => p as u16,
+                    _ => {
+                        dialog.error = Some("RDP 端口必须是 1-65535".to_string());
+                        self.rdp_settings_dialog = Some(dialog);
+                        return;
+                    }
+                };
+                let settings = crate::config::RdpSettings {
+                    port,
+                    username: dialog.username.trim().to_string(),
+                    password: dialog.password.clone(),
+                };
+                let changed = self.cfg.set_rdp_settings(&dialog.addr, settings);
+                if changed {
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存 RDP 设置失败: {e}");
+                        self.push_toast(format!("保存 RDP 设置失败：{e}"), true);
+                    } else {
+                        self.push_toast("RDP 设置已保存", false);
+                    }
+                } else {
+                    self.push_toast("RDP 设置已保存", false);
+                }
+            }
+            _ => {
+                self.rdp_settings_dialog = Some(dialog);
+            }
+        }
+    }
+
     /// 连接对话框（模态窗口）。
     pub(super) fn show_connect_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.connect_dialog.take() else {

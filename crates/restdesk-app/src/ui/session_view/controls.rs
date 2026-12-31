@@ -209,9 +209,11 @@ impl SessionView {
 
     fn launch_rdp(&mut self, port: u16) {
         self.port_forward_error = None;
+        let display_name =
+            crate::session::rdp::rdp_display_name(&self.info.device_id, &self.info.hostname);
         match crate::session::rdp::launch_rdp_client(
             port,
-            self.info.hostname.as_str(),
+            &display_name,
             &self.rdp_username,
             &self.rdp_password,
         ) {

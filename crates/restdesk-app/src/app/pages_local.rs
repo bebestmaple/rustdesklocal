@@ -607,6 +607,8 @@ impl RustDeskLocalApp {
     /// “局域网设备”页：刷新、手动添加发现目标、设备列表。
     pub(super) fn ui_devices(&mut self, ui: &mut egui::Ui) {
         let mut connect_request: Option<(String, String)> = None;
+        let mut rdp_connect_request: Option<(String, String)> = None;
+        let mut rdp_settings_request: Option<(String, String)> = None;
         let mut favorite_toggle: Option<String> = None;
 
         ui.horizontal(|ui| {
@@ -722,7 +724,7 @@ impl RustDeskLocalApp {
                     } else {
                         ("在线", colors::SUCCESS)
                     };
-                    theme::card_tight().show(ui, |ui| {
+                    let card = theme::card_tight().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -764,6 +766,18 @@ impl RustDeskLocalApp {
                             });
                         });
                     });
+                    let card_addr = dev.socket_addr().to_string();
+                    let card_title = format!("{} ({})", dev.hostname, dev.socket_addr().ip());
+                    card.response.context_menu(|ui| {
+                        if ui.button("RDP").clicked() {
+                            rdp_connect_request = Some((card_title.clone(), card_addr.clone()));
+                            ui.close();
+                        }
+                        if ui.button("RDP 设置…").clicked() {
+                            rdp_settings_request = Some((dev.hostname.clone(), card_addr.clone()));
+                            ui.close();
+                        }
+                    });
                     ui.add_space(8.0);
                 }
             }
@@ -775,11 +789,19 @@ impl RustDeskLocalApp {
         if let Some((title, addr)) = connect_request {
             self.open_connect_dialog(title, addr);
         }
+        if let Some((title, addr)) = rdp_connect_request {
+            self.open_rdp_connect_dialog(title, addr);
+        }
+        if let Some((title, addr)) = rdp_settings_request {
+            self.open_rdp_settings_dialog(title, addr);
+        }
     }
 
     /// “收藏”页：展示已收藏设备地址，可连接或取消收藏。
     pub(super) fn ui_favorites(&mut self, ui: &mut egui::Ui) {
         let mut connect_request: Option<(String, String)> = None;
+        let mut rdp_connect_request: Option<(String, String)> = None;
+        let mut rdp_settings_request: Option<(String, String)> = None;
         let mut favorite_toggle: Option<String> = None;
         ui.horizontal(|ui| {
             ui.heading("收藏");
@@ -803,7 +825,7 @@ impl RustDeskLocalApp {
                 let hostname = dev
                     .map(|d| d.hostname.clone())
                     .unwrap_or_else(|| addr.clone());
-                theme::card_tight().show(ui, |ui| {
+                let card = theme::card_tight().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -838,6 +860,16 @@ impl RustDeskLocalApp {
                         });
                     });
                 });
+                card.response.context_menu(|ui| {
+                    if ui.button("RDP").clicked() {
+                        rdp_connect_request = Some((hostname.clone(), addr.clone()));
+                        ui.close();
+                    }
+                    if ui.button("RDP 设置…").clicked() {
+                        rdp_settings_request = Some((hostname.clone(), addr.clone()));
+                        ui.close();
+                    }
+                });
                 ui.add_space(8.0);
             }
         });
@@ -847,11 +879,19 @@ impl RustDeskLocalApp {
         if let Some((title, addr)) = connect_request {
             self.open_connect_dialog(title, addr);
         }
+        if let Some((title, addr)) = rdp_connect_request {
+            self.open_rdp_connect_dialog(title, addr);
+        }
+        if let Some((title, addr)) = rdp_settings_request {
+            self.open_rdp_settings_dialog(title, addr);
+        }
     }
 
     /// “最近连接”页：展示最近成功连接的设备，可快速重连或收藏。
     pub(super) fn ui_recent(&mut self, ui: &mut egui::Ui) {
         let mut connect_request: Option<(String, String)> = None;
+        let mut rdp_connect_request: Option<(String, String)> = None;
+        let mut rdp_settings_request: Option<(String, String)> = None;
         let mut favorite_toggle: Option<String> = None;
         let mut clear_recent = false;
         ui.horizontal(|ui| {
@@ -873,7 +913,7 @@ impl RustDeskLocalApp {
             }
             for entry in &recent {
                 let ago = format_ago(now, entry.last_time_ms);
-                theme::card_tight().show(ui, |ui| {
+                let card = theme::card_tight().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -898,6 +938,16 @@ impl RustDeskLocalApp {
                         });
                     });
                 });
+                card.response.context_menu(|ui| {
+                    if ui.button("RDP").clicked() {
+                        rdp_connect_request = Some((entry.hostname.clone(), entry.addr.clone()));
+                        ui.close();
+                    }
+                    if ui.button("RDP 设置…").clicked() {
+                        rdp_settings_request = Some((entry.hostname.clone(), entry.addr.clone()));
+                        ui.close();
+                    }
+                });
                 ui.add_space(8.0);
             }
         });
@@ -914,6 +964,12 @@ impl RustDeskLocalApp {
         }
         if let Some((title, addr)) = connect_request {
             self.open_connect_dialog(title, addr);
+        }
+        if let Some((title, addr)) = rdp_connect_request {
+            self.open_rdp_connect_dialog(title, addr);
+        }
+        if let Some((title, addr)) = rdp_settings_request {
+            self.open_rdp_settings_dialog(title, addr);
         }
     }
 }

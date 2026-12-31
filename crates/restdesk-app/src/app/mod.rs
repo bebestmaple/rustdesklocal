@@ -106,6 +106,24 @@ struct ConnectDialog {
     busy: bool,
 }
 
+/// 独立的 RDP 设置对话框状态（参照 RustDesk peer 卡片右键菜单的「RDP Settings」）。
+struct RdpSettingsDialog {
+    /// 目标设备展示名称
+    title: String,
+    /// 目标设备地址（配置保存键）
+    addr: String,
+    /// 被控端 RDP 端口文本
+    port: String,
+    /// RDP 用户名
+    username: String,
+    /// RDP 密码
+    password: String,
+    /// 是否明文显示密码
+    password_visible: bool,
+    /// 校验错误
+    error: Option<String>,
+}
+
 /// 一次 RDP 连接所需的本机启动参数（连接成功后用于转发与启动 mstsc）。
 #[derive(Debug, Clone)]
 struct RdpConnectInfo {
@@ -188,6 +206,8 @@ pub struct RustDeskLocalApp {
     /// 下一个远程会话标签 id
     next_session_id: u64,
     connect_dialog: Option<ConnectDialog>,
+    /// 独立的 RDP 设置对话框（设备卡片右键菜单打开）
+    rdp_settings_dialog: Option<RdpSettingsDialog>,
     connecting: Option<PendingConnect>,
     /// 切换控制端反向回连中的后台连接
     switch_connecting: Option<PendingSwitchConnect>,
@@ -383,6 +403,7 @@ impl RustDeskLocalApp {
             active_session: None,
             next_session_id: 1,
             connect_dialog: None,
+            rdp_settings_dialog: None,
             connecting: None,
             switch_connecting: None,
             manual_addr: String::new(),
@@ -526,6 +547,7 @@ impl eframe::App for RustDeskLocalApp {
         }
 
         self.show_connect_dialog(&ctx);
+        self.show_rdp_settings_dialog(&ctx);
         self.show_toast(&ctx);
         // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件
         ctx.request_repaint_after(std::time::Duration::from_millis(300));

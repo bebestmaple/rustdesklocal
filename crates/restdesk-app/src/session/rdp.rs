@@ -25,6 +25,17 @@ pub fn sanitize_display_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
+/// 生成 RDP 窗口标题：设备码（或别名）与其主机名，主机名缺失或相同则只显示身份。
+pub fn rdp_display_name(identity: &str, hostname: &str) -> String {
+    let identity = identity.trim();
+    let hostname = hostname.trim();
+    if hostname.is_empty() || hostname == identity {
+        identity.to_owned()
+    } else {
+        format!("{identity} ({hostname})")
+    }
+}
+
 /// 启动本机 `mstsc` 连接 `localhost:<port>`；若提供凭据则先写入 `localhost` 凭据。
 pub fn launch_rdp_client(
     port: u16,
@@ -32,7 +43,7 @@ pub fn launch_rdp_client(
     username: &str,
     password: &str,
 ) -> Result<(), String> {
-    let _display_name = sanitize_display_name(display_name);
+    let display_name = sanitize_display_name(display_name);
     #[cfg(windows)]
     {
         // 参照 RustDesk：先清掉旧的 localhost 凭据，再按需写入本次凭据
@@ -46,7 +57,11 @@ pub fn launch_rdp_client(
             .arg(format!("/v:localhost:{port}"))
             .spawn()
         {
-            Ok(_child) => Ok(()),
+            Ok(child) => {
+                // mstsc 会在连接/重连时把标题恢复成 localhost，后台线程持续追加重设直到进程退出
+                set_rdp_window_title(child, display_name);
+                Ok(())
+            }
             Err(err) => {
                 log::warn!("启动 mstsc 失败: {err}");
                 Err(format!("启动 mstsc 失败：{err}"))
@@ -58,6 +73,96 @@ pub fn launch_rdp_client(
         let _ = (port, username, password);
         Err("仅 Windows 支持 RDP 转发".to_string())
     }
+}
+
+/// 持续把本次启动的 mstsc 窗口标题改成被控端名称（照搬 RustDesk `set_rdp_window_title`）。
+#[cfg(windows)]
+fn set_rdp_window_title(mut child: std::process::Child, name: String) {
+    if name.is_empty() {
+        return;
+    }
+    let process_id = child.id();
+    // 只跟随自己启动的进程，并直到其退出，避免并发 RDP 会话互相改标题
+    if let Err(err) = std::thread::Builder::new()
+        .name("rdp-window-title".to_owned())
+        .spawn(move || {
+            let mut warned = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Err(err) => {
+                        log::warn!("查询 mstsc 进程失败: {err}");
+                        break;
+                    }
+                    Ok(None) => match set_process_rdp_window_title(process_id, &name) {
+                        Ok(()) => warned = false,
+                        Err(err) if !warned => {
+                            log::warn!("设置 RDP 窗口标题失败: {err}");
+                            warned = true;
+                        }
+                        Err(_) => {}
+                    },
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        })
+    {
+        log::warn!("启动 RDP 窗口标题线程失败: {err}");
+    }
+}
+
+#[cfg(windows)]
+fn set_process_rdp_window_title(process_id: u32, name: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible, SetWindowTextW,
+    };
+
+    struct Context {
+        process_id: u32,
+        title: Vec<u16>,
+        error: Option<std::io::Error>,
+    }
+
+    unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+        unsafe {
+            let context = &mut *(lparam as *mut Context);
+            let mut window_process_id = 0;
+            GetWindowThreadProcessId(hwnd, &mut window_process_id);
+            if window_process_id != context.process_id || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return 1;
+            }
+            let mut title = vec![0u16; len as usize + 1];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+            if len > 0 && String::from_utf16_lossy(&title[..len as usize]).contains("localhost") {
+                if SetWindowTextW(hwnd, context.title.as_ptr()) == 0 {
+                    context.error = Some(std::io::Error::last_os_error());
+                    return 0;
+                }
+            }
+            1
+        }
+    }
+
+    let mut context = Context {
+        process_id,
+        title: name.encode_utf16().chain(std::iter::once(0)).collect(),
+        error: None,
+    };
+    let enumerated =
+        unsafe { EnumWindows(Some(enum_window), &mut context as *mut Context as LPARAM) };
+    if let Some(err) = context.error {
+        return Err(err);
+    }
+    if enumerated == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -88,5 +193,16 @@ mod tests {
         assert!(!name.contains('\n'));
         assert!(!name.contains('\t'));
         assert_eq!(name.chars().count(), 120);
+    }
+
+    #[test]
+    fn rdp显示名使用设备码并附带主机名() {
+        assert_eq!(
+            rdp_display_name("123456789", "office-pc"),
+            "123456789 (office-pc)"
+        );
+        assert_eq!(rdp_display_name("office-pc", "office-pc"), "office-pc");
+        assert_eq!(rdp_display_name("123456789", "  "), "123456789");
+        assert_eq!(rdp_display_name(" 123 ", " pc "), "123 (pc)");
     }
 }
