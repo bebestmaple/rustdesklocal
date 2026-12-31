@@ -1100,6 +1100,7 @@ impl ClientSession {
                     initial_display,
                     thread_video_codec,
                     thread_terminal_service_id,
+                    options.conn_type,
                 );
             })?;
 
@@ -2636,6 +2637,7 @@ fn reader_loop(
     mut current_display: u32,
     video_codec_runtime: Arc<Mutex<VideoCodecRuntime>>,
     terminal_service_id: Arc<RwLock<String>>,
+    conn_type: ConnType,
 ) {
     let mut last_data = Instant::now();
     let mut last_ping = Instant::now();
@@ -2748,6 +2750,20 @@ fn reader_loop(
                                     .send(ClientEvent::PermissionsChanged(msg.permissions))
                                     .is_err()
                                 {
+                                    break;
+                                }
+                                // 参照 RustDesk：文件传输会话中文件权限被收回时立即结束会话
+                                if conn_type == ConnType::FileTransfer
+                                    && !msg.permissions.file_transfer
+                                {
+                                    log::info!("被控端已收回文件传输权限，断开文件传输会话");
+                                    let _ = tx.send(ClientEvent::Disconnected(
+                                        "被控端已收回文件传输权限".to_string(),
+                                    ));
+                                    stop.store(true, Ordering::Relaxed);
+                                    // 立即关闭底层连接，通知被控端释放会话占位
+                                    lock_conn(&writer).shutdown();
+                                    conn.shutdown();
                                     break;
                                 }
                             }

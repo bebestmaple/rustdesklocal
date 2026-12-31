@@ -24,8 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::{
-    AudioPlayer, ClipboardAccess, PlatformError, PrivacyOptions, PrivacyShield, ScreenFrame,
-    ScreenSource, TerminalManager, VideoCodec, VideoEncoder, acquire_terminal_service,
+    AudioPlayer, ClipboardAccess, InputSink, PlatformError, PrivacyOptions, PrivacyShield,
+    ScreenFrame, ScreenSource, TerminalManager, VideoCodec, VideoEncoder, acquire_terminal_service,
     codec_bitrate_kbps, create_video_encoder, finish_terminal_service, release_terminal_service,
     rgba_to_png, supported_video_encode_codecs,
 };
@@ -74,6 +74,10 @@ const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
 const PRIVACY_POLL: Duration = Duration::from_millis(200);
 /// 会话权限变更监视线程的轮询间隔（参照 RustDesk 的 PermissionInfo 实时下发）。
 const PERMISSION_POLL: Duration = Duration::from_millis(100);
+/// 粘键超时检查间隔（参照 RustDesk `fix_key_down_timeout_loop` 每 10 秒检查一次）。
+const STUCK_KEY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// 按键最长保持按下时间（参照 RustDesk `fix_key_down_timeout` 的 360 秒）。
+const STUCK_KEY_TIMEOUT: Duration = Duration::from_secs(360);
 /// 画面无变化时的最小休眠切片。
 const IDLE_SLICE: Duration = Duration::from_millis(20);
 /// 下载时单块最大字节数（与协议文件块上限一致）。
@@ -783,10 +787,13 @@ pub fn handle_connection(
     let negotiated_kind = video_codec_kind(negotiated_codec);
     // 先更新活跃会话状态再发回复，避免主控端连上后立即读取状态时出现竞态
     client_info.set_encrypted(encrypted);
+    // 记录本次登录回复中实际下发给主控端的权限快照；权限监视线程以此为基线，
+    // 避免登录完成到监视线程启动之间发生的权限变更被漏发。
+    let sent_permissions = client_info.permissions();
     if write_msg(
         &mut conn,
         FrameKind::AuthResult,
-        &AuthResult::success_with(info, encrypted, client_info.permissions())
+        &AuthResult::success_with(info, encrypted, sent_permissions)
             .with_trust_grant(trust_grant)
             .with_host_signature(host_signature)
             .with_video_codec(negotiated_kind),
@@ -984,8 +991,9 @@ pub fn handle_connection(
     };
 
     // ---- 8. 读循环（当前线程）----
-    let mut input_sink = backend.create_input();
-    input_sink.set_viewport(
+    // 输入执行器由读循环和权限监视线程共享：收回键鼠权限或会话结束时立即补发抬起。
+    let input_sink: Arc<Mutex<Box<dyn InputSink>>> = Arc::new(Mutex::new(backend.create_input()));
+    lock_input(&input_sink).set_viewport(
         cur_display.origin_x,
         cur_display.origin_y,
         cur_display.width,
@@ -1052,14 +1060,50 @@ pub fn handle_connection(
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
         let permissions = Arc::clone(&permissions_handle);
+        // 仅桌面/摄像头会话持有输入执行器；其它连接类型没有键鼠注入
+        let permission_input_sink = if file_transfer || terminal || port_forward || view_camera {
+            None
+        } else {
+            Some(Arc::clone(&input_sink))
+        };
         thread::Builder::new()
             .name("restdesk-host-permission".to_string())
             .spawn(move || {
-                permission_monitor_loop(&permissions, &writer, &stop);
+                permission_monitor_loop(
+                    &permissions,
+                    &writer,
+                    &stop,
+                    sent_permissions,
+                    permission_input_sink.as_ref(),
+                );
             })
             .map_err(|e| log::warn!("启动被控端权限监视线程失败: {e}"))
             .ok()
     };
+    // 粘键超时释放线程：参照 RustDesk `fix_key_down_timeout_loop`，定时补发超时的抬起事件。
+    let stuck_key_thread: Option<thread::JoinHandle<()>> =
+        if file_transfer || terminal || port_forward || view_camera {
+            None
+        } else {
+            let input_sink = Arc::clone(&input_sink);
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("restdesk-host-stuck-keys".to_string())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        sleep_interruptible(STUCK_KEY_CHECK_INTERVAL, &stop);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let released = lock_input(&input_sink).release_stale(STUCK_KEY_TIMEOUT);
+                        if released > 0 {
+                            log::info!("超时释放 {released} 个仍按下的按键，避免远端粘键");
+                        }
+                    }
+                })
+                .map_err(|e| log::warn!("启动被控端粘键释放线程失败: {e}"))
+                .ok()
+        };
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     // 本机 -> 新控制端的切回控制端请求（仅通过切换回连建立的会话允许发送）
     let (switch_back_tx, switch_back_rx) = mpsc::channel::<()>();
@@ -1364,7 +1408,7 @@ pub fn handle_connection(
                             }
                         }
                         if permission_enabled(&permissions_handle, PermissionKind::KeyboardMouse) {
-                            input_sink.dispatch(&ev);
+                            lock_input(&input_sink).dispatch(&ev);
                         } else {
                             log::debug!("键盘/鼠标权限未开启，忽略输入事件");
                         }
@@ -1654,7 +1698,7 @@ pub fn handle_connection(
                                             {
                                                 *item = info.clone();
                                             }
-                                            input_sink.set_viewport(
+                                            lock_input(&input_sink).set_viewport(
                                                 info.origin_x,
                                                 info.origin_y,
                                                 info.width,
@@ -1706,7 +1750,7 @@ pub fn handle_connection(
                                         slot.origin_y = info.origin_y;
                                         slot.magnifier = magnifier;
                                     }
-                                    input_sink.set_viewport(
+                                    lock_input(&input_sink).set_viewport(
                                         info.origin_x,
                                         info.origin_y,
                                         info.width,
@@ -1778,7 +1822,7 @@ pub fn handle_connection(
                                             {
                                                 *item = info.clone();
                                             }
-                                            input_sink.set_viewport(
+                                            lock_input(&input_sink).set_viewport(
                                                 info.origin_x,
                                                 info.origin_y,
                                                 info.width,
@@ -2121,6 +2165,11 @@ pub fn handle_connection(
     }
 
     // ---- 9. 收尾：通知其他线程退出并等待回收 ----
+    // 参照 RustDesk：断开/退出前抬起所有仍按下的按键与鼠标按键，避免被控端粘键。
+    let released = lock_input(&input_sink).release_all();
+    if released > 0 {
+        log::info!("会话结束，释放 {released} 个仍按下的按键/鼠标按键");
+    }
     stop.store(true, Ordering::Relaxed);
     if let Some(port_forward) = port_forward_mux.as_ref() {
         port_forward.close_all();
@@ -2179,6 +2228,9 @@ pub fn handle_connection(
         let _ = h.join();
     }
     if let Some(h) = permission_thread {
+        let _ = h.join();
+    }
+    if let Some(h) = stuck_key_thread {
         let _ = h.join();
     }
     state.stop_voice_call();
@@ -2434,8 +2486,12 @@ fn permission_monitor_loop(
     permissions: &Arc<RwLock<Permissions>>,
     writer: &Mutex<Conn>,
     stop: &AtomicBool,
+    initial: Permissions,
+    input_sink: Option<&Arc<Mutex<Box<dyn InputSink>>>>,
 ) {
-    let mut last = *permissions.read().unwrap_or_else(|e| e.into_inner());
+    // 基线是登录回复里已下发的权限，而不是线程启动时的当前值：
+    // 用户在会话刚建立时立即收回权限也不会漏发 PermissionInfo。
+    let mut last = initial;
     while !stop.load(Ordering::Relaxed) {
         sleep_interruptible(PERMISSION_POLL, stop);
         if stop.load(Ordering::Relaxed) {
@@ -2444,6 +2500,14 @@ fn permission_monitor_loop(
         let current = *permissions.read().unwrap_or_else(|e| e.into_inner());
         if current == last {
             continue;
+        }
+        // 参照 RustDesk `SwitchPermission("keyboard")`：收回键鼠权限时立即释放已按下的键，
+        // 避免主控端来不及发送抬起事件导致被控端卡键。
+        if last.keyboard_mouse && !current.keyboard_mouse {
+            if let Some(sink) = input_sink {
+                let released = lock_input(sink).release_all();
+                log::info!("被控端收回键鼠权限，已释放 {released} 个仍按下的按键/鼠标按键");
+            }
         }
         let Ok(payload) = encode_msg(&PermissionInfoMsg {
             permissions: current,
@@ -2537,6 +2601,10 @@ fn lock_clip(c: &Mutex<Box<dyn ClipboardAccess>>) -> MutexGuard<'_, Box<dyn Clip
 
 fn lock_privacy(p: &Mutex<Box<dyn PrivacyShield>>) -> MutexGuard<'_, Box<dyn PrivacyShield>> {
     p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_input(i: &Mutex<Box<dyn InputSink>>) -> MutexGuard<'_, Box<dyn InputSink>> {
+    i.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -1,6 +1,8 @@
 //! 键鼠输入注入抽象与测试替身。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use restdesk_protocol::InputEvent;
 
@@ -12,6 +14,22 @@ pub trait InputSink: Send {
     /// 设置当前控制目标显示器的视口（虚拟桌面坐标）：
     /// 鼠标坐标是相对于该显示器左上角的像素，实际注入时需加上 `origin_x/origin_y`。
     fn set_viewport(&mut self, _origin_x: i32, _origin_y: i32, _width: u32, _height: u32) {}
+
+    /// 释放当前仍处于按下状态的全部按键和鼠标按键。
+    ///
+    /// 参照 RustDesk 的 `release_pressed_keys`：被控端收回键鼠权限或会话结束时
+    /// 必须抬起仍按住的输入，避免远端出现“卡键”。返回释放的按键/鼠标按键数量。
+    fn release_all(&mut self) -> usize {
+        0
+    }
+
+    /// 释放按下时间超过 `max_age` 的按键。
+    ///
+    /// 参照 RustDesk 的 `fix_key_down_timeout(force)`：主控端异常断线来不及发送
+    /// 抬起事件时，超时后自动补发抬起，避免长时间粘键。
+    fn release_stale(&mut self, _max_age: Duration) -> usize {
+        0
+    }
 }
 
 /// 空实现：不执行任何输入（无显示环境或不需要真实注入时使用）。
@@ -29,6 +47,7 @@ impl InputSink for NullInputSink {
 pub struct RecordingInputSink {
     events: Arc<Mutex<Vec<InputEvent>>>,
     viewport: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
+    release_calls: Arc<AtomicUsize>,
 }
 
 impl RecordingInputSink {
@@ -64,6 +83,11 @@ impl RecordingInputSink {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// `release_all` / `release_stale` 被调用的累计次数（供权限收回与超时释放测试断言）。
+    pub fn release_count(&self) -> usize {
+        self.release_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl InputSink for RecordingInputSink {
@@ -77,6 +101,16 @@ impl InputSink for RecordingInputSink {
     fn set_viewport(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((origin_x, origin_y, width, height));
+    }
+
+    fn release_all(&mut self) -> usize {
+        self.release_calls.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    fn release_stale(&mut self, _max_age: Duration) -> usize {
+        self.release_calls.fetch_add(1, Ordering::SeqCst);
+        0
     }
 }
 
@@ -138,5 +172,15 @@ mod tests {
             events.lock().unwrap()[0],
             InputEvent::MouseMove { x: 10, y: 20 }
         );
+    }
+
+    #[test]
+    fn 记录器累计释放调用次数供测试断言() {
+        let mut sink = RecordingInputSink::new();
+        assert_eq!(sink.release_count(), 0);
+        let clone = sink.clone();
+        assert_eq!(sink.release_all(), 0);
+        assert_eq!(sink.release_stale(Duration::from_secs(360)), 0);
+        assert_eq!(clone.release_count(), 2);
     }
 }

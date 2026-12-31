@@ -1243,8 +1243,26 @@ mod tests {
         assert!(opened.pid > 0);
         assert_eq!(manager.session_count(), 1);
 
-        // 等待 shell 就绪后发送一条输出固定标记的命令
-        thread::sleep(Duration::from_millis(300));
+        // 先等待 shell 产生首批输出（提示符/横幅）再写入命令，
+        // 避免并行跑测试时固定等待 300ms 不够导致输入被丢弃。
+        let mut collected = Vec::new();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline {
+            for resp in manager.poll_outputs() {
+                if let TerminalResponseMsg::Data(data) = resp {
+                    let raw = if data.compressed {
+                        decompress_terminal_data(&data.data).unwrap()
+                    } else {
+                        data.data
+                    };
+                    collected.extend_from_slice(&raw);
+                }
+            }
+            if !collected.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let marker = "RESTDESK_TERM_OK_9527";
         let cmd = format!("echo {marker}\r\n");
         let resp = manager.handle_action(TerminalActionMsg::Data(TerminalData {
@@ -1254,7 +1272,6 @@ mod tests {
         }));
         assert!(resp.is_none(), "输入不应立即返回错误: {resp:?}");
 
-        let mut collected = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             for resp in manager.poll_outputs() {

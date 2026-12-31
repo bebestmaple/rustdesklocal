@@ -1764,7 +1764,71 @@ fn 会话权限限制键鼠与剪贴板并可实时恢复() {
     assert!(wait_until(Duration::from_secs(3), || {
         backend.clipboard().lock().unwrap().get_text().as_deref() == Some("allowed")
     }));
+
+    // 参照 RustDesk：按下按键/鼠标键期间被控端收回键鼠权限，必须立即补发释放（避免远端卡键）
+    let key_down = InputEvent::Key {
+        code: KeyCode::A,
+        pressed: true,
+        mode: restdesk_protocol::KeyboardMode::Translate,
+    };
+    let button_down = InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+        x: 11,
+        y: 12,
+    };
+    session.send_input(&key_down).unwrap();
+    session.send_input(&button_down).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        backend.input_events().contains(&key_down) && backend.input_events().contains(&button_down)
+    }));
+    let before_revoke = backend.input_events().len();
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, false));
+    assert!(
+        wait_until(Duration::from_secs(3), || backend.input().release_count()
+            >= 1),
+        "收回键鼠权限应立即释放仍按下的按键与鼠标按键"
+    );
+    session
+        .send_input(&InputEvent::MouseMove { x: 21, y: 22 })
+        .unwrap();
+    sleep(Duration::from_millis(250));
+    assert_eq!(
+        backend.input_events().len(),
+        before_revoke,
+        "收回键鼠权限后不应继续注入新的输入事件"
+    );
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 文件传输会话中收回文件权限立即断开连接() {
+    let backend = TestBackend::new(64, 48);
+    let recv = TempDir::new("ft-revoke");
+    let (mut host, state, addr) = start_test_host_with_options(
+        &backend,
+        "880023",
+        "880023",
+        "文件权限收回被控端",
+        recv.path().to_path_buf(),
+    );
+    let session = ClientSession::connect(file_transfer_options(addr, "880023", "文件传输主控端"))
+        .expect("文件传输连接应成功");
+    assert!(session.is_file_transfer());
+    assert!(session.permissions().file_transfer);
+    // 参照 RustDesk：文件传输会话中关闭文件权限，主控端收到权限变化后立即结束会话
+    assert!(state.set_active_permission(PermissionKind::FileTransfer, false));
+    let disconnected = wait_for(
+        &session,
+        Duration::from_secs(3),
+        |ev| matches!(ev, ClientEvent::Disconnected(reason) if reason.contains("文件传输权限")),
+    );
+    assert!(disconnected.is_some(), "收回文件传输权限应触发断开事件");
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "被控端应释放文件传输会话占位"
+    );
     host.stop();
 }
 

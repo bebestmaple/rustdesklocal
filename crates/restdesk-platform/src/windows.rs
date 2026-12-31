@@ -5,12 +5,14 @@
 //! - DPI：`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton};
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, LPARAM, LUID, RECT};
@@ -577,6 +579,11 @@ pub struct WindowsInputSink {
     alt: bool,
     alt_right: bool,
     meta: bool,
+    /// 当前仍按下的按键及按下时刻（参照 RustDesk `KEYS_DOWN`），用于权限收回、
+    /// 超时释放和会话结束时补发抬起事件。
+    pressed_keys: HashMap<KeyCode, (KeyboardMode, Instant)>,
+    /// 当前仍按下的鼠标按键，权限收回或会话结束时补发抬起。
+    pressed_buttons: HashSet<MouseButton>,
 }
 
 impl Default for WindowsInputSink {
@@ -603,6 +610,8 @@ impl WindowsInputSink {
             alt: false,
             alt_right: false,
             meta: false,
+            pressed_keys: HashMap::new(),
+            pressed_buttons: HashSet::new(),
         }
     }
 
@@ -789,15 +798,89 @@ impl WindowsInputSink {
         }
     }
 
+    /// 记录按键按下/抬起状态，用于后续补发抬起（参照 RustDesk `record_pressed_key`）。
+    fn note_key(&mut self, code: KeyCode, mode: KeyboardMode, pressed: bool) {
+        if pressed {
+            self.pressed_keys.insert(code, (mode, Instant::now()));
+        } else {
+            self.pressed_keys.remove(&code);
+        }
+    }
+
+    /// 按原输入模式补发一次按键抬起。
+    fn release_key_code(code: KeyCode, mode: KeyboardMode) {
+        match mode {
+            KeyboardMode::Map => Self::key_scancode(code, false),
+            KeyboardMode::Translate | KeyboardMode::Legacy => Self::key(code, false),
+        }
+    }
+
+    /// 释放仍按下的按键/鼠标按键；`max_age` 为 `Some` 时只释放超过该时长的按键。
+    fn release_keys_and_buttons(&mut self, max_age: Option<Duration>) -> usize {
+        select_input_desktop();
+        let now = Instant::now();
+        let to_release: Vec<(KeyCode, KeyboardMode)> = self
+            .pressed_keys
+            .iter()
+            .filter(|(_, (_, at))| max_age.is_none_or(|age| now.duration_since(*at) >= age))
+            .map(|(code, (mode, _))| (*code, *mode))
+            .collect();
+        let mut released = to_release.len();
+        for (code, mode) in to_release {
+            Self::release_key_code(code, mode);
+            self.pressed_keys.remove(&code);
+        }
+        if max_age.is_none() {
+            let buttons: Vec<MouseButton> = self.pressed_buttons.drain().collect();
+            released += buttons.len();
+            for button in buttons {
+                let flag = match button {
+                    MouseButton::Left => MOUSEEVENTF_LEFTUP,
+                    MouseButton::Right => MOUSEEVENTF_RIGHTUP,
+                    MouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
+                };
+                Self::mouse_raw(0, flag);
+            }
+            // 同步修饰键状态可能残留未登记的按下标志，统一抬起并清零。
+            for (code, active) in [
+                (KeyCode::ControlLeft, self.ctrl),
+                (KeyCode::ShiftLeft, self.shift),
+                (KeyCode::AltLeft, self.alt && !self.alt_right),
+                (KeyCode::AltRight, self.alt && self.alt_right),
+                (KeyCode::MetaLeft, self.meta),
+            ] {
+                if active {
+                    Self::key(code, false);
+                }
+            }
+            self.ctrl = false;
+            self.shift = false;
+            self.alt = false;
+            self.alt_right = false;
+            self.meta = false;
+        } else {
+            // 仅超时释放：根据剩余按下按键重新计算修饰键缓存状态。
+            let down = |code: KeyCode| self.pressed_keys.contains_key(&code);
+            self.ctrl = down(KeyCode::ControlLeft) || down(KeyCode::ControlRight);
+            self.shift = down(KeyCode::ShiftLeft) || down(KeyCode::ShiftRight);
+            self.alt = down(KeyCode::AltLeft) || down(KeyCode::AltRight);
+            self.alt_right = down(KeyCode::AltRight);
+            self.meta = down(KeyCode::MetaLeft) || down(KeyCode::MetaRight);
+        }
+        released
+    }
+
     /// 同步修饰键状态：只对发生变化的修饰键发送按下/抬起。
     fn sync_modifiers(&mut self, ctrl: bool, shift: bool, alt: bool, alt_right: bool, meta: bool) {
         if ctrl != self.ctrl {
             Self::key(KeyCode::ControlLeft, ctrl);
             self.ctrl = ctrl;
+            self.note_key(KeyCode::ControlLeft, KeyboardMode::Translate, ctrl);
         }
         if shift != self.shift {
             Self::key(KeyCode::ShiftLeft, shift);
             self.shift = shift;
+            self.note_key(KeyCode::ShiftLeft, KeyboardMode::Translate, shift);
         }
         let alt_key = if alt_right {
             KeyCode::AltRight
@@ -808,22 +891,31 @@ impl WindowsInputSink {
             Self::key(alt_key, alt);
             self.alt = alt;
             self.alt_right = alt && alt_right;
+            self.note_key(alt_key, KeyboardMode::Translate, alt);
+            if !alt {
+                self.pressed_keys.remove(&if alt_right {
+                    KeyCode::AltLeft
+                } else {
+                    KeyCode::AltRight
+                });
+            }
         } else if alt && alt_right != self.alt_right {
             // 左右 Alt 切换（例如按下/松开 AltGr）时先释放旧键再按新键
-            Self::key(
-                if self.alt_right {
-                    KeyCode::AltRight
-                } else {
-                    KeyCode::AltLeft
-                },
-                false,
-            );
+            let old_key = if self.alt_right {
+                KeyCode::AltRight
+            } else {
+                KeyCode::AltLeft
+            };
+            Self::key(old_key, false);
             Self::key(alt_key, true);
             self.alt_right = alt_right;
+            self.note_key(old_key, KeyboardMode::Translate, false);
+            self.note_key(alt_key, KeyboardMode::Translate, true);
         }
         if meta != self.meta {
             Self::key(KeyCode::MetaLeft, meta);
             self.meta = meta;
+            self.note_key(KeyCode::MetaLeft, KeyboardMode::Translate, meta);
         }
     }
 }
@@ -853,6 +945,11 @@ impl InputSink for WindowsInputSink {
                 // 先移到目标点，再按下/抬起，避免误点到上一次位置
                 self.mouse_abs(*x, *y, 0, 0);
                 Self::mouse_raw(0, flag);
+                if *pressed {
+                    self.pressed_buttons.insert(*button);
+                } else {
+                    self.pressed_buttons.remove(button);
+                }
             }
             InputEvent::MouseWheel { delta, x, y } => {
                 self.mouse_abs(*x, *y, 0, 0);
@@ -862,10 +959,13 @@ impl InputSink for WindowsInputSink {
                 code,
                 pressed,
                 mode,
-            } => match mode {
-                KeyboardMode::Map => Self::key_scancode(*code, *pressed),
-                KeyboardMode::Translate | KeyboardMode::Legacy => Self::key(*code, *pressed),
-            },
+            } => {
+                match mode {
+                    KeyboardMode::Map => Self::key_scancode(*code, *pressed),
+                    KeyboardMode::Translate | KeyboardMode::Legacy => Self::key(*code, *pressed),
+                }
+                self.note_key(*code, *mode, *pressed);
+            }
             InputEvent::Text { text } => {
                 Self::text(text);
             }
@@ -886,6 +986,21 @@ impl InputSink for WindowsInputSink {
         self.viewport_y = origin_y;
         self.viewport_w = width.max(1);
         self.viewport_h = height.max(1);
+    }
+
+    fn release_all(&mut self) -> usize {
+        self.release_keys_and_buttons(None)
+    }
+
+    fn release_stale(&mut self, max_age: Duration) -> usize {
+        self.release_keys_and_buttons(Some(max_age))
+    }
+}
+
+impl Drop for WindowsInputSink {
+    fn drop(&mut self) {
+        // 参照 RustDesk：会话结束或退出时必须抬起仍按下的键，避免远端粘键。
+        let _ = self.release_keys_and_buttons(None);
     }
 }
 
