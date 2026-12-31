@@ -158,6 +158,7 @@ fn active_client_view(client: ActiveClient) -> ActiveClientView {
         view_camera: client.is_view_camera(),
         file_transfer: client.is_file_transfer(),
         terminal: client.is_terminal(),
+        port_forward: client.is_port_forward(),
     }
 }
 

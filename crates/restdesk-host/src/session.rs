@@ -455,10 +455,52 @@ pub fn handle_connection(
     let view_camera = req.conn_type == ConnType::ViewCamera;
     let file_transfer = req.conn_type == ConnType::FileTransfer;
     let terminal = req.conn_type == ConnType::Terminal;
+    let port_forward = req.conn_type == ConnType::PortForward;
     let terminal_requested_service_id = req.terminal_service_id.clone();
     let terminal_requested_persistent = req.terminal_persistent;
     let client_info = session_guard.client();
     let permissions_handle = client_info.permissions_handle();
+    let mut port_forward_login_target: Option<String> = None;
+    if port_forward {
+        // 参照 RustDesk Port Forward 独立连接：仅需端口转发权限，登录时绑定唯一远端目标，
+        // 其余交互权限固定关闭
+        let current_permissions = client_info.permissions();
+        if !current_permissions.tunnel {
+            log::info!("被控端未允许端口转发，拒绝 {peer}");
+            reject(&mut conn, AuthFail::TunnelNotAllowed);
+            return;
+        }
+        match restdesk_protocol::port_forward::normalize_target(
+            &req.port_forward_host,
+            req.port_forward_port,
+        ) {
+            Ok((_, _, target)) => port_forward_login_target = Some(target),
+            Err(err) => {
+                log::info!(
+                    "端口转发登录目标无效（{}:{}）：{err}",
+                    req.port_forward_host,
+                    req.port_forward_port
+                );
+                reject(&mut conn, AuthFail::InvalidPortForwardTarget);
+                return;
+            }
+        }
+        client_info.mark_port_forward();
+        let restricted = Permissions {
+            keyboard_mouse: false,
+            clipboard: false,
+            file_transfer: false,
+            privacy_mode: false,
+            audio: false,
+            recording: false,
+            camera: false,
+            terminal: false,
+            tunnel: true,
+        };
+        *permissions_handle
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = restricted;
+    }
     if terminal {
         // 参照 RustDesk Terminal 独立连接：仅需远程终端权限，其余交互权限固定关闭
         let current_permissions = client_info.permissions();
@@ -537,13 +579,15 @@ pub fn handle_connection(
     let mut displays;
     let cur_display_raw: DisplayInfo;
     let screen: Box<dyn ScreenSource>;
-    if file_transfer || terminal {
-        // 独立文件传输/远程终端会话不枚举显示器、不创建采集源
+    if file_transfer || terminal || port_forward {
+        // 独立文件传输/远程终端/端口转发会话不枚举显示器、不创建采集源
         displays = Vec::new();
         cur_display_raw = DisplayInfo {
             index: 0,
             name: if terminal {
                 "远程终端".to_string()
+            } else if port_forward {
+                "端口转发".to_string()
             } else {
                 "文件传输".to_string()
             },
@@ -751,6 +795,8 @@ pub fn handle_connection(
             "文件传输"
         } else if terminal {
             "远程终端"
+        } else if port_forward {
+            "端口转发"
         } else {
             "屏幕"
         },
@@ -791,7 +837,7 @@ pub fn handle_connection(
     // 被控端自动录制传入会话（对应 RustDesk 的 allow-auto-record-incoming）：
     // 由被控端本机设置决定，不依赖主控端录制权限，录像写入被控端录像目录。
     let incoming_recorder: Option<Arc<RecorderSwitch>> =
-        if !file_transfer && !terminal && state.auto_record_incoming() {
+        if !file_transfer && !terminal && !port_forward && state.auto_record_incoming() {
             let switch = Arc::new(RecorderSwitch::new());
             let dir = state.recording_dir();
             match switch.start(
@@ -830,7 +876,7 @@ pub fn handle_connection(
     };
     let cursor_argb = str2color(&cursor_color_source, 0xff);
     let mut whiteboard: Option<restdesk_platform::WhiteboardHandle> = None;
-    let producer: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
+    let producer: Option<thread::JoinHandle<()>> = if file_transfer || terminal || port_forward {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -864,7 +910,7 @@ pub fn handle_connection(
             .map_err(|e| log::warn!("启动被控端推流线程失败: {e}"))
             .ok()
     };
-    let clip_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
+    let clip_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal || port_forward {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -894,7 +940,7 @@ pub fn handle_connection(
 
     // 主控端下发的音频开关（默认开启，与 RustDesk 一致）
     let controller_audio_on = Arc::new(AtomicBool::new(true));
-    let audio_thread = if !file_transfer && !terminal && backend.supports_audio() {
+    let audio_thread = if !file_transfer && !terminal && !port_forward && backend.supports_audio() {
         let backend = Arc::clone(&backend);
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
@@ -931,28 +977,29 @@ pub fn handle_connection(
         cur_display.width,
         cur_display.height,
     );
-    let privacy_monitor: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
-        None
-    } else {
-        let privacy = Arc::clone(&privacy);
-        let writer = Arc::clone(&writer);
-        let stop = Arc::clone(&stop);
-        let client_info = client_info.clone();
-        thread::Builder::new()
-            .name("restdesk-host-privacy".to_string())
-            .spawn(move || {
-                privacy_monitor_loop(&privacy, &writer, &stop, &client_info);
-            })
-            .map_err(|e| log::warn!("启动被控端隐私屏监视线程失败: {e}"))
-            .ok()
-    };
+    let privacy_monitor: Option<thread::JoinHandle<()>> =
+        if file_transfer || terminal || port_forward {
+            None
+        } else {
+            let privacy = Arc::clone(&privacy);
+            let writer = Arc::clone(&writer);
+            let stop = Arc::clone(&stop);
+            let client_info = client_info.clone();
+            thread::Builder::new()
+                .name("restdesk-host-privacy".to_string())
+                .spawn(move || {
+                    privacy_monitor_loop(&privacy, &writer, &stop, &client_info);
+                })
+                .map_err(|e| log::warn!("启动被控端隐私屏监视线程失败: {e}"))
+                .ok()
+        };
     let mut file_rx = FileReceiver::new(state.receive_dir().to_path_buf());
     // 本机 -> 主控端的文字聊天发送线程（参照 RustDesk 会话内文字聊天）
     let (host_chat_tx, host_chat_rx) = mpsc::channel::<String>();
-    if !file_transfer && !terminal {
+    if !file_transfer && !terminal && !port_forward {
         state.set_chat_sender(Some(host_chat_tx));
     }
-    let chat_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
+    let chat_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal || port_forward {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -1002,72 +1049,75 @@ pub fn handle_connection(
     let cancelled_downloads: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
     // 本机 -> 新控制端的切回控制端请求（仅通过切换回连建立的会话允许发送）
     let (switch_back_tx, switch_back_rx) = mpsc::channel::<()>();
-    if !file_transfer && !terminal {
+    if !file_transfer && !terminal && !port_forward {
         state.set_switch_back_sender(Some(switch_back_tx));
     }
-    let switch_back_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
-        None
-    } else {
-        let writer = Arc::clone(&writer);
-        let stop = Arc::clone(&stop);
-        thread::Builder::new()
-            .name("restdesk-host-switch-back".to_string())
-            .spawn(move || {
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match switch_back_rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(()) => {
-                            if write_locked(&writer, FrameKind::SwitchBack, b"").is_err() {
-                                log::debug!("发送切回控制端请求失败（连接已断开）");
-                                break;
-                            }
-                            log::info!("已向主控端发送切回控制端请求");
+    let switch_back_thread: Option<thread::JoinHandle<()>> =
+        if file_transfer || terminal || port_forward {
+            None
+        } else {
+            let writer = Arc::clone(&writer);
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("restdesk-host-switch-back".to_string())
+                .spawn(move || {
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        match switch_back_rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(()) => {
+                                if write_locked(&writer, FrameKind::SwitchBack, b"").is_err() {
+                                    log::debug!("发送切回控制端请求失败（连接已断开）");
+                                    break;
+                                }
+                                log::info!("已向主控端发送切回控制端请求");
+                            }
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
                     }
-                }
-            })
-            .map_err(|e| log::warn!("启动被控端切回线程失败: {e}"))
-            .ok()
-    };
+                })
+                .map_err(|e| log::warn!("启动被控端切回线程失败: {e}"))
+                .ok()
+        };
     // 远端鼠标光标同步线程：独立于推流循环，屏幕静止时也能持续发送位置与形状变化
-    let cursor_thread: Option<thread::JoinHandle<()>> = if file_transfer || view_camera || terminal
-    {
-        None
-    } else {
-        let backend = Arc::clone(&backend);
-        let writer = Arc::clone(&writer);
-        let stop = Arc::clone(&stop);
-        thread::Builder::new()
-            .name("restdesk-host-cursor".to_string())
-            .spawn(move || {
-                cursor_loop(&backend, &writer, &stop);
-            })
-            .map_err(|e| log::warn!("启动被控端光标线程失败: {e}"))
-            .ok()
-    };
+    let cursor_thread: Option<thread::JoinHandle<()>> =
+        if file_transfer || view_camera || terminal || port_forward {
+            None
+        } else {
+            let backend = Arc::clone(&backend);
+            let writer = Arc::clone(&writer);
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("restdesk-host-cursor".to_string())
+                .spawn(move || {
+                    cursor_loop(&backend, &writer, &stop);
+                })
+                .map_err(|e| log::warn!("启动被控端光标线程失败: {e}"))
+                .ok()
+        };
     let mut current_display = cur_display.clone();
     // 显示器/摄像头热插拔监视线程：列表变化时更新共享列表并推送 DisplayList
-    let display_list_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
-        None
-    } else {
-        let backend = Arc::clone(&backend);
-        let writer = Arc::clone(&writer);
-        let stop = Arc::clone(&stop);
-        let displays = Arc::clone(&displays);
-        thread::Builder::new()
-            .name("restdesk-host-displaylist".to_string())
-            .spawn(move || {
-                display_list_loop(&backend, &writer, &stop, &displays, view_camera);
-            })
-            .map_err(|e| log::warn!("启动被控端显示器热插拔监视线程失败: {e}"))
-            .ok()
-    };
+    let display_list_thread: Option<thread::JoinHandle<()>> =
+        if file_transfer || terminal || port_forward {
+            None
+        } else {
+            let backend = Arc::clone(&backend);
+            let writer = Arc::clone(&writer);
+            let stop = Arc::clone(&stop);
+            let displays = Arc::clone(&displays);
+            thread::Builder::new()
+                .name("restdesk-host-displaylist".to_string())
+                .spawn(move || {
+                    display_list_loop(&backend, &writer, &stop, &displays, view_camera);
+                })
+                .map_err(|e| log::warn!("启动被控端显示器热插拔监视线程失败: {e}"))
+                .ok()
+        };
     // 语音通话应答线程：轮询本机界面的接听/拒绝决定并回发 VoiceCallResponse
-    let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal {
+    let voice_thread: Option<thread::JoinHandle<()>> = if file_transfer || terminal || port_forward
+    {
         None
     } else {
         let writer = Arc::clone(&writer);
@@ -1202,9 +1252,10 @@ pub fn handle_connection(
     let mut voice_player: Option<AudioPlayer> = None;
     let mut current_index = display_index;
     let mut bye_reason = String::new();
-    // 当前会话端口转发多路复用状态（每条通道使用独立工作线程）
-    let port_forward =
-        crate::port_forward::PortForwardMux::new(Arc::clone(&writer), Arc::clone(&stop));
+    // 当前会话端口转发多路复用状态（仅独立端口转发连接创建，每条通道使用独立工作线程）
+    let port_forward_mux = port_forward_login_target.map(|target| {
+        crate::port_forward::PortForwardMux::new(Arc::clone(&writer), Arc::clone(&stop), target)
+    });
     // 主控端下发的“会话结束后锁定”选项（参照 RustDesk lock-after-session-end）
     let mut lock_after_session_end = false;
     // 主控端分块发送的大剪贴板文本/富文本重组状态
@@ -1251,6 +1302,15 @@ pub fn handle_connection(
                     ) =>
                 {
                     log::debug!("远程终端会话忽略非终端消息: {kind:?}");
+                }
+                // 参照 RustDesk：Port Forward 独立会话只允许端口转发通道与心跳/断开帧
+                _ if port_forward
+                    && !matches!(
+                        kind,
+                        FrameKind::Ping | FrameKind::Bye | FrameKind::PortForwardChannel
+                    ) =>
+                {
+                    log::debug!("端口转发会话忽略非端口转发的消息: {kind:?}");
                 }
                 FrameKind::Input => match decode_msg::<InputEvent>(&payload) {
                     Ok(ev) => {
@@ -1375,11 +1435,15 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::PortForwardChannel => {
-                    if let Ok(msg) = decode_msg::<PortForwardChannel>(&payload) {
-                        // 参照 RustDesk：隧道权限仅在 open 时实时求值
-                        port_forward.handle(msg, || {
-                            permission_enabled(&permissions_handle, PermissionKind::Tunnel)
-                        });
+                    if let Some(port_forward) = port_forward_mux.as_ref() {
+                        if let Ok(msg) = decode_msg::<PortForwardChannel>(&payload) {
+                            // 参照 RustDesk：隧道权限仅在 open 时实时求值
+                            port_forward.handle(msg, || {
+                                permission_enabled(&permissions_handle, PermissionKind::Tunnel)
+                            });
+                        }
+                    } else {
+                        log::debug!("非端口转发会话收到端口转发通道帧，忽略");
                     }
                 }
                 FrameKind::DirRequest => {
@@ -1493,7 +1557,12 @@ pub fn handle_connection(
                         }
                         if let Some(enabled) = msg.show_my_cursor {
                             // 参照 RustDesk：show_my_cursor 切换被控端本机屏幕上的白板覆盖层
-                            if enabled && !file_transfer && !view_camera {
+                            if enabled
+                                && !file_transfer
+                                && !view_camera
+                                && !terminal
+                                && !port_forward
+                            {
                                 if whiteboard.is_none() {
                                     match backend.create_whiteboard() {
                                         Ok(handle) => {
@@ -2039,7 +2108,9 @@ pub fn handle_connection(
 
     // ---- 9. 收尾：通知其他线程退出并等待回收 ----
     stop.store(true, Ordering::Relaxed);
-    port_forward.close_all();
+    if let Some(port_forward) = port_forward_mux.as_ref() {
+        port_forward.close_all();
+    }
     writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     conn.shutdown();
     if let Some(h) = producer {

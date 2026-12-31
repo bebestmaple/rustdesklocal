@@ -402,6 +402,10 @@ impl RustDeskLocalApp {
                                             "正在查看摄像头"
                                         } else if client.file_transfer {
                                             "正在传输文件"
+                                        } else if client.terminal {
+                                            "正在远程终端"
+                                        } else if client.port_forward {
+                                            "正在端口转发"
                                         } else {
                                             "正在被控"
                                         },
@@ -415,7 +419,7 @@ impl RustDeskLocalApp {
                                     "已持续：{} 秒",
                                     client.elapsed_secs
                                 )));
-                                if !client.file_transfer && !client.terminal {
+                                if !client.file_transfer && !client.terminal && !client.port_forward {
                                     ui.label(theme::muted(format!(
                                         "已推送：{} 帧 · {} · {:.1} fps",
                                         client.frames,
@@ -476,6 +480,23 @@ impl RustDeskLocalApp {
                                             );
                                         }
                                     }
+                                } else if client.port_forward {
+                                    ui.label(theme::muted(format!(
+                                        "传输加密：{}",
+                                        if client.encrypted { "加密" } else { "明文" }
+                                    )));
+                                    let mut tunnel = client.permissions.tunnel;
+                                    if ui.checkbox(&mut tunnel, "端口转发").changed() {
+                                        if let Err(e) = self.host_set_active_permission(
+                                            PermissionKind::Tunnel,
+                                            tunnel,
+                                        ) {
+                                            self.push_toast(
+                                                format!("切换会话权限失败：{e}"),
+                                                true,
+                                            );
+                                        }
+                                    }
                                 } else {
                                     ui.label(theme::muted(format!(
                                         "隐私屏：{}",
@@ -507,6 +528,7 @@ impl RustDeskLocalApp {
                                 if !client.view_camera
                                     && !client.file_transfer
                                     && !client.terminal
+                                    && !client.port_forward
                                     && ui.button("打开文字聊天").clicked()
                                 {
                                     self.host_chat_open = true;
@@ -514,6 +536,7 @@ impl RustDeskLocalApp {
                                 if !client.view_camera
                                     && !client.file_transfer
                                     && !client.terminal
+                                    && !client.port_forward
                                     && client.from_switch
                                 {
                                     ui.add_space(4.0);

@@ -114,6 +114,8 @@ pub enum ConnType {
     FileTransfer,
     /// 远程终端（参照 RustDesk 的 Terminal 独立连接，仅收发终端数据与窗口尺寸）
     Terminal,
+    /// 端口转发（参照 RustDesk 的 Port Forward 独立连接，登录时绑定唯一远端目标）
+    PortForward,
 }
 
 impl ConnType {
@@ -124,6 +126,7 @@ impl ConnType {
             Self::ViewCamera => 1,
             Self::FileTransfer => 2,
             Self::Terminal => 3,
+            Self::PortForward => 4,
         }
     }
 }
@@ -332,6 +335,10 @@ pub struct AuthRequest {
     pub terminal_service_id: String,
     /// 远程终端是否请求断线后保留会话（参照 RustDesk 的 terminal_persistent 选项）
     pub terminal_persistent: bool,
+    /// 端口转发登录时绑定的远端目标主机（对应 RustDesk `PortForward.host`，空表示 localhost）
+    pub port_forward_host: String,
+    /// 端口转发登录时绑定的远端目标端口（对应 RustDesk `PortForward.port`）
+    pub port_forward_port: u32,
 }
 
 /// 受信任设备令牌（被控端通过双重认证后下发给主控端，后续连接可跳过 2FA）。
@@ -394,6 +401,10 @@ pub enum AuthFail {
     FileTransferNotAllowed,
     /// 被控端未授予远程终端权限
     TerminalNotAllowed,
+    /// 被控端未授予端口转发（隧道）权限
+    TunnelNotAllowed,
+    /// 端口转发登录目标非法（主机为空或端口超出 1-65535）
+    InvalidPortForwardTarget,
     /// 握手密钥参数非法或 transcript 签名失败
     HandshakeFailed,
 }
@@ -419,6 +430,8 @@ impl AuthFail {
             Self::CameraUnavailable => "被控端没有可用的摄像头",
             Self::FileTransferNotAllowed => "被控端未允许文件传输",
             Self::TerminalNotAllowed => "被控端未允许远程终端",
+            Self::TunnelNotAllowed => "被控端未允许端口转发",
+            Self::InvalidPortForwardTarget => "端口转发目标地址无效",
             Self::HandshakeFailed => "握手密钥参数非法或身份签名校验失败",
         }
     }

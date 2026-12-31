@@ -38,6 +38,7 @@ mod file_manager_ui;
 mod file_transfer;
 mod file_transfer_ui;
 mod individual;
+mod port_forward;
 mod shortcuts;
 mod terminal;
 mod view;
@@ -877,9 +878,7 @@ pub struct SessionView {
     chat_log: Vec<ChatLine>,
     /// 聊天窗口关闭时收到的未读消息数
     chat_unread: usize,
-    /// 端口转发窗口是否打开
-    port_forward_open: bool,
-    /// 端口转发输入的远端目标地址（`主机:端口`）
+    /// 端口转发会话登录时绑定的远端目标（`主机:端口`，只读）
     port_forward_target: String,
     /// 端口转发输入的本地监听端口（留空自动选择）
     port_forward_local_port: String,
@@ -913,6 +912,8 @@ pub struct SessionView {
     file_transfer: bool,
     /// 是否为远程终端会话（参照 RustDesk Terminal）
     terminal: bool,
+    /// 是否为独立端口转发会话（参照 RustDesk Port Forward）
+    port_forward: bool,
     /// 远程终端是否断线后保留（对应 RustDesk terminal_persistent）
     terminal_persistent: bool,
     /// 远程终端多个标签页与当前活动终端状态
@@ -937,11 +938,13 @@ impl SessionView {
         let view_camera = session.is_view_camera();
         let file_transfer = session.is_file_transfer();
         let terminal = session.is_terminal();
+        let port_forward = session.is_port_forward();
+        let port_forward_target = session.port_forward_target().unwrap_or("").to_string();
         let terminal_persistent = session.terminal_persistent();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
         let mut displays = info.displays.clone();
-        if displays.is_empty() && !file_transfer && !terminal {
+        if displays.is_empty() && !file_transfer && !terminal && !port_forward {
             displays.push(DisplayInfo {
                 index: info.display_index,
                 name: if view_camera {
@@ -960,6 +963,7 @@ impl SessionView {
         if !view_camera
             && !file_transfer
             && !terminal
+            && !port_forward
             && let Some(merged) = merged_display_info(&displays)
         {
             displays.push(merged);
@@ -968,10 +972,14 @@ impl SessionView {
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
         // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头、文件传输与终端会话不启用
-        let audio_allowed =
-            !view_camera && !file_transfer && !terminal && session.permissions().audio;
+        let audio_allowed = !view_camera
+            && !file_transfer
+            && !terminal
+            && !port_forward
+            && session.permissions().audio;
         let audio_enabled = audio_allowed;
-        let recording_allowed = !file_transfer && !terminal && session.permissions().recording;
+        let recording_allowed =
+            !file_transfer && !terminal && !port_forward && session.permissions().recording;
         let video_codec_preference = session.video_codec_preference();
         let video_codec_switchable = session.video_codecs_enabled();
         let current_video_codec = session.video_codec();
@@ -985,7 +993,7 @@ impl SessionView {
             texture_size: (0, 0),
             error: None,
             stats: SessionStats::new(Instant::now()),
-            clipboard_sync: !view_camera && !file_transfer && !terminal,
+            clipboard_sync: !view_camera && !file_transfer && !terminal && !port_forward,
             local_clipboard,
             last_clip_seq,
             last_synced_multi: None,
@@ -1046,8 +1054,7 @@ impl SessionView {
             chat_input: String::new(),
             chat_log: Vec::new(),
             chat_unread: 0,
-            port_forward_open: false,
-            port_forward_target: String::new(),
+            port_forward_target,
             port_forward_local_port: String::new(),
             port_forward_bindings: Vec::new(),
             port_forward_error: None,
@@ -1064,6 +1071,7 @@ impl SessionView {
             view_camera,
             file_transfer,
             terminal,
+            port_forward,
             terminal_persistent,
             terminal_ui: terminal::TerminalUi::new(),
             recording_dir,
@@ -1480,6 +1488,8 @@ impl SessionView {
                         let mut next = list;
                         if !self.view_camera
                             && !self.file_transfer
+                            && !self.terminal
+                            && !self.port_forward
                             && let Some(merged) = merged_display_info(&next)
                         {
                             next.push(merged);
@@ -1519,15 +1529,21 @@ impl SessionView {
                 }
                 Ok(ClientEvent::PermissionsChanged(perms)) => {
                     let was_recording_allowed = self.recording_allowed;
-                    self.recording_allowed =
-                        !self.file_transfer && !self.terminal && perms.recording;
+                    self.recording_allowed = !self.file_transfer
+                        && !self.terminal
+                        && !self.port_forward
+                        && perms.recording;
                     self.clipboard_sync = !self.view_camera
                         && !self.file_transfer
                         && !self.terminal
+                        && !self.port_forward
                         && perms.clipboard;
                     let was_audio_allowed = self.audio_allowed;
-                    self.audio_allowed =
-                        !self.view_camera && !self.file_transfer && !self.terminal && perms.audio;
+                    self.audio_allowed = !self.view_camera
+                        && !self.file_transfer
+                        && !self.terminal
+                        && !self.port_forward
+                        && perms.audio;
                     if self.terminal && !perms.terminal {
                         // 被控端收回终端权限：清空全部终端标签并展示提示
                         self.terminal_ui.revoke_permission();

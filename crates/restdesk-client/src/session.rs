@@ -306,6 +306,10 @@ pub struct ConnectOptions {
     pub terminal_service_id: String,
     /// 远程终端是否请求断线后保留会话（参照 RustDesk terminal_persistent）
     pub terminal_persistent: bool,
+    /// 端口转发登录绑定的远端目标主机（空表示 localhost）
+    pub port_forward_host: String,
+    /// 端口转发登录绑定的远端目标端口
+    pub port_forward_port: u32,
 }
 
 impl ConnectOptions {
@@ -333,7 +337,16 @@ impl ConnectOptions {
             video_codec_preference: VideoCodecPreference::Auto,
             terminal_service_id: String::new(),
             terminal_persistent: true,
+            port_forward_host: String::new(),
+            port_forward_port: 0,
         }
+    }
+
+    /// 设置端口转发登录目标（参照 RustDesk 登录时绑定唯一远端目标，后续通道只能打开该目标）。
+    pub fn with_port_forward_target(mut self, host: impl Into<String>, port: u32) -> Self {
+        self.port_forward_host = host.into();
+        self.port_forward_port = port;
+        self
     }
 
     /// 设置按被控端设备码固定的身份公钥表（设备码 -> 公钥十六进制）。
@@ -817,6 +830,8 @@ pub struct ClientSession {
     terminal_persistent: bool,
     /// 本次会话连接的目标地址（用于桌面端按地址保存终端持久服务编号）
     remote_addr: String,
+    /// 本次独立端口转发会话登录时绑定的目标（`主机:端口`）
+    port_forward_target: Option<String>,
 }
 
 impl ClientSession {
@@ -898,6 +913,20 @@ impl ClientSession {
             .map(|grant| grant.token.clone())
             .unwrap_or_default();
         let view_camera = options.conn_type == ConnType::ViewCamera;
+        // 独立端口转发会话在登录时绑定唯一远端目标（参照 RustDesk PortForward 登录选项）
+        let port_forward = options.conn_type == ConnType::PortForward;
+        let (pf_host, pf_port, pf_target) = if port_forward {
+            match restdesk_protocol::port_forward::normalize_target(
+                &options.port_forward_host,
+                options.port_forward_port,
+            ) {
+                Ok((host, port, target)) => (host, port, target),
+                Err(e) => return Err(ConnectError::Protocol(e)),
+            }
+        } else {
+            (String::new(), 0, String::new())
+        };
+        let port_forward_target = if port_forward { Some(pf_target) } else { None };
         // 仅向被控端通告本机实际具备解码能力的格式，顺序由编解码器偏好与硬件开关决定：
         // 自动按 RustDesk 顺序 H.265 > H.264 > AV1 > VP9 > VP8，关闭硬件编解码后为软件 AV1/VP9/VP8。
         let advertised_video_codecs: Vec<VideoCodecKind> = if options.video_codecs_enabled {
@@ -926,6 +955,8 @@ impl ClientSession {
             video_codecs: advertised_video_codecs.clone(),
             terminal_service_id: options.terminal_service_id.trim().to_string(),
             terminal_persistent: options.terminal_persistent,
+            port_forward_host: pf_host,
+            port_forward_port: pf_port,
         };
         if !is_switch && challenge.approval_mode.requires_click() {
             conn.set_read_timeout(Some(APPROVAL_WAIT_TIMEOUT))?;
@@ -1093,6 +1124,7 @@ impl ClientSession {
             terminal_service_id,
             terminal_persistent: options.terminal_persistent,
             remote_addr,
+            port_forward_target,
         })
     }
 
@@ -1229,6 +1261,16 @@ impl ClientSession {
     /// 本次会话是否为远程终端会话（参照 RustDesk Terminal 连接）。
     pub fn is_terminal(&self) -> bool {
         self.info.conn_type == ConnType::Terminal
+    }
+
+    /// 本次会话是否为独立端口转发会话（参照 RustDesk Port Forward 连接）。
+    pub fn is_port_forward(&self) -> bool {
+        self.info.conn_type == ConnType::PortForward
+    }
+
+    /// 独立端口转发会话登录时绑定的远端目标（`主机:端口`）。
+    pub fn port_forward_target(&self) -> Option<&str> {
+        self.port_forward_target.as_deref()
     }
 
     /// 发送一条终端操作帧（TerminalAction）。

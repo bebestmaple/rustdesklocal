@@ -454,6 +454,8 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         video_codecs: Vec::new(),
         terminal_service_id: String::new(),
         terminal_persistent: false,
+        port_forward_host: String::new(),
+        port_forward_port: 0,
     };
     conn.write_frame(FrameKind::Auth, &encode_msg(&req).unwrap())
         .unwrap();
@@ -2346,12 +2348,23 @@ fn 端口转发回环回显并拒绝非局域网目标() {
         let _ = stream.shutdown(Shutdown::Both);
     });
 
-    let mut session =
-        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let mut pf_opts = ConnectOptions::new(addr, "880012", "主控端")
+        .with_port_forward_target(echo_addr.ip().to_string(), echo_addr.port() as u32);
+    pf_opts.conn_type = ConnType::PortForward;
+    let mut session = ClientSession::connect(pf_opts).unwrap();
+    assert!(session.is_port_forward());
+    assert_eq!(
+        session.port_forward_target(),
+        Some(echo_addr.to_string().as_str())
+    );
     let pf = session.port_forward();
 
-    // 非局域网目标由被控端拒绝
-    assert!(pf.open("8.8.8.8:53").is_err());
+    // 与登录目标不一致的远端目标由被控端拒绝
+    let mismatch = pf.open("8.8.8.8:53").unwrap_err();
+    assert!(
+        mismatch.contains("未授权"),
+        "应提示目标未授权，实际：{mismatch}"
+    );
 
     // 回环目标经被控端转发，数据双向回显
     let (id, rx) = pf.open(&echo_addr.to_string()).expect("应建立端口转发");
@@ -2391,8 +2404,10 @@ fn 端口转发多通道窗口流控并实时校验收回隧道权限() {
         }
     });
 
-    let mut session =
-        ClientSession::connect(ConnectOptions::new(addr, "880012", "主控端")).unwrap();
+    let mut pf_opts = ConnectOptions::new(addr, "880012", "主控端")
+        .with_port_forward_target(echo_addr.ip().to_string(), echo_addr.port() as u32);
+    pf_opts.conn_type = ConnType::PortForward;
+    let mut session = ClientSession::connect(pf_opts).unwrap();
     let pf = session.port_forward();
 
     // 第一条通道传输 1 MiB：超过单通道窗口，双方都必须依赖 window_update 推进
@@ -2443,6 +2458,42 @@ fn 端口转发多通道窗口流控并实时校验收回隧道权限() {
     pf.close(id2);
     accept_thread.join().unwrap();
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 端口转发登录时校验隧道权限并拒绝非法目标() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+
+    // 被控端收回端口转发权限后，独立端口转发连接在登录阶段即被拒绝
+    let mut perms = Permissions::all();
+    perms.tunnel = false;
+    state.set_default_permissions(perms);
+    let mut denied =
+        ConnectOptions::new(addr, "880012", "主控端").with_port_forward_target("127.0.0.1", 80);
+    denied.conn_type = ConnType::PortForward;
+    assert!(matches!(
+        ClientSession::connect(denied),
+        Err(ConnectError::Auth(AuthFail::TunnelNotAllowed))
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || !state.is_busy()),
+        "被拒绝的登录不应残留会话占位"
+    );
+    // 权限恢复后，端口为 0 的非法目标在主控端登录前即被拒绝，不发起网络连接
+    state.set_default_permissions(Permissions::all());
+    let mut invalid =
+        ConnectOptions::new(addr, "880012", "主控端").with_port_forward_target("127.0.0.1", 0);
+    invalid.conn_type = ConnType::PortForward;
+    match ClientSession::connect(invalid) {
+        Err(ConnectError::Protocol(msg)) => {
+            assert!(msg.contains("1-65535"), "意外错误：{msg}");
+        }
+        Ok(_) => panic!("非法目标不应连接成功"),
+        Err(e) => panic!("期望目标端口校验失败，实际 {e}"),
+    }
+    assert!(!state.is_busy(), "非法目标登录不应残留会话占位");
     host.stop();
 }
 

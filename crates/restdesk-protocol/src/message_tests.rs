@@ -193,6 +193,8 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         ],
         terminal_service_id: "ts_abc".into(),
         terminal_persistent: true,
+        port_forward_host: "localhost".into(),
+        port_forward_port: 3389,
     };
     let bytes = encode_msg(&req).unwrap();
     assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
@@ -214,6 +216,8 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
     assert!(back.video_codecs.is_empty());
     assert_eq!(back.terminal_service_id, "");
     assert!(!back.terminal_persistent);
+    assert_eq!(back.port_forward_host, "");
+    assert_eq!(back.port_forward_port, 0);
     assert_eq!(
         decode_msg::<AuthRequest>(&encode_msg(&req).unwrap())
             .unwrap()
@@ -259,8 +263,13 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         "切换控制端授权无效、已使用或已过期"
     );
 
-    // 摄像头与文件传输连接类型可往返
-    for conn_type in [ConnType::ViewCamera, ConnType::FileTransfer] {
+    // 摄像头、文件传输、终端与端口转发连接类型可往返
+    for conn_type in [
+        ConnType::ViewCamera,
+        ConnType::FileTransfer,
+        ConnType::Terminal,
+        ConnType::PortForward,
+    ] {
         let m = AuthRequest {
             conn_type,
             ..req.clone()
@@ -268,6 +277,28 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         let back: AuthRequest = decode_msg(&encode_msg(&m).unwrap()).unwrap();
         assert_eq!(back.conn_type, conn_type);
     }
+    assert_eq!(ConnType::PortForward.code(), 4);
+    assert_eq!(i32::from(ConnType::PortForward), 4);
+    assert_eq!(
+        AuthFail::TunnelNotAllowed.zh_message(),
+        "被控端未允许端口转发"
+    );
+    assert_eq!(
+        AuthFail::InvalidPortForwardTarget.zh_message(),
+        "端口转发目标地址无效"
+    );
+    // 端口转发目标规范化：空主机默认 localhost，IPv6 加方括号，端口必须 1-65535
+    assert_eq!(
+        crate::normalize_target("", 3389).unwrap(),
+        ("localhost".to_string(), 3389, "localhost:3389".to_string())
+    );
+    assert_eq!(
+        crate::normalize_target("[::1]", 22).unwrap(),
+        ("::1".to_string(), 22, "[::1]:22".to_string())
+    );
+    assert!(crate::normalize_target("localhost", 0).is_err());
+    assert!(crate::normalize_target("localhost", 70_000).is_err());
+    assert!(crate::normalize_target("a b", 80).is_err());
     assert_eq!(
         AuthFail::FileTransferNotAllowed.zh_message(),
         "被控端未允许文件传输"

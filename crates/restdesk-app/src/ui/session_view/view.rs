@@ -62,6 +62,9 @@ impl SessionView {
         if self.terminal {
             return self.show_terminal(ui);
         }
+        if self.port_forward {
+            return self.show_port_forward(ui);
+        }
         let mut action = SessionAction::None;
 
         // 支持把文件或目录直接拖进窗口发送到被控端
@@ -439,9 +442,6 @@ impl SessionView {
                     {
                         open_file_manager = true;
                     }
-                    if ui.button("端口转发").on_hover_text("端口转发").clicked() {
-                        self.port_forward_open = true;
-                    }
                     let path_label = if self.download_panel {
                         "收起远端下载"
                     } else {
@@ -597,7 +597,6 @@ impl SessionView {
         self.show_file_manager(ui.ctx());
         // 文字聊天窗口
         self.show_chat_window(ui.ctx());
-        self.show_port_forward_window(ui.ctx());
         if self.system_action_confirm == Some(SystemActionKind::Restart) {
             egui::Window::new("远程重启")
                 .collapsible(false)

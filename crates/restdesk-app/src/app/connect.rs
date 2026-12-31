@@ -236,6 +236,33 @@ impl RustDeskLocalApp {
         let file_transfer = dialog.file_transfer;
         let terminal = dialog.terminal;
         let terminal_persistent = dialog.terminal_persistent;
+        // 独立端口转发连接：登录时绑定唯一远端目标（参照 RustDesk Port Forward）
+        let (port_forward_host, port_forward_port) = if dialog.port_forward {
+            let port_text = dialog.port_forward_port.trim();
+            let port = match port_text.parse::<u32>() {
+                Ok(p) if (1..=65_535).contains(&p) => p,
+                _ => {
+                    dialog.error = Some("端口转发目标端口必须是 1-65535".to_string());
+                    return;
+                }
+            };
+            match restdesk_protocol::port_forward::normalize_target(
+                dialog.port_forward_host.trim(),
+                port,
+            ) {
+                Ok((host, port, _)) => (host, port),
+                Err(msg) => {
+                    dialog.error = Some(msg);
+                    return;
+                }
+            }
+        } else {
+            (String::new(), 0)
+        };
+        let port_forward_flag = dialog.port_forward;
+        if dialog.port_forward {
+            dialog.port_forward_host = port_forward_host.clone();
+        }
         // 已经与该地址建立过持久终端时，重连自动携带上次的终端服务编号以恢复原 shell
         let terminal_service_id = if terminal {
             self.cfg
@@ -282,9 +309,13 @@ impl RustDeskLocalApp {
                     restdesk_protocol::ConnType::FileTransfer
                 } else if terminal {
                     restdesk_protocol::ConnType::Terminal
+                } else if port_forward_flag {
+                    restdesk_protocol::ConnType::PortForward
                 } else {
                     restdesk_protocol::ConnType::Desktop
                 };
+                opts.port_forward_host = port_forward_host;
+                opts.port_forward_port = port_forward_port;
                 opts.terminal_service_id = terminal_service_id;
                 opts.terminal_persistent = terminal_persistent;
                 let result = ClientSession::connect(opts);
@@ -320,6 +351,9 @@ impl RustDeskLocalApp {
             file_transfer: false,
             terminal: false,
             terminal_persistent: true,
+            port_forward: false,
+            port_forward_host: "localhost".to_string(),
+            port_forward_port: "3389".to_string(),
             error: None,
             busy: false,
         });
@@ -395,6 +429,7 @@ impl RustDeskLocalApp {
                 if cam.changed() && dialog.view_camera {
                     dialog.file_transfer = false;
                     dialog.terminal = false;
+                    dialog.port_forward = false;
                 }
                 let ft = ui.add_enabled(
                     !dialog.busy,
@@ -403,6 +438,7 @@ impl RustDeskLocalApp {
                 if ft.changed() && dialog.file_transfer {
                     dialog.view_camera = false;
                     dialog.terminal = false;
+                    dialog.port_forward = false;
                 }
                 let term = ui.add_enabled(
                     !dialog.busy,
@@ -411,6 +447,18 @@ impl RustDeskLocalApp {
                 if term.changed() && dialog.terminal {
                     dialog.view_camera = false;
                     dialog.file_transfer = false;
+                    dialog.port_forward = false;
+                }
+                let pf = ui
+                    .add_enabled(
+                        !dialog.busy,
+                        egui::Checkbox::new(&mut dialog.port_forward, "端口转发"),
+                    )
+                    .on_hover_text("连接后仅建立端口转发隧道，不进入桌面控制");
+                if pf.changed() && dialog.port_forward {
+                    dialog.view_camera = false;
+                    dialog.file_transfer = false;
+                    dialog.terminal = false;
                 }
                 if dialog.terminal {
                     ui.add_enabled(
@@ -420,6 +468,25 @@ impl RustDeskLocalApp {
                     .on_hover_text("重新连接同一地址时恢复原 shell，并重放断线前的最近输出");
                 }
             });
+            if dialog.port_forward {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("转发目标").size(13.0));
+                    ui.add_enabled(
+                        !dialog.busy,
+                        egui::TextEdit::singleline(&mut dialog.port_forward_host)
+                            .hint_text("远端主机，留空为 localhost")
+                            .desired_width(190.0),
+                    );
+                    ui.label(":");
+                    ui.add_enabled(
+                        !dialog.busy,
+                        egui::TextEdit::singleline(&mut dialog.port_forward_port)
+                            .hint_text("端口")
+                            .desired_width(70.0),
+                    );
+                });
+            }
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {

@@ -95,99 +95,25 @@ impl SessionView {
         }
     }
 
-    /// 绘制端口转发窗口（参照 RustDesk 端口转发）。
-    pub(super) fn show_port_forward_window(&mut self, ctx: &egui::Context) {
-        if !self.port_forward_open {
-            return;
-        }
-        let mut open = true;
-        let mut start = false;
-        let mut stop_indices: Vec<usize> = Vec::new();
-        egui::Window::new("端口转发")
-            .open(&mut open)
-            .default_size([480.0, 320.0])
-            .min_size([380.0, 240.0])
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("远端目标");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.port_forward_target)
-                            .hint_text("IP:端口，如 127.0.0.1:3389")
-                            .desired_width(250.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("本地端口");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.port_forward_local_port)
-                            .hint_text("留空自动选择")
-                            .desired_width(100.0),
-                    );
-                    if ui.add(theme::primary_button("开始转发")).clicked() {
-                        start = true;
-                    }
-                });
-                if let Some(err) = &self.port_forward_error {
-                    ui.label(RichText::new(err.clone()).color(colors::DANGER));
-                }
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(190.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.port_forward_bindings.is_empty() {
-                            ui.label(theme::muted("暂无端口转发"));
-                        }
-                        for (idx, binding) in self.port_forward_bindings.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "127.0.0.1:{} → {}",
-                                    binding.local_port(),
-                                    binding.target()
-                                ));
-                                if ui.button("停止").clicked() {
-                                    stop_indices.push(idx);
-                                }
-                            });
-                        }
-                    });
-            });
-        if !open {
-            self.port_forward_open = false;
-        }
-        for idx in stop_indices.into_iter().rev() {
-            let mut binding = self.port_forward_bindings.remove(idx);
-            binding.stop();
-        }
-        if start {
-            self.start_port_forward();
-        }
-    }
-
-    /// 根据窗口输入启动一条本地端口转发。
+    /// 根据输入启动一条本地端口转发（本地端口必须为 1-65535，参照 RustDesk 端口转发页面）。
     pub(super) fn start_port_forward(&mut self) {
         let target = self.port_forward_target.trim().to_string();
         if target.is_empty() {
-            self.port_forward_error = Some("请输入被控端可达的目标地址（主机:端口）".to_string());
+            self.port_forward_error = Some("缺少端口转发目标".to_string());
             return;
         }
         let port_text = self.port_forward_local_port.trim();
-        let local_port = if port_text.is_empty() {
-            0u16
-        } else {
-            match port_text.parse::<u16>() {
-                Ok(p) => p,
-                Err(_) => {
-                    self.port_forward_error =
-                        Some("本地端口必须是 0-65535 之间的整数（留空自动选择）".to_string());
-                    return;
-                }
+        let local_port = match port_text.parse::<u16>() {
+            Ok(p) if p >= 1 => p,
+            _ => {
+                self.port_forward_error = Some("本地端口必须是 1-65535 之间的整数".to_string());
+                return;
             }
         };
         match PortForwardBinding::start(self.session.port_forward(), local_port, target.clone()) {
             Ok(binding) => {
                 let port = binding.local_port();
+                self.port_forward_local_port.clear();
                 self.port_forward_bindings.push(binding);
                 self.port_forward_error = None;
                 self.set_notice(format!("端口转发已启动：127.0.0.1:{port} → {target}"));
@@ -195,6 +121,14 @@ impl SessionView {
             Err(e) => {
                 self.port_forward_error = Some(e);
             }
+        }
+    }
+
+    /// 停止并移除指定序号的本地端口转发绑定。
+    pub(super) fn stop_port_forward(&mut self, idx: usize) {
+        if idx < self.port_forward_bindings.len() {
+            let mut binding = self.port_forward_bindings.remove(idx);
+            binding.stop();
         }
     }
 

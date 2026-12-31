@@ -1,0 +1,130 @@
+use super::*;
+
+impl SessionView {
+    /// 绘制独立端口转发会话界面（参照 RustDesk PortForwardPage：登录后添加本地端口映射，
+    /// 远端目标固定为登录时绑定的目标，不再在页面内编辑）。
+    pub(super) fn show_port_forward(&mut self, ui: &mut egui::Ui) -> SessionAction {
+        let mut action = SessionAction::None;
+        let mut start = false;
+        let mut enter_pressed = false;
+        let mut stop_index: Option<usize> = None;
+        let tunnel_allowed = self.session.permissions().tunnel;
+
+        egui::Panel::top("restdesk-port-forward-toolbar")
+            .frame(
+                Frame::NONE
+                    .fill(colors::PANEL)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(1.0, colors::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("● 已连接").color(colors::SUCCESS).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "端口转发  ·  {}  ·  设备码 {}",
+                            self.info.hostname, self.info.device_id
+                        ))
+                        .strong(),
+                    );
+                    let enc_text = if self.session.is_encrypted() {
+                        "帧级加密"
+                    } else {
+                        "明文传输"
+                    };
+                    let enc_color = if self.session.is_encrypted() {
+                        colors::SUCCESS
+                    } else {
+                        colors::WARN
+                    };
+                    ui.label(RichText::new(enc_text).color(enc_color).small());
+                    if let Some((text, until)) = &self.notice {
+                        if Instant::now() < *until {
+                            ui.label(RichText::new(text.clone()).color(colors::WARN).small());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::danger_button("断开连接")).clicked() {
+                            self.session.close();
+                            action = SessionAction::Disconnect;
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(colors::CANVAS))
+            .show(ui, |ui| {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(640.0);
+                    ui.label(RichText::new("端口转发").strong().size(20.0));
+                    ui.add_space(4.0);
+                    ui.label(theme::muted(format!(
+                        "远端目标：{}（登录时绑定，所有映射共用此目标）",
+                        self.port_forward_target
+                    )));
+                    if !tunnel_allowed {
+                        ui.label(
+                            RichText::new(
+                                "被控端已收回端口转发权限：现有映射继续转发，但无法新建映射",
+                            )
+                            .color(colors::WARN)
+                            .small(),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label("本地端口");
+                        let edit = ui.add_enabled(
+                            tunnel_allowed,
+                            egui::TextEdit::singleline(&mut self.port_forward_local_port)
+                                .hint_text("1-65535")
+                                .desired_width(100.0),
+                        );
+                        enter_pressed =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui
+                            .add_enabled(tunnel_allowed, egui::Button::new("添加映射"))
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                        if let Some(err) = &self.port_forward_error {
+                            ui.label(RichText::new(err.clone()).color(colors::DANGER));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.port_forward_bindings.is_empty() {
+                                ui.add_space(20.0);
+                                ui.label(theme::muted("暂无端口转发映射，请输入本地端口后添加"));
+                                return;
+                            }
+                            for (idx, binding) in self.port_forward_bindings.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("127.0.0.1:{}", binding.local_port()));
+                                    ui.label("→");
+                                    ui.label(binding.target());
+                                    if ui.button("移除").clicked() {
+                                        stop_index = Some(idx);
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+
+        if let Some(idx) = stop_index {
+            self.stop_port_forward(idx);
+        }
+        if start || enter_pressed {
+            self.start_port_forward();
+        }
+        action
+    }
+}

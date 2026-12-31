@@ -38,6 +38,35 @@ pub fn charge(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX).max(MIN_FRAME_CHARGE)
 }
 
+/// 规范化端口转发目标（参照 RustDesk `normalize_port_forward_target`）：
+/// 空主机默认 `localhost`，端口必须为 1-65535；返回 `(主机, 端口, 主机:端口)`。
+pub fn normalize_target(host: &str, port: u32) -> Result<(String, u32, String), String> {
+    let host = host.trim();
+    let host = if host.is_empty() { "localhost" } else { host };
+    if host.len() > 255
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        || host.contains('/')
+    {
+        return Err("端口转发目标主机无效".to_string());
+    }
+    if port == 0 || port > 65_535 {
+        return Err("端口转发目标端口必须是 1-65535".to_string());
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err("端口转发目标主机不能为空".to_string());
+    }
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((host.to_string(), port, target))
+}
+
 /// 接收窗口状态：剩余额度与自上次 `window_update` 以来本地消费的额度。
 #[derive(Debug)]
 pub struct RecvWindow {

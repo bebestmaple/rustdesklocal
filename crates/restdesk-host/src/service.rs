@@ -475,6 +475,8 @@ pub struct ActiveClient {
     file_transfer: Arc<AtomicBool>,
     /// 是否为远程终端会话（参照 RustDesk Terminal，仅允许终端相关权限）
     terminal: Arc<AtomicBool>,
+    /// 是否为独立端口转发会话（参照 RustDesk Port Forward，仅允许隧道相关权限）
+    port_forward: Arc<AtomicBool>,
 }
 
 impl ActiveClient {
@@ -494,6 +496,7 @@ impl ActiveClient {
             view_camera: Arc::new(AtomicBool::new(false)),
             file_transfer: Arc::new(AtomicBool::new(false)),
             terminal: Arc::new(AtomicBool::new(false)),
+            port_forward: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -537,6 +540,16 @@ impl ActiveClient {
         self.terminal.store(true, Ordering::Relaxed);
     }
 
+    /// 是否为独立端口转发会话。
+    pub fn is_port_forward(&self) -> bool {
+        self.port_forward.load(Ordering::Relaxed)
+    }
+
+    /// 标记本会话为独立端口转发会话（仅允许调整端口转发权限）。
+    pub fn mark_port_forward(&self) {
+        self.port_forward.store(true, Ordering::Relaxed);
+    }
+
     /// 修改某一项会话权限。
     pub fn set_permission(&self, kind: PermissionKind, enabled: bool) {
         // 摄像头会话只允许主控端查看摄像头与录制，其他权限固定关闭，避免本机误开
@@ -549,6 +562,10 @@ impl ActiveClient {
         }
         // 远程终端会话只允许本机实时收回/恢复终端权限，其他权限固定关闭
         if self.is_terminal() && kind != PermissionKind::Terminal {
+            return;
+        }
+        // 端口转发会话只允许本机实时收回/恢复端口转发权限，其他权限固定关闭
+        if self.is_port_forward() && kind != PermissionKind::Tunnel {
             return;
         }
         let mut p = self.permissions.write().unwrap_or_else(|e| e.into_inner());

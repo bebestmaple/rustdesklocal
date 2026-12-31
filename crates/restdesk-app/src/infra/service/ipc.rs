@@ -216,6 +216,9 @@ pub struct ActiveClientView {
     /// 是否为远程终端会话（参照 RustDesk Terminal）
     #[serde(default)]
     pub terminal: bool,
+    /// 是否为独立端口转发会话（参照 RustDesk Port Forward）
+    #[serde(default)]
+    pub port_forward: bool,
 }
 
 /// 被控端收到切换控制端请求后，待桌面端取出并发起反向连接的任务。

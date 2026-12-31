@@ -86,6 +86,12 @@ struct ConnectDialog {
     terminal: bool,
     /// 远程终端断线后是否保留会话、重连时恢复 shell（对应 RustDesk terminal-persistent）
     terminal_persistent: bool,
+    /// 是否仅端口转发（参照 RustDesk Port Forward 独立连接）
+    port_forward: bool,
+    /// 端口转发登录绑定的远端目标主机
+    port_forward_host: String,
+    /// 端口转发登录绑定的远端目标端口文本
+    port_forward_port: String,
     /// 上次连接失败的原因
     error: Option<String>,
     /// 是否正在后台连接中

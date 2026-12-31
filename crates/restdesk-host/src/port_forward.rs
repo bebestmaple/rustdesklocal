@@ -80,14 +80,21 @@ pub(crate) struct PortForwardMux {
     writer: Arc<Mutex<Conn>>,
     channels: Arc<Mutex<HashMap<i32, Entry>>>,
     session_stop: Arc<AtomicBool>,
+    /// 登录阶段绑定的唯一端口转发目标（`主机:端口`），后续通道只能打开该目标
+    login_target: String,
 }
 
 impl PortForwardMux {
-    pub fn new(writer: Arc<Mutex<Conn>>, session_stop: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        writer: Arc<Mutex<Conn>>,
+        session_stop: Arc<AtomicBool>,
+        login_target: impl Into<String>,
+    ) -> Self {
         Self {
             writer,
             channels: Arc::new(Mutex::new(HashMap::new())),
             session_stop,
+            login_target: login_target.into(),
         }
     }
 
@@ -209,12 +216,21 @@ impl PortForwardMux {
             self.reply_opened(id, false, "端口转发目标端口无效", 0);
             return;
         }
-        let host = open.host.trim().to_string();
-        if host.is_empty()
-            || host.len() > 255
-            || host.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            self.reply_opened(id, false, "端口转发目标地址无效", 0);
+        // 参照 RustDesk PortForwardMux::on_open：先规范化目标，再与登录目标严格比对
+        let (host, _port, normalized) =
+            match restdesk_protocol::port_forward::normalize_target(&open.host, open.port as u32) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.reply_opened(id, false, &err, 0);
+                    return;
+                }
+            };
+        if normalized != self.login_target {
+            log::info!(
+                "端口转发通道 {id} 请求目标 {normalized} 与登录目标 {} 不一致，拒绝",
+                self.login_target
+            );
+            self.reply_opened(id, false, "端口转发目标未授权", 0);
             return;
         }
         let addrs = match resolve_lan_target(&host, open.port as u16) {
@@ -558,7 +574,12 @@ mod tests {
         let server_stream = server.join().unwrap();
         let mut peer = Conn::new(server_stream).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let mux = PortForwardMux::new(Arc::new(Mutex::new(client_conn)), Arc::clone(&stop));
+        let echo_target = format!("127.0.0.1:{}", echo_addr.port());
+        let mux = PortForwardMux::new(
+            Arc::new(Mutex::new(client_conn)),
+            Arc::clone(&stop),
+            echo_target,
+        );
 
         let read_channel = |peer: &mut Conn| -> PortForwardChannel {
             loop {
@@ -568,6 +589,25 @@ mod tests {
                 }
             }
         };
+
+        // 与登录目标不一致的请求即使目标本身是局域网地址也被拒绝
+        mux.handle(
+            PortForwardChannel::Open(PortForwardOpen {
+                channel_id: 99,
+                host: "127.0.0.2".into(),
+                port: echo_addr.port() as i32,
+                window: CHANNEL_WINDOW,
+            }),
+            || true,
+        );
+        match read_channel(&mut peer) {
+            PortForwardChannel::Opened(o) => {
+                assert_eq!(o.channel_id, 99);
+                assert!(!o.success);
+                assert!(o.message.contains("未授权"), "意外提示: {}", o.message);
+            }
+            other => panic!("期望 opened，实际 {other:?}"),
+        }
 
         // 权限关闭：拒绝打开
         mux.handle(

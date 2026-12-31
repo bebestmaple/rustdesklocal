@@ -84,7 +84,7 @@ macro_rules! wire_enum {
 wire_enum!(EncryptionMode { Preferred => 0, Off => 1, Required => 2 });
 wire_enum!(ApprovalMode { Password => 0, Click => 1, Both => 2 });
 wire_enum!(VerificationMethod { Both => 0, OneTime => 1, Permanent => 2 });
-wire_enum!(ConnType { Desktop => 0, ViewCamera => 1, FileTransfer => 2, Terminal => 3 });
+wire_enum!(ConnType { Desktop => 0, ViewCamera => 1, FileTransfer => 2, Terminal => 3, PortForward => 4 });
 wire_enum!(AuthFail {
     BadPassword => 0,
     Busy => 1,
@@ -103,6 +103,8 @@ wire_enum!(AuthFail {
     CameraUnavailable => 14,
     FileTransferNotAllowed => 15,
     TerminalNotAllowed => 17,
+    TunnelNotAllowed => 18,
+    InvalidPortForwardTarget => 19,
     HandshakeFailed => 16,
 });
 wire_enum!(ClipboardFormat {
@@ -259,6 +261,10 @@ struct AuthRequestWire {
     terminal_service_id: String,
     #[prost(bool, tag = "15")]
     terminal_persistent: bool,
+    #[prost(string, tag = "16")]
+    port_forward_host: String,
+    #[prost(int32, tag = "17")]
+    port_forward_port: i32,
 }
 
 impl WireMessage for AuthRequest {
@@ -283,6 +289,8 @@ impl WireMessage for AuthRequest {
                 .collect(),
             terminal_service_id: self.terminal_service_id.clone(),
             terminal_persistent: self.terminal_persistent,
+            port_forward_host: self.port_forward_host.clone(),
+            port_forward_port: i32::try_from(self.port_forward_port).unwrap_or(0),
         })
     }
 
@@ -309,6 +317,8 @@ impl WireMessage for AuthRequest {
                 .collect(),
             terminal_service_id: wire.terminal_service_id,
             terminal_persistent: wire.terminal_persistent,
+            port_forward_host: wire.port_forward_host,
+            port_forward_port: u32::try_from(wire.port_forward_port).unwrap_or(0),
         })
     }
 }
