@@ -470,7 +470,9 @@ pub fn handle_connection(
     let view_camera = req.conn_type == ConnType::ViewCamera;
     let file_transfer = req.conn_type == ConnType::FileTransfer;
     let terminal = req.conn_type == ConnType::Terminal;
-    let port_forward = req.conn_type == ConnType::PortForward;
+    // 参照 RustDesk：RDP 与端口转发共用隧道通道与登录目标校验，RDP 仅约定转发到被控端 RDP 端口
+    let rdp = req.conn_type == ConnType::Rdp;
+    let port_forward = req.conn_type == ConnType::PortForward || rdp;
     let terminal_requested_service_id = req.terminal_service_id.clone();
     let terminal_requested_persistent = req.terminal_persistent;
     let client_info = session_guard.client();
@@ -501,6 +503,12 @@ pub fn handle_connection(
             }
         }
         client_info.mark_port_forward();
+        if rdp {
+            log::info!(
+                "已接受 RDP 转发会话，目标 {}",
+                port_forward_login_target.as_deref().unwrap_or("")
+            );
+        }
         let restricted = Permissions {
             keyboard_mouse: false,
             clipboard: false,

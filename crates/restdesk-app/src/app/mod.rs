@@ -92,10 +92,29 @@ struct ConnectDialog {
     port_forward_host: String,
     /// 端口转发登录绑定的远端目标端口文本
     port_forward_port: String,
+    /// 是否通过被控端转发并用本机 mstsc 打开 RDP（参照 RustDesk RDP 连接）
+    rdp: bool,
+    /// 被控端 RDP 端口文本（默认 3389）
+    rdp_port: String,
+    /// RDP 登录用户名（可选，写入本机 localhost 凭据）
+    rdp_username: String,
+    /// RDP 登录密码（可选，写入本机 localhost 凭据）
+    rdp_password: String,
     /// 上次连接失败的原因
     error: Option<String>,
     /// 是否正在后台连接中
     busy: bool,
+}
+
+/// 一次 RDP 连接所需的本机启动参数（连接成功后用于转发与启动 mstsc）。
+#[derive(Debug, Clone)]
+struct RdpConnectInfo {
+    /// 被控端 RDP 端口
+    port: u16,
+    /// RDP 用户名
+    username: String,
+    /// RDP 密码
+    password: String,
 }
 
 /// 后台连接线程的接收端。
@@ -103,6 +122,8 @@ struct PendingConnect {
     rx: Receiver<Result<ClientSession, ConnectError>>,
     /// 本次连接的目标地址（成功后写入最近连接）
     addr: String,
+    /// 本次是 RDP 连接时的启动信息；非 RDP 为 None
+    rdp: Option<RdpConnectInfo>,
 }
 
 /// 切换控制端后反向回连的后台线程接收端。

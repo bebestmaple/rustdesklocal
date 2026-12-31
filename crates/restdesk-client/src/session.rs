@@ -931,8 +931,8 @@ impl ClientSession {
             .map(|grant| grant.token.clone())
             .unwrap_or_default();
         let view_camera = options.conn_type == ConnType::ViewCamera;
-        // 独立端口转发会话在登录时绑定唯一远端目标（参照 RustDesk PortForward 登录选项）
-        let port_forward = options.conn_type == ConnType::PortForward;
+        // 独立端口转发与 RDP 会话在登录时绑定唯一远端目标（参照 RustDesk PortForward/RDP 登录选项）
+        let port_forward = matches!(options.conn_type, ConnType::PortForward | ConnType::Rdp);
         let (pf_host, pf_port, pf_target) = if port_forward {
             match restdesk_protocol::port_forward::normalize_target(
                 &options.port_forward_host,
@@ -1315,9 +1315,14 @@ impl ClientSession {
         self.info.conn_type == ConnType::Terminal
     }
 
-    /// 本次会话是否为独立端口转发会话（参照 RustDesk Port Forward 连接）。
+    /// 本次会话是否为独立端口转发或 RDP 转发会话（参照 RustDesk `is_port_forward`）。
     pub fn is_port_forward(&self) -> bool {
-        self.info.conn_type == ConnType::PortForward
+        matches!(self.info.conn_type, ConnType::PortForward | ConnType::Rdp)
+    }
+
+    /// 本次会话是否为 RDP 转发会话（参照 RustDesk `is_rdp`）。
+    pub fn is_rdp(&self) -> bool {
+        self.info.conn_type == ConnType::Rdp
     }
 
     /// 独立端口转发会话登录时绑定的远端目标（`主机:端口`）。

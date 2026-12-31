@@ -127,6 +127,7 @@ impl RustDeskLocalApp {
                 let info = session.info().clone();
                 let encrypted = session.is_encrypted();
                 let addr = pending.addr.clone();
+                let rdp = pending.rdp.clone();
                 log::info!(
                     "已连接到 {}（{}）@ {}×{}，加密={}",
                     info.hostname,
@@ -168,13 +169,24 @@ impl RustDeskLocalApp {
                             .insert(info.device_id.clone(), pubkey);
                     }
                 }
+                // 参照 RustDesk peer option：记住该地址最近一次 RDP 端口/用户名与加密保存的密码
+                if let Some(rdp) = &rdp {
+                    self.cfg.set_rdp_settings(
+                        &addr,
+                        crate::config::RdpSettings {
+                            port: rdp.port,
+                            username: rdp.username.clone(),
+                            password: rdp.password.clone(),
+                        },
+                    );
+                }
                 if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                     log::warn!("保存最近连接失败: {e}");
                 }
                 self.connecting = None;
                 self.connect_dialog = None;
                 let id = self.allocate_session_id();
-                let initial_port_forward_rules = if session.is_port_forward() {
+                let initial_port_forward_rules = if session.is_port_forward() && !session.is_rdp() {
                     let key = crate::config::AppConfig::port_forward_peer_key(
                         &info.device_id,
                         session.remote_addr(),
@@ -194,6 +206,9 @@ impl RustDeskLocalApp {
                     initial_port_forward_rules,
                     id,
                 );
+                if let Some(rdp) = rdp {
+                    view.start_rdp(rdp.username, rdp.password);
+                }
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
@@ -283,6 +298,30 @@ impl RustDeskLocalApp {
         if dialog.port_forward {
             dialog.port_forward_host = port_forward_host.clone();
         }
+        // RDP 连接：协议上复用端口转发隧道，登录目标为被控端 localhost:<rdp_port>；
+        // 本机连接成功后再监听临时回环端口并启动 mstsc（参照 RustDesk RDP 连接）
+        let rdp_info = if dialog.rdp {
+            let port = match dialog.rdp_port.trim().parse::<u32>() {
+                Ok(p) if (1..=65_535).contains(&p) => p as u16,
+                _ => {
+                    dialog.error = Some("RDP 端口必须是 1-65535".to_string());
+                    return;
+                }
+            };
+            Some(RdpConnectInfo {
+                port,
+                username: dialog.rdp_username.trim().to_string(),
+                password: dialog.rdp_password.clone(),
+            })
+        } else {
+            None
+        };
+        let (port_forward_host, port_forward_port) = if let Some(rdp) = &rdp_info {
+            (String::new(), u32::from(rdp.port))
+        } else {
+            (port_forward_host, port_forward_port)
+        };
+        let rdp_flag = rdp_info.is_some();
         // 已经与该地址建立过持久终端时，重连自动携带上次的终端服务编号以恢复原 shell；
         // 关闭“断线后保留终端会话”时不再恢复旧服务，并清理该地址的旧映射
         let terminal_service_id = if terminal && terminal_persistent {
@@ -331,6 +370,8 @@ impl RustDeskLocalApp {
                     restdesk_protocol::ConnType::FileTransfer
                 } else if terminal {
                     restdesk_protocol::ConnType::Terminal
+                } else if rdp_flag {
+                    restdesk_protocol::ConnType::Rdp
                 } else if port_forward_flag {
                     restdesk_protocol::ConnType::PortForward
                 } else {
@@ -349,6 +390,7 @@ impl RustDeskLocalApp {
                 self.connecting = Some(PendingConnect {
                     rx,
                     addr: addr_text,
+                    rdp: rdp_info,
                 });
                 dialog.busy = true;
                 dialog.error = None;
@@ -361,6 +403,8 @@ impl RustDeskLocalApp {
 
     /// 为某台设备打开连接对话框。
     pub(super) fn open_connect_dialog(&mut self, title: String, addr: String) {
+        // 参照 RustDesk peer option：打开对话框时预填该地址上次保存的 RDP 设置
+        let rdp = self.cfg.rdp_settings(&addr);
         self.connect_dialog = Some(ConnectDialog {
             title,
             addr,
@@ -376,6 +420,10 @@ impl RustDeskLocalApp {
             port_forward: false,
             port_forward_host: "localhost".to_string(),
             port_forward_port: "3389".to_string(),
+            rdp: false,
+            rdp_port: rdp.port.to_string(),
+            rdp_username: rdp.username,
+            rdp_password: rdp.password,
             error: None,
             busy: false,
         });
@@ -441,7 +489,7 @@ impl RustDeskLocalApp {
                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let cam = ui
                     .add_enabled(
                         !dialog.busy,
@@ -452,6 +500,7 @@ impl RustDeskLocalApp {
                     dialog.file_transfer = false;
                     dialog.terminal = false;
                     dialog.port_forward = false;
+                    dialog.rdp = false;
                 }
                 let ft = ui.add_enabled(
                     !dialog.busy,
@@ -461,6 +510,7 @@ impl RustDeskLocalApp {
                     dialog.view_camera = false;
                     dialog.terminal = false;
                     dialog.port_forward = false;
+                    dialog.rdp = false;
                 }
                 let term = ui.add_enabled(
                     !dialog.busy,
@@ -470,6 +520,7 @@ impl RustDeskLocalApp {
                     dialog.view_camera = false;
                     dialog.file_transfer = false;
                     dialog.port_forward = false;
+                    dialog.rdp = false;
                 }
                 let pf = ui
                     .add_enabled(
@@ -481,6 +532,16 @@ impl RustDeskLocalApp {
                     dialog.view_camera = false;
                     dialog.file_transfer = false;
                     dialog.terminal = false;
+                    dialog.rdp = false;
+                }
+                let rdp = ui
+                    .add_enabled(!dialog.busy, egui::Checkbox::new(&mut dialog.rdp, "RDP"))
+                    .on_hover_text("通过被控端转发 RDP 端口并用本机 mstsc 打开（仅 Windows）");
+                if rdp.changed() && dialog.rdp {
+                    dialog.view_camera = false;
+                    dialog.file_transfer = false;
+                    dialog.terminal = false;
+                    dialog.port_forward = false;
                 }
                 if dialog.terminal {
                     ui.add_enabled(
@@ -490,6 +551,36 @@ impl RustDeskLocalApp {
                     .on_hover_text("重新连接同一地址时恢复原 shell，并重放断线前的最近输出");
                 }
             });
+            if dialog.rdp {
+                ui.add_space(4.0);
+                ui.label(RichText::new("RDP 设置").size(13.0));
+                ui.horizontal(|ui| {
+                    ui.label("端口");
+                    ui.add_enabled(
+                        !dialog.busy,
+                        egui::TextEdit::singleline(&mut dialog.rdp_port)
+                            .hint_text("3389")
+                            .desired_width(70.0),
+                    );
+                    ui.label("用户名");
+                    ui.add_enabled(
+                        !dialog.busy,
+                        egui::TextEdit::singleline(&mut dialog.rdp_username)
+                            .hint_text("可选")
+                            .desired_width(130.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("密码");
+                    ui.add_enabled(
+                        !dialog.busy,
+                        egui::TextEdit::singleline(&mut dialog.rdp_password)
+                            .password(true)
+                            .hint_text("可选")
+                            .desired_width(130.0),
+                    );
+                });
+            }
             if dialog.port_forward {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {

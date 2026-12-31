@@ -39,9 +39,13 @@ pub fn charge(len: usize) -> u32 {
 }
 
 /// 规范化端口转发目标（参照 RustDesk `normalize_port_forward_target`）：
-/// 空主机默认 `localhost`，端口必须为 1-65535；返回 `(主机, 端口, 主机:端口)`。
+/// 空主机默认 `localhost`；旧式 RDP 元目标 `RDP:0` 规范为 `localhost:3389`；
+/// 其余端口必须为 1-65535；返回 `(主机, 端口, 主机:端口)`。
 pub fn normalize_target(host: &str, port: u32) -> Result<(String, u32, String), String> {
     let host = host.trim();
+    if host.eq_ignore_ascii_case("RDP") && port == 0 {
+        return Ok(("localhost".to_string(), 3389, "localhost:3389".to_string()));
+    }
     let host = if host.is_empty() { "localhost" } else { host };
     if host.len() > 255
         || host.chars().any(|c| c.is_whitespace() || c.is_control())

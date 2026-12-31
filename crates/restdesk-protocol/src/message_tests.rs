@@ -271,6 +271,7 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         ConnType::FileTransfer,
         ConnType::Terminal,
         ConnType::PortForward,
+        ConnType::Rdp,
     ] {
         let m = AuthRequest {
             conn_type,
@@ -281,6 +282,13 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
     }
     assert_eq!(ConnType::PortForward.code(), 4);
     assert_eq!(i32::from(ConnType::PortForward), 4);
+    assert_eq!(ConnType::Rdp.code(), 5);
+    assert_eq!(i32::from(ConnType::Rdp), 5);
+    // 参照 RustDesk normalize_port_forward_target：RDP:0 元目标规范化到本机 3389
+    assert_eq!(
+        crate::normalize_target("RDP", 0).unwrap(),
+        ("localhost".to_string(), 3389, "localhost:3389".to_string())
+    );
     assert_eq!(
         AuthFail::TunnelNotAllowed.zh_message(),
         "被控端未允许端口转发"
@@ -441,6 +449,7 @@ fn 认证失败原因中文说明齐全且枚举往返一致() {
         ConnType::Desktop,
         ConnType::ViewCamera,
         ConnType::FileTransfer,
+        ConnType::Rdp,
     ] {
         let info = SessionInfo {
             conn_type: kind,

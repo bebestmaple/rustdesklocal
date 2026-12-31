@@ -159,7 +159,7 @@ impl SessionView {
         }
     }
 
-    /// 若本轮会话新增/移除了端口转发映射，返回待主应用写回配置的设备键与规则列表。
+    /// 会话窗口是否持久化了端口转发映射（RDP 不写普通端口转发规则）。
     pub fn take_port_forward_rules_update(&mut self) -> Option<(String, Vec<PortForwardRule>)> {
         if !self.port_forward_rules_dirty {
             return None;
@@ -169,6 +169,60 @@ impl SessionView {
             self.port_forward_peer_id.clone(),
             self.port_forward_rules.clone(),
         ))
+    }
+
+    /// 启动 RDP 转发：在临时回环端口上监听并映射到登录时绑定的被控端 RDP 目标，
+    /// 随后用本机 mstsc 连接该端口（参照 RustDesk `listen(port=0)` + `run_rdp`）。
+    pub fn start_rdp(&mut self, username: String, password: String) {
+        self.rdp_username = username;
+        self.rdp_password = password;
+        let target = self.port_forward_target.trim().to_string();
+        if target.is_empty() {
+            self.port_forward_error = Some("缺少 RDP 转发目标".to_string());
+            return;
+        }
+        match PortForwardBinding::start(self.session.port_forward(), 0, target) {
+            Ok(binding) => {
+                let port = binding.local_port();
+                self.port_forward_bindings.push(binding);
+                self.port_forward_error = None;
+                self.launch_rdp(port);
+            }
+            Err(e) => {
+                self.port_forward_error = Some(format!("启动 RDP 转发失败：{e}"));
+            }
+        }
+    }
+
+    /// 在已有临时端口上再次启动 mstsc（对应 RustDesk RDP 页面的 `New RDP`）。
+    pub(super) fn new_rdp_window(&mut self) {
+        let Some(port) = self
+            .port_forward_bindings
+            .first()
+            .map(PortForwardBinding::local_port)
+        else {
+            self.port_forward_error = Some("RDP 转发尚未建立".to_string());
+            return;
+        };
+        self.launch_rdp(port);
+    }
+
+    fn launch_rdp(&mut self, port: u16) {
+        self.port_forward_error = None;
+        match crate::session::rdp::launch_rdp_client(
+            port,
+            self.info.hostname.as_str(),
+            &self.rdp_username,
+            &self.rdp_password,
+        ) {
+            Ok(()) => {
+                self.set_notice(format!("已启动 RDP：localhost:{port}"));
+            }
+            Err(e) => {
+                self.port_forward_error = Some(e.clone());
+                self.set_notice(e);
+            }
+        }
     }
 
     /// 向被控端请求切换显示器。

@@ -45,6 +45,33 @@ impl PortForwardRule {
     }
 }
 
+/// 默认 RDP 端口（与 RustDesk `rdp_port` 选项缺省值一致）。
+pub const DEFAULT_RDP_PORT: u16 = 3389;
+
+/// 主控端按设备（远端地址）保存的 RDP 转发设置（参照 RustDesk peer option 中的
+/// `rdp_port`、`rdp_username`、`rdp_password`；密码仅内存明文，落盘由 `rdp_passwords_protected` 加密）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RdpSettings {
+    /// 被控端 RDP 服务端口（默认 3389）
+    pub port: u16,
+    /// 通过 `cmdkey` 注入的 RDP 用户名（可空）
+    pub username: String,
+    /// 通过 `cmdkey` 注入的 RDP 密码（可空，不直接写入 JSON）
+    #[serde(skip)]
+    pub password: String,
+}
+
+impl Default for RdpSettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_RDP_PORT,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
 /// 单台设备最多保存的端口转发映射数量（与单条隧道最大通道数一致）。
 pub const MAX_PORT_FORWARD_RULES: usize = 256;
 
@@ -225,6 +252,12 @@ pub struct AppConfig {
     /// 重连设备时自动重建本地监听；设备码为空时以远端地址作为键）
     #[serde(default)]
     pub port_forwards: HashMap<String, Vec<PortForwardRule>>,
+    /// 主控端按远端地址保存的 RDP 转发设置（端口/用户名，密码仅内存保存）
+    #[serde(default)]
+    pub rdp_settings: HashMap<String, RdpSettings>,
+    /// 加密保护后的 RDP 密码表（仅用于落盘）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rdp_passwords_protected: String,
 }
 
 impl Default for AppConfig {
@@ -276,6 +309,8 @@ impl Default for AppConfig {
             pinned_host_identities: HashMap::new(),
             terminal_services: HashMap::new(),
             port_forwards: HashMap::new(),
+            rdp_settings: HashMap::new(),
+            rdp_passwords_protected: String::new(),
         }
     }
 }
@@ -434,6 +469,32 @@ impl AppConfig {
                         }
                         cfg.host_identity_secret_protected.clear();
                     }
+                    if !cfg.rdp_passwords_protected.is_empty() {
+                        if is_protected(&cfg.rdp_passwords_protected) {
+                            match unprotect_secret(&cfg.rdp_passwords_protected, &key_path) {
+                                Some(s) => {
+                                    let passwords: HashMap<String, String> =
+                                        serde_json::from_str(&s).unwrap_or_default();
+                                    for (peer, password) in passwords {
+                                        cfg.rdp_settings.entry(peer).or_default().password =
+                                            password;
+                                    }
+                                }
+                                None => {
+                                    log::warn!("配置文件中的 RDP 密码无法解密，已清空");
+                                    for settings in cfg.rdp_settings.values_mut() {
+                                        settings.password.clear();
+                                    }
+                                }
+                            }
+                        } else {
+                            log::warn!("配置文件中的 RDP 密码保护格式非法，已清空");
+                            for settings in cfg.rdp_settings.values_mut() {
+                                settings.password.clear();
+                            }
+                        }
+                        cfg.rdp_passwords_protected.clear();
+                    }
                     cfg
                 }
                 Err(e) => {
@@ -478,6 +539,18 @@ impl AppConfig {
             String::new()
         } else {
             protect_secret(&self.host_identity_secret, &key_path)?
+        };
+        let rdp_passwords: HashMap<&str, &str> = self
+            .rdp_settings
+            .iter()
+            .filter(|(_, s)| !s.password.is_empty())
+            .map(|(peer, s)| (peer.as_str(), s.password.as_str()))
+            .collect();
+        disk.rdp_passwords_protected = if rdp_passwords.is_empty() {
+            String::new()
+        } else {
+            let json = serde_json::to_string(&rdp_passwords).map_err(io::Error::other)?;
+            protect_secret(&json, &key_path)?
         };
         let text = serde_json::to_string_pretty(&disk).map_err(io::Error::other)?;
         fs::write(path, text)
@@ -643,6 +716,34 @@ impl AppConfig {
             self.port_forwards = normalized_pf;
             changed = true;
         }
+        // RDP 设置：丢弃空设备键与超长字段，端口 0 恢复默认 3389，全默认项移除
+        let mut normalized_rdp = HashMap::new();
+        for (peer, mut settings) in self.rdp_settings.clone() {
+            let peer = peer.trim();
+            if peer.is_empty() {
+                continue;
+            }
+            settings.port = if settings.port == 0 {
+                DEFAULT_RDP_PORT
+            } else {
+                settings.port
+            };
+            settings.username = settings.username.trim().to_string();
+            if settings.username.chars().count() > 256 || settings.password.chars().count() > 512 {
+                continue;
+            }
+            if settings.port == DEFAULT_RDP_PORT
+                && settings.username.is_empty()
+                && settings.password.is_empty()
+            {
+                continue;
+            }
+            normalized_rdp.insert(peer.to_string(), settings);
+        }
+        if normalized_rdp != self.rdp_settings {
+            self.rdp_settings = normalized_rdp;
+            changed = true;
+        }
         changed
     }
 
@@ -704,6 +805,42 @@ impl AppConfig {
             return false;
         }
         self.port_forwards.insert(peer_key.to_string(), rules);
+        true
+    }
+
+    /// 读取某台设备保存的 RDP 设置；未保存时返回默认 3389 与空凭据。
+    pub fn rdp_settings(&self, peer_key: &str) -> RdpSettings {
+        self.rdp_settings
+            .get(peer_key.trim())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 更新某台设备的 RDP 设置；全默认项视为移除配置。返回配置是否变化。
+    pub fn set_rdp_settings(&mut self, peer_key: &str, settings: RdpSettings) -> bool {
+        let peer_key = peer_key.trim();
+        if peer_key.is_empty() {
+            return false;
+        }
+        let settings = RdpSettings {
+            port: if settings.port == 0 {
+                DEFAULT_RDP_PORT
+            } else {
+                settings.port
+            },
+            username: settings.username.trim().to_string(),
+            password: settings.password,
+        };
+        if settings.port == DEFAULT_RDP_PORT
+            && settings.username.is_empty()
+            && settings.password.is_empty()
+        {
+            return self.rdp_settings.remove(peer_key).is_some();
+        }
+        if self.rdp_settings.get(peer_key) == Some(&settings) {
+            return false;
+        }
+        self.rdp_settings.insert(peer_key.to_string(), settings);
         true
     }
 
@@ -1418,5 +1555,61 @@ mod tests {
             AppConfig::port_forward_peer_key("", " 192.168.1.5:21118 "),
             "192.168.1.5:21118"
         );
+    }
+
+    #[test]
+    fn rdp设置持久化时密码加密且加载可还原() {
+        let path = temp_path("rdp_settings");
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            ..Default::default()
+        };
+        cfg.set_rdp_settings(
+            "192.168.1.5:21118",
+            RdpSettings {
+                port: 13389,
+                username: "administrator".into(),
+                password: "Rdp-Secret-123".into(),
+            },
+        );
+        cfg.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("Rdp-Secret-123"), "RDP 密码不应明文落盘");
+        assert!(text.contains("rdp_passwords_protected"));
+        let loaded = AppConfig::load(&path);
+        let settings = loaded.rdp_settings("192.168.1.5:21118");
+        assert_eq!(settings.port, 13389);
+        assert_eq!(settings.username, "administrator");
+        assert_eq!(settings.password, "Rdp-Secret-123");
+        // 默认项移除配置
+        let mut loaded = loaded;
+        assert!(loaded.set_rdp_settings(
+            "192.168.1.5:21118",
+            RdpSettings {
+                port: DEFAULT_RDP_PORT,
+                username: String::new(),
+                password: String::new(),
+            }
+        ));
+        assert!(!loaded.rdp_settings.contains_key("192.168.1.5:21118"));
+        // 端口 0 恢复默认、空键丢弃
+        loaded.rdp_settings.insert(
+            " 10.0.0.2:21118 ".into(),
+            RdpSettings {
+                port: 0,
+                username: "  user  ".into(),
+                password: String::new(),
+            },
+        );
+        loaded
+            .rdp_settings
+            .insert("   ".into(), RdpSettings::default());
+        assert!(loaded.sanitize("seed"));
+        let normalized = loaded.rdp_settings("10.0.0.2:21118");
+        assert_eq!(normalized.port, DEFAULT_RDP_PORT);
+        assert_eq!(normalized.username, "user");
+        assert!(!loaded.sanitize("seed"), "规范化后再次 sanitize 应稳定");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(secret_key_path(&path));
     }
 }

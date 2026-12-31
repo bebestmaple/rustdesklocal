@@ -930,6 +930,12 @@ pub struct SessionView {
     terminal: bool,
     /// 是否为独立端口转发会话（参照 RustDesk Port Forward）
     port_forward: bool,
+    /// 是否为 RDP 转发会话（参照 RustDesk RDP 连接，复用端口转发通道并启动 mstsc）
+    rdp: bool,
+    /// RDP 登录用户名（仅内存保存，用于“新建 RDP”再次启动）
+    rdp_username: String,
+    /// RDP 登录密码（仅内存保存，用于“新建 RDP”再次启动）
+    rdp_password: String,
     /// 远程终端是否断线后保留（对应 RustDesk terminal_persistent）
     terminal_persistent: bool,
     /// 远程终端多个标签页与当前活动终端状态
@@ -956,14 +962,15 @@ impl SessionView {
         let file_transfer = session.is_file_transfer();
         let terminal = session.is_terminal();
         let port_forward = session.is_port_forward();
+        let rdp = session.is_rdp();
         let port_forward_target = session.port_forward_target().unwrap_or("").to_string();
-        let port_forward_peer_id = if port_forward {
+        let port_forward_peer_id = if port_forward && !rdp {
             crate::config::AppConfig::port_forward_peer_key(&info.device_id, session.remote_addr())
         } else {
             String::new()
         };
         // 只恢复目标与本次登录目标一致的持久化映射（旧目标规则由被控端拒绝，不能自动启动）
-        let initial_port_forward_rules = if port_forward {
+        let initial_port_forward_rules = if port_forward && !rdp {
             crate::config::normalize_port_forward_rules(initial_port_forward_rules)
                 .into_iter()
                 .filter(|rule| rule.target() == port_forward_target)
@@ -1128,6 +1135,9 @@ impl SessionView {
             file_transfer,
             terminal,
             port_forward,
+            rdp,
+            rdp_username: String::new(),
+            rdp_password: String::new(),
             terminal_persistent,
             terminal_ui: terminal::TerminalUi::new(),
             recording_dir,
@@ -1138,7 +1148,7 @@ impl SessionView {
         if terminal {
             view.open_terminal_tab();
         }
-        if port_forward {
+        if port_forward && !rdp {
             // 参照 RustDesk PeerConfig.port_forwards：连接成功后自动重建上次保存的本地映射。
             // 启动失败的规则保留在配置中，下次重连继续尝试，并在页面显示错误提示。
             for rule in initial_port_forward_rules {

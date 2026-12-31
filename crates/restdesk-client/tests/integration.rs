@@ -2926,6 +2926,43 @@ fn 端口转发登录时校验隧道权限并拒绝非法目标() {
 }
 
 #[test]
+fn rdp连接复用端口转发隧道并默认转发本机3389() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880094");
+
+    // 被控端关闭端口转发权限时，RDP 连接在登录阶段即被拒绝
+    let mut perms = Permissions::all();
+    perms.tunnel = false;
+    state.set_default_permissions(perms);
+    let mut denied =
+        ConnectOptions::new(addr, "880094", "主控端").with_port_forward_target("RDP", 0);
+    denied.conn_type = ConnType::Rdp;
+    assert!(matches!(
+        ClientSession::connect(denied),
+        Err(ConnectError::Auth(AuthFail::TunnelNotAllowed))
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || !state.is_busy()),
+        "被拒绝的 RDP 登录不应残留会话占位"
+    );
+
+    // 恢复权限后登录成功：RDP 复用端口转发隧道，目标规范为被控端 localhost:3389
+    state.set_default_permissions(Permissions::all());
+    let mut opts = ConnectOptions::new(addr, "880094", "主控端").with_port_forward_target("RDP", 0);
+    opts.conn_type = ConnType::Rdp;
+    let mut session = ClientSession::connect(opts).expect("RDP 连接应成功");
+    assert!(session.is_rdp());
+    assert!(session.is_port_forward());
+    assert_eq!(session.info().conn_type, ConnType::Rdp);
+    assert_eq!(session.port_forward_target(), Some("localhost:3389"));
+    assert!(session.permissions().tunnel);
+    assert!(!session.permissions().keyboard_mouse);
+    session.close();
+    assert!(wait_until(Duration::from_secs(8), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
 fn 会话结束后锁定选项在断开时按权限锁定被控端() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880012");

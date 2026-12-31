@@ -84,7 +84,7 @@ macro_rules! wire_enum {
 wire_enum!(EncryptionMode { Preferred => 0, Off => 1, Required => 2 });
 wire_enum!(ApprovalMode { Password => 0, Click => 1, Both => 2 });
 wire_enum!(VerificationMethod { Both => 0, OneTime => 1, Permanent => 2 });
-wire_enum!(ConnType { Desktop => 0, ViewCamera => 1, FileTransfer => 2, Terminal => 3, PortForward => 4 });
+wire_enum!(ConnType { Desktop => 0, ViewCamera => 1, FileTransfer => 2, Terminal => 3, PortForward => 4, Rdp => 5 });
 wire_enum!(AuthFail {
     BadPassword => 0,
     Busy => 1,

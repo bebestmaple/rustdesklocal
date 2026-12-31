@@ -116,6 +116,8 @@ pub enum ConnType {
     Terminal,
     /// 端口转发（参照 RustDesk 的 Port Forward 独立连接，登录时绑定唯一远端目标）
     PortForward,
+    /// RDP 转发（参照 RustDesk 的 RDP 独立连接：复用端口转发隧道并转发到被控端 RDP 端口）
+    Rdp,
 }
 
 impl ConnType {
@@ -127,6 +129,7 @@ impl ConnType {
             Self::FileTransfer => 2,
             Self::Terminal => 3,
             Self::PortForward => 4,
+            Self::Rdp => 5,
         }
     }
 }
