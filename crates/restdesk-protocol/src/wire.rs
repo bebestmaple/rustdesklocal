@@ -7,19 +7,19 @@ use crate::crypto::EncryptionMode;
 use crate::frame::ProtocolError;
 use crate::key::KeyCode;
 use crate::message::{
-    ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg,
-    CursorPositionMsg, DirEntryInfo, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg,
-    DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest,
-    FileResult, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
-    MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton,
-    MultiClipboardsMsg, OpenTerminal, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
-    PortForwardChannel, PortForwardClose, PortForwardData, PortForwardOpen, PortForwardOpened,
-    PortForwardWindowUpdate, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
-    SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalClosed, TerminalData,
-    TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg, TrustGrant,
-    VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg,
+    ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest, AuthResult,
+    BackNotificationMsg, BlockInputState, ByeMsg, Challenge, ChatMsg, ClipboardEntry,
+    ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg, CursorPositionMsg, DirEntryInfo,
+    DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart,
+    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
+    KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES, MAX_MULTI_CLIPBOARD_ENTRY_BYTES,
+    MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton, MultiClipboardsMsg, OpenTerminal,
+    PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardChannel, PortForwardClose,
+    PortForwardData, PortForwardOpen, PortForwardOpened, PortForwardWindowUpdate, PrivacyMode,
+    PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo,
+    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg,
+    TerminalClosed, TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg,
+    TrustGrant, VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg,
     VoiceCallResponseMsg, WireMessage,
 };
 
@@ -367,6 +367,8 @@ struct PermissionsWire {
     terminal: bool,
     #[prost(bool, tag = "9")]
     tunnel: bool,
+    #[prost(bool, tag = "10")]
+    block_input: bool,
 }
 
 impl PermissionsWire {
@@ -381,6 +383,7 @@ impl PermissionsWire {
             camera: value.camera,
             terminal: value.terminal,
             tunnel: value.tunnel,
+            block_input: value.block_input,
         }
     }
 
@@ -395,6 +398,7 @@ impl PermissionsWire {
             camera: self.camera,
             terminal: self.terminal,
             tunnel: self.tunnel,
+            block_input: self.block_input,
         }
     }
 }
@@ -1772,6 +1776,8 @@ struct SessionOptionMsgWire {
     lock_after_session_end: Option<bool>,
     #[prost(bool, optional, tag = "2")]
     show_my_cursor: Option<bool>,
+    #[prost(bool, optional, tag = "3")]
+    block_input: Option<bool>,
 }
 
 impl WireMessage for SessionOptionMsg {
@@ -1779,6 +1785,7 @@ impl WireMessage for SessionOptionMsg {
         encode_proto(&SessionOptionMsgWire {
             lock_after_session_end: self.lock_after_session_end,
             show_my_cursor: self.show_my_cursor,
+            block_input: self.block_input,
         })
     }
 
@@ -1787,6 +1794,35 @@ impl WireMessage for SessionOptionMsg {
         Ok(Self {
             lock_after_session_end: wire.lock_after_session_end,
             show_my_cursor: wire.show_my_cursor,
+            block_input: wire.block_input,
+        })
+    }
+}
+
+/// 线上格式对齐 RustDesk `BackNotification`：字段 2 为阻止输入状态枚举，字段 3 为补充说明。
+#[derive(Clone, PartialEq, prost::Message)]
+struct BackNotificationMsgWire {
+    #[prost(uint32, tag = "2")]
+    block_input_state: u32,
+    #[prost(string, tag = "3")]
+    details: String,
+}
+
+impl WireMessage for BackNotificationMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_proto(&BackNotificationMsgWire {
+            block_input_state: self.block_input_state.as_u32(),
+            details: self.details.clone(),
+        })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire = decode_proto::<BackNotificationMsgWire>(bytes)?;
+        let block_input_state = BlockInputState::from_u32(wire.block_input_state)
+            .ok_or_else(|| field_error("block_input_state", wire.block_input_state))?;
+        Ok(Self {
+            block_input_state,
+            details: wire.details,
         })
     }
 }

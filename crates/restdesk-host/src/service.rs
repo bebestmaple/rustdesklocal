@@ -114,6 +114,12 @@ pub trait HostBackend: Send + Sync {
         Err("被控端未启用系统快捷动作".to_string())
     }
 
+    /// 阻止或恢复被控端本机用户输入（参照 RustDesk `enable-block-input` / `block-input`）。
+    fn set_block_input(&self, enabled: bool) -> Result<(), String> {
+        let _ = enabled;
+        Err("当前平台不支持阻止用户输入".to_string())
+    }
+
     /// 是否支持系统音频采集（Windows 上默认支持 WASAPI 环回）。
     fn supports_audio(&self) -> bool {
         false
@@ -241,6 +247,10 @@ impl HostBackend for SystemBackend {
             SystemActionKind::Lock => restdesk_platform::system::lock_workstation(),
             SystemActionKind::Restart => restdesk_platform::system::restart_workstation(),
         }
+    }
+
+    fn set_block_input(&self, enabled: bool) -> Result<(), String> {
+        restdesk_platform::system::block_input(enabled)
     }
 
     fn supports_audio(&self) -> bool {

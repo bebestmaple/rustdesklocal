@@ -115,6 +115,7 @@ fn 权限默认值与验证方式属性() {
         camera: true,
         terminal: true,
         tunnel: false,
+        block_input: false,
     };
     let back: AuthResult = decode_msg(
         &encode_msg(&AuthResult::success_with(
@@ -144,6 +145,7 @@ fn 权限默认值与验证方式属性() {
             && !p.audio
             && !p.recording
             && !p.camera
+            && !p.block_input
     );
 
     // 验证方式属性保持不变；JSON 序列化由桌面端本地配置测试覆盖
@@ -1222,7 +1224,9 @@ fn 音频格式与音频开关报文编解码() {
     }
     assert_eq!(PermissionKind::Audio.zh_name(), "远程音频");
     assert_eq!(PermissionKind::Recording.zh_name(), "会话录制");
+    assert_eq!(PermissionKind::BlockInput.zh_name(), "阻止用户输入");
     assert!(Permissions::all().recording);
+    assert!(Permissions::all().block_input);
     assert_eq!(Permissions::default(), Permissions::all());
 }
 
@@ -1231,6 +1235,7 @@ fn 会话选项报文保留未设置语义() {
     let msg = SessionOptionMsg {
         lock_after_session_end: Some(true),
         show_my_cursor: Some(true),
+        block_input: Some(true),
     };
     assert_eq!(
         decode_msg::<SessionOptionMsg>(&encode_msg(&msg).unwrap()).unwrap(),
@@ -1245,6 +1250,7 @@ fn 会话选项报文保留未设置语义() {
     let unset: SessionOptionMsg = decode_msg(&[]).unwrap();
     assert_eq!(unset.lock_after_session_end, None);
     assert_eq!(unset.show_my_cursor, None);
+    assert_eq!(unset.block_input, None);
     let explicit_false: SessionOptionMsg = decode_msg(&[0x08, 0x00]).unwrap();
     assert_eq!(explicit_false.lock_after_session_end, Some(false));
     let explicit_true: SessionOptionMsg = decode_msg(&[0x08, 0x01]).unwrap();
@@ -1254,6 +1260,50 @@ fn 会话选项报文保留未设置语义() {
     assert_eq!(cursor_false.lock_after_session_end, None);
     let cursor_true: SessionOptionMsg = decode_msg(&[0x10, 0x01]).unwrap();
     assert_eq!(cursor_true.show_my_cursor, Some(true));
+    let block_false: SessionOptionMsg = decode_msg(&[0x18, 0x00]).unwrap();
+    assert_eq!(block_false.block_input, Some(false));
+    assert_eq!(block_false.lock_after_session_end, None);
+    let block_true: SessionOptionMsg = decode_msg(&[0x18, 0x01]).unwrap();
+    assert_eq!(block_true.block_input, Some(true));
+}
+
+#[test]
+fn 阻止用户输入回执_protobuf_往返与状态映射() {
+    use crate::message::{BackNotificationMsg, BlockInputState};
+
+    for state in [
+        BlockInputState::OnSucceeded,
+        BlockInputState::OnFailed,
+        BlockInputState::OffSucceeded,
+        BlockInputState::OffFailed,
+    ] {
+        let msg = BackNotificationMsg {
+            block_input_state: state,
+            details: if state == BlockInputState::OnFailed {
+                "无权限".to_string()
+            } else {
+                String::new()
+            },
+        };
+        let encoded = encode_msg(&msg).unwrap();
+        assert_eq!(decode_msg::<BackNotificationMsg>(&encoded).unwrap(), msg);
+        // 线上枚举值对应 RustDesk BlockInputState（OnSucceeded=2 ... OffFailed=5）
+        assert!(
+            encoded
+                .windows(2)
+                .any(|w| w[0] == 0x10 && w[1] == state.as_u32() as u8)
+        );
+    }
+    assert_eq!(BlockInputState::default(), BlockInputState::Unknown);
+    assert_eq!(BlockInputState::from_u32(0), Some(BlockInputState::Unknown));
+    assert_eq!(BlockInputState::from_u32(1), None);
+    assert_eq!(BlockInputState::from_u32(6), None);
+    assert!(decode_msg::<BackNotificationMsg>(&[0x10, 0x01]).is_err());
+    assert_eq!(
+        crate::FrameKind::from_u8(53),
+        Some(crate::FrameKind::BackNotification)
+    );
+    assert_eq!(crate::FrameKind::BackNotification.as_u8(), 53);
 }
 
 #[test]

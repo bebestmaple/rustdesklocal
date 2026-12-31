@@ -235,6 +235,10 @@ impl HostBackend for ServiceBackend {
             }
         }
     }
+
+    fn set_block_input(&self, enabled: bool) -> Result<(), String> {
+        SystemBackend.set_block_input(enabled)
+    }
 }
 
 /// worker 运行时状态：持有被控端、发现服务、配置与最近快照。

@@ -318,6 +318,69 @@ impl SessionView {
         });
     }
 
+    /// 切换是否阻止被控端本机用户输入（参照 RustDesk 的 block-input 选项）。
+    pub(super) fn toggle_block_input(&mut self) {
+        if !self.block_input_allowed {
+            self.set_notice("被控端未授予阻止用户输入权限（需同时开启键鼠控制）");
+            return;
+        }
+        if self.read_only && !self.block_input_active {
+            self.set_notice("只读模式下不能阻止被控端本机用户输入");
+            return;
+        }
+        let next = !self.block_input_active;
+        match self.session.send_block_input(next) {
+            Ok(()) => {
+                // 与 RustDesk 一样先乐观更新界面，最终以被控端 BackNotification 回执为准。
+                self.block_input_active = next;
+                self.set_notice(if next {
+                    "正在阻止被控端本机用户输入…"
+                } else {
+                    "正在恢复被控端本机用户输入…"
+                });
+            }
+            Err(e) => self.set_notice(format!("切换阻止用户输入状态失败：{e}")),
+        }
+    }
+
+    /// 应用被控端回执的阻止用户输入状态（参照 RustDesk BackNotification.BlockInputState）。
+    pub(super) fn apply_block_input_state(&mut self, state: BlockInputState, details: &str) {
+        let detail = details.trim();
+        match state {
+            BlockInputState::OnSucceeded => {
+                self.block_input_active = true;
+                self.set_notice("已阻止被控端本机用户输入");
+            }
+            BlockInputState::OnFailed => {
+                self.block_input_active = false;
+                let reason = if detail.is_empty() {
+                    "未知错误"
+                } else {
+                    detail
+                };
+                self.set_notice(format!("阻止被控端本机用户输入失败：{reason}"));
+            }
+            BlockInputState::OffSucceeded => {
+                self.block_input_active = false;
+                if detail.is_empty() {
+                    self.set_notice("已恢复被控端本机用户输入");
+                } else {
+                    self.set_notice(format!("已恢复被控端本机用户输入：{detail}"));
+                }
+            }
+            BlockInputState::OffFailed => {
+                self.block_input_active = true;
+                let reason = if detail.is_empty() {
+                    "未知错误"
+                } else {
+                    detail
+                };
+                self.set_notice(format!("恢复被控端本机用户输入失败：{reason}"));
+            }
+            BlockInputState::Unknown => {}
+        }
+    }
+
     /// 设置“会话结束后锁定远端”并同步给被控端。
     pub(super) fn set_lock_after_session_end(&mut self, enabled: bool) {
         self.lock_after_session_end = enabled;

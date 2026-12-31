@@ -163,6 +163,9 @@ pub struct Permissions {
     /// 允许主控端建立端口转发隧道（参照 RustDesk 的 enable-tunnel 权限）
     #[serde(default = "default_true")]
     pub tunnel: bool,
+    /// 允许主控端临时阻止被控端本机用户输入（参照 RustDesk 的 enable-block-input 权限）
+    #[serde(default = "default_true")]
+    pub block_input: bool,
 }
 
 /// 会话期间被控端实时下发的权限快照（参照 RustDesk 的 `PermissionInfo`）。
@@ -202,11 +205,13 @@ pub enum PermissionKind {
     Terminal,
     /// 端口转发（参照 RustDesk 的 enable-tunnel 权限）
     Tunnel,
+    /// 阻止被控端本机用户输入（参照 RustDesk 的 enable-block-input 权限）
+    BlockInput,
 }
 
 impl PermissionKind {
     /// 全部权限细项（界面按固定顺序展示）。
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::KeyboardMouse,
         Self::Clipboard,
         Self::FileTransfer,
@@ -216,6 +221,7 @@ impl PermissionKind {
         Self::Camera,
         Self::Terminal,
         Self::Tunnel,
+        Self::BlockInput,
     ];
 
     /// 中文名称。
@@ -230,6 +236,7 @@ impl PermissionKind {
             Self::Camera => "查看摄像头",
             Self::Terminal => "远程终端",
             Self::Tunnel => "端口转发",
+            Self::BlockInput => "阻止用户输入",
         }
     }
 }
@@ -247,6 +254,7 @@ impl Permissions {
             camera: true,
             terminal: true,
             tunnel: true,
+            block_input: true,
         }
     }
 
@@ -262,6 +270,7 @@ impl Permissions {
             PermissionKind::Camera => self.camera,
             PermissionKind::Terminal => self.terminal,
             PermissionKind::Tunnel => self.tunnel,
+            PermissionKind::BlockInput => self.block_input,
         }
     }
 
@@ -277,6 +286,7 @@ impl Permissions {
             PermissionKind::Camera => self.camera = enabled,
             PermissionKind::Terminal => self.terminal = enabled,
             PermissionKind::Tunnel => self.tunnel = enabled,
+            PermissionKind::BlockInput => self.block_input = enabled,
         }
     }
 }
@@ -1714,6 +1724,53 @@ pub struct SessionOptionMsg {
     pub lock_after_session_end: Option<bool>,
     /// 是否在被控端本机屏幕叠加显示主控端光标与名称（对应 RustDesk 的 `show-my-cursor` 白板）
     pub show_my_cursor: Option<bool>,
+    /// 是否阻止被控端本机用户输入（对应 RustDesk 的 `block-input` 选项）
+    pub block_input: Option<bool>,
+}
+
+/// 被控端回执：阻止本机用户输入的最终结果（参照 RustDesk `BackNotification.BlockInputState`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BlockInputState {
+    /// 未知/未设置
+    #[default]
+    Unknown = 0,
+    /// 成功阻止本机用户输入
+    OnSucceeded = 2,
+    /// 阻止本机用户输入失败
+    OnFailed = 3,
+    /// 成功恢复本机用户输入
+    OffSucceeded = 4,
+    /// 恢复本机用户输入失败
+    OffFailed = 5,
+}
+
+impl BlockInputState {
+    /// 转为线上枚举值。
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// 由线上枚举值还原；未知取值返回 `None`。
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Unknown),
+            2 => Some(Self::OnSucceeded),
+            3 => Some(Self::OnFailed),
+            4 => Some(Self::OffSucceeded),
+            5 => Some(Self::OffFailed),
+            _ => None,
+        }
+    }
+}
+
+/// 服务端 -> 客户端：后台操作结果通知（当前用于阻止用户输入状态回执）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackNotificationMsg {
+    /// 阻止用户输入状态
+    pub block_input_state: BlockInputState,
+    /// 失败时的补充说明
+    pub details: String,
 }
 
 /// 客户端 <-> 服务端：语音通话请求/关闭（参照 RustDesk `VoiceCallRequest`）。

@@ -15,7 +15,9 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use restdesk_protocol::{DisplayInfo, InputEvent, KeyCode, KeyboardMode, MouseButton};
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, LPARAM, LUID, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FALSE, GlobalFree, HANDLE, LPARAM, LUID, RECT, TRUE,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -48,7 +50,7 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    BlockInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
@@ -235,6 +237,19 @@ pub fn lock_workstation() -> Result<(), String> {
             "锁定工作站失败: {}",
             std::io::Error::last_os_error()
         ));
+    }
+    Ok(())
+}
+
+/// 阻止或恢复被控端本机用户的键盘/鼠标输入（参照 RustDesk `platform::block_input`）。
+///
+/// 直接使用 Win32 `BlockInput`，调用线程需要足够的权限（服务/管理员进程可正常生效）；
+/// 失败时返回系统错误，由会话层通过 `BackNotification` 回执给主控端。
+pub fn block_input(enabled: bool) -> Result<(), String> {
+    // SAFETY: BlockInput 仅接收布尔参数，无指针参数；成功后由同一进程调用 FALSE 恢复。
+    let ok = unsafe { BlockInput(if enabled { TRUE } else { FALSE }) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
 }

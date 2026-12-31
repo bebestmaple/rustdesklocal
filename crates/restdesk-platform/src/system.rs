@@ -106,6 +106,19 @@ pub fn lock_workstation() -> Result<(), String> {
     }
 }
 
+/// 阻止或恢复本机用户输入（参照 RustDesk `platform::block_input`，仅 Windows 支持）。
+pub fn block_input(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::windows::block_input(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("当前平台不支持阻止用户输入".to_string())
+    }
+}
+
 /// 强制重启本机（需要管理员/SYSTEM 权限）。
 pub fn restart_workstation() -> Result<(), String> {
     #[cfg(windows)]

@@ -64,6 +64,7 @@ impl SessionView {
             ShortcutAction::ToggleShowMyCursor => {
                 self.set_show_my_cursor(!self.show_my_cursor);
             }
+            ShortcutAction::ToggleBlockInput => self.toggle_block_input(),
             ShortcutAction::ToggleMute => self.toggle_audio(),
             ShortcutAction::ToggleLockAfterSessionEnd => {
                 self.toggle_lock_after_session_end();

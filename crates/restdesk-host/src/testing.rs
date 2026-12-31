@@ -42,6 +42,12 @@ pub struct TestBackend {
     cursor: Arc<Mutex<Option<CursorSnapshot>>>,
     /// 白板覆盖层记录事件（测试观测“显示我的光标”）
     whiteboard_events: Arc<Mutex<Vec<WhiteboardEvent>>>,
+    /// 测试观测：当前是否处于阻止本机用户输入状态
+    block_input_active: Arc<AtomicBool>,
+    /// 测试观测：每次 `set_block_input` 调用的目标状态
+    block_input_calls: Arc<Mutex<Vec<bool>>>,
+    /// 测试注入：阻止用户输入失败时的错误文字
+    block_input_error: Arc<Mutex<Option<String>>>,
 }
 
 impl TestBackend {
@@ -87,6 +93,9 @@ impl TestBackend {
             camera_created: Arc::new(AtomicUsize::new(0)),
             cursor: Arc::new(Mutex::new(None)),
             whiteboard_events: Arc::new(Mutex::new(Vec::new())),
+            block_input_active: Arc::new(AtomicBool::new(false)),
+            block_input_calls: Arc::new(Mutex::new(Vec::new())),
+            block_input_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -171,6 +180,27 @@ impl TestBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// 测试观测：当前是否处于阻止本机用户输入状态。
+    pub fn block_input_active(&self) -> bool {
+        self.block_input_active.load(Ordering::SeqCst)
+    }
+
+    /// 测试观测：每次 `set_block_input` 调用的目标状态。
+    pub fn block_input_calls(&self) -> Vec<bool> {
+        self.block_input_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 设置后 `set_block_input` 返回该错误（`None` 恢复正常模拟）。
+    pub fn set_block_input_error(&self, error: Option<&str>) {
+        *self
+            .block_input_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error.map(str::to_string);
     }
 
     /// 测试观测：已下发给白板覆盖层的全部事件。
@@ -536,6 +566,23 @@ impl HostBackend for TestBackend {
     fn create_whiteboard(&self) -> Result<WhiteboardHandle, PlatformError> {
         let sink = RecordingWhiteboardSink(Arc::clone(&self.whiteboard_events));
         Ok(WhiteboardHandle::with_sink(Box::new(sink)))
+    }
+
+    fn set_block_input(&self, enabled: bool) -> Result<(), String> {
+        self.block_input_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(enabled);
+        if let Some(err) = self
+            .block_input_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(err);
+        }
+        self.block_input_active.store(enabled, Ordering::SeqCst);
+        Ok(())
     }
 
     fn perform_system_action(&self, action: SystemActionKind) -> Result<(), String> {

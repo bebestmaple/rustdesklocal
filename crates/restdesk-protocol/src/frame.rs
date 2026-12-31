@@ -121,6 +121,8 @@ pub enum FrameKind {
     TerminalResponse = 51,
     /// 双向：端口转发多路复用通道帧（参照 RustDesk PortForwardChannel，单帧 oneof）
     PortForwardChannel = 52,
+    /// 服务端 -> 客户端：后台操作结果通知（参照 RustDesk BackNotification，当前用于阻止用户输入回执）
+    BackNotification = 53,
 }
 
 impl FrameKind {
@@ -172,6 +174,7 @@ impl FrameKind {
             50 => Some(Self::TerminalAction),
             51 => Some(Self::TerminalResponse),
             52 => Some(Self::PortForwardChannel),
+            53 => Some(Self::BackNotification),
             _ => None,
         }
     }
@@ -356,6 +359,7 @@ mod tests {
             FrameKind::TerminalAction,
             FrameKind::TerminalResponse,
             FrameKind::PortForwardChannel,
+            FrameKind::BackNotification,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }

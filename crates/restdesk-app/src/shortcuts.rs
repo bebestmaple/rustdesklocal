@@ -63,6 +63,7 @@ pub enum ShortcutAction {
     ToggleShowRemoteCursor,
     ToggleShowMyCursor,
     ToggleMute,
+    ToggleBlockInput,
     ToggleLockAfterSessionEnd,
     ImageQualityBest,
     ImageQualityBalanced,
@@ -92,6 +93,7 @@ impl ShortcutAction {
             Self::ToggleShowRemoteCursor => "toggle_show_remote_cursor",
             Self::ToggleShowMyCursor => "toggle_show_my_cursor",
             Self::ToggleMute => "toggle_mute",
+            Self::ToggleBlockInput => "toggle_block_input",
             Self::ToggleLockAfterSessionEnd => "toggle_lock_after_session_end",
             Self::ImageQualityBest => "image_quality_best",
             Self::ImageQualityBalanced => "image_quality_balanced",
@@ -121,6 +123,7 @@ impl ShortcutAction {
             Self::ToggleShowRemoteCursor => "显示远端光标",
             Self::ToggleShowMyCursor => "显示我的光标",
             Self::ToggleMute => "静音/取消静音",
+            Self::ToggleBlockInput => "阻止/解除阻止用户输入",
             Self::ToggleLockAfterSessionEnd => "会话结束后锁定",
             Self::ImageQualityBest => "高清",
             Self::ImageQualityBalanced => "均衡",
@@ -150,6 +153,7 @@ impl ShortcutAction {
             "toggle_show_remote_cursor" => Self::ToggleShowRemoteCursor,
             "toggle_show_my_cursor" => Self::ToggleShowMyCursor,
             "toggle_mute" => Self::ToggleMute,
+            "toggle_block_input" => Self::ToggleBlockInput,
             "toggle_lock_after_session_end" => Self::ToggleLockAfterSessionEnd,
             "image_quality_best" => Self::ImageQualityBest,
             "image_quality_balanced" => Self::ImageQualityBalanced,
@@ -182,6 +186,7 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
             ShortcutAction::RestartRemote,
             ShortcutAction::InsertLock,
             ShortcutAction::SwitchSides,
+            ShortcutAction::ToggleBlockInput,
             ShortcutAction::ToggleRecording,
             ShortcutAction::Screenshot,
         ],
@@ -418,6 +423,7 @@ pub fn default_bindings() -> Vec<ShortcutBinding> {
         bind(ShortcutAction::Screenshot, "p"),
         bind(ShortcutAction::ToggleShowRemoteCursor, "m"),
         bind(ShortcutAction::ToggleMute, "s"),
+        bind(ShortcutAction::ToggleBlockInput, "i"),
         bind(ShortcutAction::ToggleChat, "c"),
     ]
 }
@@ -553,10 +559,15 @@ mod tests {
                 "screenshot",
                 "toggle_show_remote_cursor",
                 "toggle_mute",
+                "toggle_block_input",
                 "toggle_chat",
             ]
         );
         assert_eq!(cfg.match_event("p", &ctrl_alt_shift()), Some("screenshot"));
+        assert_eq!(
+            cfg.match_event("i", &ctrl_alt_shift()),
+            Some("toggle_block_input")
+        );
         assert_eq!(cfg.match_event("c", &ctrl_alt_shift()), Some("toggle_chat"));
         assert_eq!(
             cfg.match_event("delete", &ctrl_alt_shift()),
@@ -816,6 +827,7 @@ mod tests {
             ShortcutAction::ToggleShowRemoteCursor,
             ShortcutAction::ToggleShowMyCursor,
             ShortcutAction::ToggleMute,
+            ShortcutAction::ToggleBlockInput,
             ShortcutAction::ToggleLockAfterSessionEnd,
             ShortcutAction::ImageQualityBest,
             ShortcutAction::ImageQualityBalanced,

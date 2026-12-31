@@ -113,6 +113,7 @@ pub enum PermissionIpc {
     Camera,
     Terminal,
     Tunnel,
+    BlockInput,
 }
 
 impl PermissionIpc {
@@ -128,6 +129,7 @@ impl PermissionIpc {
             Self::Camera => restdesk_protocol::PermissionKind::Camera,
             Self::Terminal => restdesk_protocol::PermissionKind::Terminal,
             Self::Tunnel => restdesk_protocol::PermissionKind::Tunnel,
+            Self::BlockInput => restdesk_protocol::PermissionKind::BlockInput,
         }
     }
 }

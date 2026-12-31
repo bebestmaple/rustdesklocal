@@ -19,10 +19,10 @@ use restdesk_host::testing::TestBackend;
 use restdesk_host::{HostBackend, HostConfig, HostService, HostState, SystemBackend};
 use restdesk_platform::{ClipboardAccess, CursorShape, CursorSnapshot, PrivacyShield};
 use restdesk_protocol::{
-    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, CLIPBOARD_FORMAT_EXCEL_XML, ClipboardEntry,
-    ClipboardFormat, ConnType, CursorDataMsg, EncryptionMode, FrameKind, InputEvent, KeyCode,
-    MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode, SystemActionKind,
-    TerminalResponseMsg, VerificationMethod,
+    ALL_DISPLAYS_INDEX, ApprovalMode, AuthFail, BlockInputState, CLIPBOARD_FORMAT_EXCEL_XML,
+    ClipboardEntry, ClipboardFormat, ConnType, CursorDataMsg, EncryptionMode, FrameKind,
+    InputEvent, KeyCode, MouseButton, OwnedVideoFrame, PermissionKind, Permissions, PrivacyMode,
+    SystemActionKind, TerminalResponseMsg, VerificationMethod,
 };
 use restdesk_transport::Conn;
 
@@ -1798,6 +1798,160 @@ fn 会话权限限制键鼠与剪贴板并可实时恢复() {
         before_revoke,
         "收回键鼠权限后不应继续注入新的输入事件"
     );
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 阻止用户输入可开关且权限收回与会话结束时恢复() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880024");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880024", "主控端")).unwrap();
+    assert!(session.permissions().block_input);
+
+    // 开启阻止用户输入：被控端执行并回执 BlkOnSucceeded
+    session.send_block_input(true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::BlockInputState {
+                state: BlockInputState::OnSucceeded,
+                ..
+            }
+        )
+    });
+    assert!(ev.is_some(), "应收到阻止用户输入成功回执");
+    assert!(backend.block_input_active());
+    assert_eq!(backend.block_input_calls(), vec![true]);
+
+    // 关闭阻止：回执 BlkOffSucceeded
+    session.send_block_input(false).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::BlockInputState {
+                state: BlockInputState::OffSucceeded,
+                ..
+            }
+        )
+    });
+    assert!(ev.is_some(), "应收到恢复用户输入成功回执");
+    assert!(!backend.block_input_active());
+    assert_eq!(backend.block_input_calls(), vec![true, false]);
+
+    // 再次开启后被控端收回阻止输入权限：应立即恢复本机输入并回执
+    session.send_block_input(true).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::BlockInputState {
+                    state: BlockInputState::OnSucceeded,
+                    ..
+                }
+            )
+        })
+        .is_some()
+    );
+    assert!(state.set_active_permission(PermissionKind::BlockInput, false));
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::BlockInputState {
+                state: BlockInputState::OffSucceeded,
+                ..
+            }
+        )
+    });
+    assert!(ev.is_some(), "权限收回应触发恢复输入回执");
+    assert!(
+        wait_until(Duration::from_secs(3), || !backend.block_input_active()),
+        "权限收回后必须恢复被控端本机输入"
+    );
+    assert_eq!(backend.block_input_calls(), vec![true, false, true, false]);
+
+    // 恢复权限后再次开启，断开连接时被控端收尾必须兜底恢复输入
+    assert!(state.set_active_permission(PermissionKind::BlockInput, true));
+    session.send_block_input(true).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| {
+            matches!(
+                ev,
+                ClientEvent::BlockInputState {
+                    state: BlockInputState::OnSucceeded,
+                    ..
+                }
+            )
+        })
+        .is_some()
+    );
+    assert!(backend.block_input_active());
+    session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            !state.is_busy() && !backend.block_input_active()
+        }),
+        "会话结束时必须恢复被控端本机输入并释放会话占位"
+    );
+    assert_eq!(
+        backend.block_input_calls(),
+        vec![true, false, true, false, true, false]
+    );
+    host.stop();
+}
+
+#[test]
+fn 阻止用户输入失败与缺少权限时回执失败状态() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880025");
+    backend.set_block_input_error(Some("拒绝访问 (os error 5)"));
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880025", "主控端")).unwrap();
+
+    // 平台调用失败：回执 BlkOnFailed 并携带系统错误
+    session.send_block_input(true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::BlockInputState {
+                state: BlockInputState::OnFailed,
+                ..
+            }
+        )
+    });
+    match ev {
+        Some(ClientEvent::BlockInputState { details, .. }) => {
+            assert!(
+                details.contains("拒绝访问"),
+                "失败说明应包含系统错误: {details}"
+            );
+        }
+        other => panic!("应收到阻止失败回执，实际 {other:?}"),
+    }
+    assert!(!backend.block_input_active());
+    assert_eq!(backend.block_input_calls(), vec![true]);
+
+    // 权限不足时不应调用平台，直接回执失败
+    backend.set_block_input_error(None);
+    assert!(state.set_active_permission(PermissionKind::KeyboardMouse, false));
+    session.send_block_input(true).unwrap();
+    let ev = wait_for(&session, Duration::from_secs(3), |ev| {
+        matches!(
+            ev,
+            ClientEvent::BlockInputState {
+                state: BlockInputState::OnFailed,
+                ..
+            }
+        )
+    });
+    match ev {
+        Some(ClientEvent::BlockInputState { details, .. }) => {
+            assert!(details.contains("无权限"), "应提示缺少权限: {details}");
+        }
+        other => panic!("应收到缺少权限回执，实际 {other:?}"),
+    }
+    assert_eq!(backend.block_input_calls(), vec![true]);
     session.close();
     host.stop();
 }

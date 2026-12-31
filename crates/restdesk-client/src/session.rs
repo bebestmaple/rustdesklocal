@@ -32,18 +32,18 @@ use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use crate::recording::{RecorderSwitch, RecordingDirection, RecordingSummary};
 use restdesk_protocol::message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,
-    AuthResult, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
-    ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg, CursorPositionMsg, DirOp, DirRequest,
-    DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel,
-    FileDone, FileOffer, FilePullRequest, FileResult, InputEvent, MAX_AUDIO_FRAME_DATA,
-    MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal, OwnedVideoFrame, PermissionInfoMsg,
-    Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMode, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalData,
-    TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind, VideoCodecPreference,
-    VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, compress_terminal_data,
-    decode_file_chunk, decode_msg, decode_video_payload, decompress_terminal_data,
-    encode_file_chunk, encode_msg, is_valid_switch_uuid,
+    AuthResult, BackNotificationMsg, BlockInputState, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML,
+    Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg,
+    CursorPositionMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg,
+    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
+    InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal,
+    OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardChannel,
+    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal,
+    SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg,
+    TerminalActionMsg, TerminalData, TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind,
+    VideoCodecPreference, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
+    compress_terminal_data, decode_file_chunk, decode_msg, decode_video_payload,
+    decompress_terminal_data, encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -714,6 +714,11 @@ pub enum ClientEvent {
         action: SystemActionKind,
         ok: bool,
         error: Option<String>,
+    },
+    /// 被控端回执的阻止本机用户输入状态（参照 RustDesk BackNotification）
+    BlockInputState {
+        state: BlockInputState,
+        details: String,
     },
     /// 被控端音频格式（开始或恢复系统声音采集时下发）
     AudioFormat { sample_rate: u32, channels: u16 },
@@ -1701,6 +1706,19 @@ impl ClientSession {
         .map_err(|e| format!("编码显示我的光标选项失败：{e}"))?;
         write_locked(&self.writer, FrameKind::SessionOption, &payload)
             .map_err(|e| format!("发送显示我的光标选项失败：{e}"))
+    }
+
+    /// 请求阻止或恢复被控端本机用户输入（参照 RustDesk 的 `block-input` 选项）。
+    ///
+    /// 最终是否生效以被控端回发的 [`ClientEvent::BlockInputState`] 为准。
+    pub fn send_block_input(&self, enabled: bool) -> Result<(), String> {
+        let payload = encode_msg(&SessionOptionMsg {
+            block_input: Some(enabled),
+            ..Default::default()
+        })
+        .map_err(|e| format!("编码阻止用户输入选项失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SessionOption, &payload)
+            .map_err(|e| format!("发送阻止用户输入选项失败：{e}"))
     }
 
     /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。
@@ -2726,6 +2744,24 @@ fn reader_loop(
                     FrameKind::PortForwardChannel => {
                         if let Ok(msg) = decode_msg::<PortForwardChannel>(&payload) {
                             port_forward.dispatch(msg);
+                        }
+                    }
+                    FrameKind::BackNotification => {
+                        if let Ok(msg) = decode_msg::<BackNotificationMsg>(&payload) {
+                            log::info!(
+                                "被控端阻止用户输入回执：{:?} {}",
+                                msg.block_input_state,
+                                msg.details
+                            );
+                            if tx
+                                .send(ClientEvent::BlockInputState {
+                                    state: msg.block_input_state,
+                                    details: msg.details,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                     FrameKind::PermissionInfo => {

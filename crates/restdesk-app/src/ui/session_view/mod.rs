@@ -18,9 +18,10 @@ use restdesk_client::{
 };
 use restdesk_platform::{ClipboardAccess, create_clipboard};
 use restdesk_protocol::{
-    ClipboardEntry, ClipboardFormat, DirEntryInfo, DirResponse, DisplayInfo, InputEvent, KeyCode,
-    KeyboardMode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo, SystemActionKind,
-    TerminalResponseMsg, VideoCodecKind, VideoCodecPreference, merged_display_info,
+    BlockInputState, ClipboardEntry, ClipboardFormat, DirEntryInfo, DirResponse, DisplayInfo,
+    InputEvent, KeyCode, KeyboardMode, MouseButton, PrivacyMode, RemoteFileEntry, SessionInfo,
+    SystemActionKind, TerminalResponseMsg, VideoCodecKind, VideoCodecPreference,
+    merged_display_info,
 };
 
 use crate::config::PortForwardRule;
@@ -817,6 +818,10 @@ pub struct SessionView {
     privacy_input_locked: bool,
     /// 被控端回发的隐私屏说明
     privacy_message: Option<String>,
+    /// 被控端是否允许阻止本机用户输入（需键鼠控制与阻止用户输入权限同时开启）
+    block_input_allowed: bool,
+    /// 当前是否已阻止被控端本机用户输入（以被控端 BackNotification 回执为准）
+    block_input_active: bool,
     /// 被控端显示器列表
     displays: Vec<DisplayInfo>,
     /// 当前采集的显示器序号
@@ -993,15 +998,22 @@ impl SessionView {
         let fps = info.fps.clamp(1, 60);
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
+        let session_permissions = session.permissions();
         // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头、文件传输与终端会话不启用
         let audio_allowed = !view_camera
             && !file_transfer
             && !terminal
             && !port_forward
-            && session.permissions().audio;
+            && session_permissions.audio;
         let audio_enabled = audio_allowed;
         let recording_allowed =
-            !file_transfer && !terminal && !port_forward && session.permissions().recording;
+            !file_transfer && !terminal && !port_forward && session_permissions.recording;
+        let block_input_allowed = !view_camera
+            && !file_transfer
+            && !terminal
+            && !port_forward
+            && session_permissions.keyboard_mouse
+            && session_permissions.block_input;
         let video_codec_preference = session.video_codec_preference();
         let video_codec_switchable = session.video_codecs_enabled();
         let current_video_codec = session.video_codec();
@@ -1044,6 +1056,8 @@ impl SessionView {
             privacy_lock_input,
             privacy_input_locked: false,
             privacy_message: None,
+            block_input_allowed,
+            block_input_active: false,
             current_display,
             main_display: current_display,
             displays_as_individual_windows,
@@ -1577,8 +1591,21 @@ impl SessionView {
                         ));
                     }
                 }
+                Ok(ClientEvent::BlockInputState { state, details }) => {
+                    self.apply_block_input_state(state, &details);
+                }
                 Ok(ClientEvent::PermissionsChanged(perms)) => {
                     let was_recording_allowed = self.recording_allowed;
+                    let was_block_input_allowed = self.block_input_allowed;
+                    self.block_input_allowed = !self.view_camera
+                        && !self.file_transfer
+                        && !self.terminal
+                        && !self.port_forward
+                        && perms.keyboard_mouse
+                        && perms.block_input;
+                    if was_block_input_allowed && !self.block_input_allowed {
+                        self.set_notice("被控端已收回阻止用户输入权限");
+                    }
                     self.recording_allowed = !self.file_transfer
                         && !self.terminal
                         && !self.port_forward

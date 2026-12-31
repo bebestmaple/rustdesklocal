@@ -37,16 +37,17 @@ use restdesk_protocol::crypto::{
 };
 use restdesk_protocol::frame::{FrameKind, PROTOCOL_VERSION};
 use restdesk_protocol::message::{
-    ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, ByeMsg,
-    CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, ConnType,
-    CursorDataMsg, CursorPositionMsg, DirRequest, DisplayInfo, DisplayListMsg, DisplayMsg,
-    DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, MouseButton, MultiClipboardsMsg, PermissionInfoMsg, PermissionKind, Permissions,
-    PingMsg, PongMsg, PortForwardChannel, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
-    RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TerminalActionMsg, TerminalError, TerminalResponseMsg, TestDelayMsg,
-    VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
-    decode_file_chunk, decode_msg, encode_file_chunk, encode_msg, encode_video_payload,
+    ALL_DISPLAYS_INDEX, AudioFormatMsg, AuthFail, AuthRequest, AuthResult, BackNotificationMsg,
+    BlockInputState, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
+    ClipboardFormat, ConnType, CursorDataMsg, CursorPositionMsg, DirRequest, DisplayInfo,
+    DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
+    FilePullRequest, FileResult, InputEvent, MouseButton, MultiClipboardsMsg, PermissionInfoMsg,
+    PermissionKind, Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMsg, QualityMsg,
+    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalError, TerminalResponseMsg,
+    TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VoiceCallRequestMsg, VoiceCallResponseMsg,
+    WireMessage, decode_file_chunk, decode_msg, encode_file_chunk, encode_msg,
+    encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -510,6 +511,7 @@ pub fn handle_connection(
             camera: false,
             terminal: false,
             tunnel: true,
+            block_input: false,
         };
         *permissions_handle
             .write()
@@ -534,6 +536,7 @@ pub fn handle_connection(
             camera: false,
             terminal: true,
             tunnel: false,
+            block_input: false,
         };
         *permissions_handle
             .write()
@@ -558,6 +561,7 @@ pub fn handle_connection(
             camera: false,
             terminal: false,
             tunnel: false,
+            block_input: false,
         };
         *permissions_handle
             .write()
@@ -582,6 +586,7 @@ pub fn handle_connection(
             camera: true,
             terminal: false,
             tunnel: false,
+            block_input: false,
         };
         restricted.set(PermissionKind::Recording, current_permissions.recording);
         *permissions_handle
@@ -993,6 +998,8 @@ pub fn handle_connection(
     // ---- 8. 读循环（当前线程）----
     // 输入执行器由读循环和权限监视线程共享：收回键鼠权限或会话结束时立即补发抬起。
     let input_sink: Arc<Mutex<Box<dyn InputSink>>> = Arc::new(Mutex::new(backend.create_input()));
+    // 当前是否通过 Win32 BlockInput 阻止了被控端本机用户输入（读循环与权限监视线程共享）
+    let block_input_active: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
     lock_input(&input_sink).set_viewport(
         cur_display.origin_x,
         cur_display.origin_y,
@@ -1060,6 +1067,8 @@ pub fn handle_connection(
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
         let permissions = Arc::clone(&permissions_handle);
+        let backend = Arc::clone(&backend);
+        let block_input_active = Arc::clone(&block_input_active);
         // 仅桌面/摄像头会话持有输入执行器；其它连接类型没有键鼠注入
         let permission_input_sink = if file_transfer || terminal || port_forward || view_camera {
             None
@@ -1075,6 +1084,8 @@ pub fn handle_connection(
                     &stop,
                     sent_permissions,
                     permission_input_sink.as_ref(),
+                    &backend,
+                    &block_input_active,
                 );
             })
             .map_err(|e| log::warn!("启动被控端权限监视线程失败: {e}"))
@@ -1639,6 +1650,65 @@ pub fn handle_connection(
                                 log::info!("主控端关闭显示我的光标");
                             }
                         }
+                        if let Some(enabled) = msg.block_input {
+                            // 参照 RustDesk `update_options`：需要同时具备键鼠控制与阻止用户输入权限；
+                            // 执行结果通过 BackNotification 回执给主控端。
+                            let allowed = permission_enabled(
+                                &permissions_handle,
+                                PermissionKind::KeyboardMouse,
+                            ) && permission_enabled(
+                                &permissions_handle,
+                                PermissionKind::BlockInput,
+                            );
+                            if !allowed {
+                                log::info!(
+                                    "缺少键鼠控制或阻止用户输入权限，拒绝阻止输入请求: {enabled}"
+                                );
+                                let state = if enabled {
+                                    BlockInputState::OnFailed
+                                } else {
+                                    BlockInputState::OffFailed
+                                };
+                                send_block_input_notification(
+                                    &writer,
+                                    state,
+                                    "无权限（需要键鼠控制与阻止用户输入权限）",
+                                );
+                            } else {
+                                match set_host_block_input(&backend, &block_input_active, enabled) {
+                                    Ok(()) => {
+                                        log::info!(
+                                            "已{}被控端本机用户输入",
+                                            if enabled { "阻止" } else { "恢复" }
+                                        );
+                                        send_block_input_notification(
+                                            &writer,
+                                            if enabled {
+                                                BlockInputState::OnSucceeded
+                                            } else {
+                                                BlockInputState::OffSucceeded
+                                            },
+                                            "",
+                                        );
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "{}被控端本机用户输入失败: {e}",
+                                            if enabled { "阻止" } else { "恢复" }
+                                        );
+                                        send_block_input_notification(
+                                            &writer,
+                                            if enabled {
+                                                BlockInputState::OnFailed
+                                            } else {
+                                                BlockInputState::OffFailed
+                                            },
+                                            &e,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 FrameKind::SystemAction => {
@@ -2170,6 +2240,14 @@ pub fn handle_connection(
     if released > 0 {
         log::info!("会话结束，释放 {released} 个仍按下的按键/鼠标按键");
     }
+    // 参照 RustDesk：会话结束时必须恢复被控端本机输入，避免遗留阻止状态。
+    if *lock_mutex(&block_input_active) {
+        match backend.set_block_input(false) {
+            Ok(()) => log::info!("会话结束，已恢复被控端本机用户输入"),
+            Err(e) => log::warn!("会话结束恢复被控端本机用户输入失败: {e}"),
+        }
+        *lock_mutex(&block_input_active) = false;
+    }
     stop.store(true, Ordering::Relaxed);
     if let Some(port_forward) = port_forward_mux.as_ref() {
         port_forward.close_all();
@@ -2480,6 +2558,36 @@ fn send_terminal_response(
         .map_err(|e| restdesk_protocol::ProtocolError::Protobuf(format!("发送终端响应失败: {e}")))
 }
 
+/// 发送阻止用户输入结果回执（参照 RustDesk `BackNotification`）。
+fn send_block_input_notification(
+    writer: &Mutex<Conn>,
+    block_input_state: BlockInputState,
+    details: &str,
+) {
+    let msg = BackNotificationMsg {
+        block_input_state,
+        details: details.to_string(),
+    };
+    if let Ok(payload) = encode_msg(&msg) {
+        let _ = write_locked(writer, FrameKind::BackNotification, &payload);
+    }
+}
+
+/// 切换被控端本机输入阻止状态；串行化读循环与权限监视线程的并发请求。
+fn set_host_block_input(
+    backend: &Arc<dyn HostBackend>,
+    active: &Mutex<bool>,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == enabled {
+        return Ok(());
+    }
+    backend.set_block_input(enabled)?;
+    *guard = enabled;
+    Ok(())
+}
+
 /// 隐私屏监视线程：轮询遮罩状态，本机按 Ctrl+P 解除后同步给主控端。
 /// 监视会话权限变化并实时推送给主控端（参照 RustDesk：被控端收回权限后主控端立即生效）。
 fn permission_monitor_loop(
@@ -2488,6 +2596,8 @@ fn permission_monitor_loop(
     stop: &AtomicBool,
     initial: Permissions,
     input_sink: Option<&Arc<Mutex<Box<dyn InputSink>>>>,
+    backend: &Arc<dyn HostBackend>,
+    block_input_active: &Mutex<bool>,
 ) {
     // 基线是登录回复里已下发的权限，而不是线程启动时的当前值：
     // 用户在会话刚建立时立即收回权限也不会漏发 PermissionInfo。
@@ -2498,16 +2608,38 @@ fn permission_monitor_loop(
             break;
         }
         let current = *permissions.read().unwrap_or_else(|e| e.into_inner());
-        if current == last {
-            continue;
-        }
-        // 参照 RustDesk `SwitchPermission("keyboard")`：收回键鼠权限时立即释放已按下的键，
-        // 避免主控端来不及发送抬起事件导致被控端卡键。
-        if last.keyboard_mouse && !current.keyboard_mouse {
+        // 参照 RustDesk `SwitchPermission("keyboard")`：只要当前键鼠权限为关闭，就持续确保
+        // 已按下的键全部释放。不能只依赖轮询到的 false 跳变，否则权限在两次轮询之间
+        // 短暂开启又收回时可能漏掉释放，导致被控端卡键。
+        if !current.keyboard_mouse {
             if let Some(sink) = input_sink {
                 let released = lock_input(sink).release_all();
-                log::info!("被控端收回键鼠权限，已释放 {released} 个仍按下的按键/鼠标按键");
+                if released > 0 {
+                    log::info!("被控端收回键鼠权限，已释放 {released} 个仍按下的按键/鼠标按键");
+                }
             }
+        }
+        // 只要当前缺少键鼠或阻止输入权限且本机输入仍处于阻止状态，就立即恢复，避免本机
+        // 用户被持续锁死；同样不依赖轮询是否恰好看到权限跳变。
+        let block_allowed = current.keyboard_mouse && current.block_input;
+        if !block_allowed && *lock_mutex(block_input_active) {
+            match set_host_block_input(backend, block_input_active, false) {
+                Ok(()) => {
+                    log::info!("被控端收回权限，已恢复本机用户输入");
+                    send_block_input_notification(
+                        writer,
+                        BlockInputState::OffSucceeded,
+                        "因权限被收回已恢复用户输入",
+                    );
+                }
+                Err(e) => {
+                    log::warn!("被控端收回权限后恢复本机用户输入失败: {e}");
+                    send_block_input_notification(writer, BlockInputState::OffFailed, &e);
+                }
+            }
+        }
+        if current == last {
+            continue;
         }
         let Ok(payload) = encode_msg(&PermissionInfoMsg {
             permissions: current,

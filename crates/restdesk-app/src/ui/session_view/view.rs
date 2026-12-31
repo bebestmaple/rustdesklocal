@@ -337,6 +337,27 @@ impl SessionView {
                             ui.label(theme::muted(msg.clone()).small());
                         }
                     }
+                    if self.block_input_allowed {
+                        let label = if self.block_input_active {
+                            "解除阻止用户输入"
+                        } else {
+                            "阻止用户输入"
+                        };
+                        let enabled = !self.read_only || self.block_input_active;
+                        let resp = ui
+                            .add_enabled(enabled, egui::Button::new(label))
+                            .on_hover_text("临时阻止被控端本机用户操作键鼠（参照 RustDesk Block user input）");
+                        if resp.clicked() {
+                            self.toggle_block_input();
+                        }
+                        if self.block_input_active {
+                            ui.label(
+                                RichText::new("被控端本机用户输入已阻止")
+                                    .color(colors::WARN)
+                                    .small(),
+                            );
+                        }
+                    }
                     ui.separator();
                     ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
                     ui.checkbox(&mut self.show_remote_cursor, "显示远端光标");
