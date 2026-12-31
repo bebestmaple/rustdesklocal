@@ -1620,7 +1620,7 @@ fn 密码加点击同意模式先验密码再等待审批() {
 }
 
 #[test]
-fn 一次性密码成功使用后轮换且旧密码失效() {
+fn 临时密码在手动刷新前可复用并在刷新后失效() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880012");
     // 仅允许一次性密码，避免永久密码干扰
@@ -1628,22 +1628,33 @@ fn 一次性密码成功使用后轮换且旧密码失效() {
     let first = state.one_time_password();
     let mut session = ClientSession::connect(ConnectOptions::new(addr, first.clone(), "主控端"))
         .expect("使用一次性密码应连接成功");
-    let rotated = state.one_time_password();
-    assert_ne!(rotated, first, "一次性密码使用后应自动轮换");
-    assert_eq!(rotated.len(), 6);
-    // 当前已建立的会话不受轮换影响
+    // 参照 RustDesk：成功登录不轮换临时密码，可继续用于同一主控端建立的独立登录会话
+    assert_eq!(
+        state.one_time_password(),
+        first,
+        "成功登录后临时密码不应自动轮换"
+    );
     let got = wait_for(&session, Duration::from_secs(6), |e| {
         matches!(e, ClientEvent::Latency(_))
     });
     assert!(got.is_some());
     session.close();
     assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
-    // 旧密码失效，新密码可连接
-    let err = expect_connect_error(addr, &first);
-    assert_eq!(err, ConnectError::Auth(AuthFail::BadPassword));
-    let mut second = ClientSession::connect(ConnectOptions::new(addr, rotated, "主控端"))
-        .expect("轮换后的新一次性密码应可连接");
+    // 成功登录不轮换，同一临时密码在手动刷新前可继续建立后续会话
+    let mut second = ClientSession::connect(ConnectOptions::new(addr, first.clone(), "第二主控端"))
+        .expect("成功登录后同一临时密码应可再次连接");
     second.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    // 手动刷新后旧密码失效，新密码可连接
+    let rotated = state.refresh_password();
+    assert_ne!(rotated, first);
+    assert_eq!(
+        expect_connect_error(addr, &first),
+        ConnectError::Auth(AuthFail::BadPassword)
+    );
+    let mut third = ClientSession::connect(ConnectOptions::new(addr, rotated, "主控端"))
+        .expect("手动刷新后的新临时密码应可连接");
+    third.close();
     host.stop();
 }
 
@@ -2886,6 +2897,79 @@ fn 端口转发多通道窗口流控并实时校验收回隧道权限() {
     pf.close(id2);
     accept_thread.join().unwrap();
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 端口转发多映射可在主会话期间建立独立目标登录并受实时权限约束() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880012");
+    let spawn_echo = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..n]).unwrap();
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+        (echo_addr, thread)
+    };
+    let (first_addr, first_thread) = spawn_echo();
+    let (second_addr, second_thread) = spawn_echo();
+
+    let mut first_opts = ConnectOptions::new(addr, "880012", "主控端")
+        .with_port_forward_target(first_addr.ip().to_string(), first_addr.port() as u32);
+    first_opts.conn_type = ConnType::PortForward;
+    let mut first = ClientSession::connect(first_opts).expect("首个端口转发登录应成功");
+    assert!(state.is_busy());
+    // 主会话自身目标正常转发
+    let first_pf = first.port_forward();
+    let (first_id, first_rx) = first_pf
+        .open(&first_addr.to_string())
+        .expect("应建立主目标通道");
+    first_pf.send(first_id, b"first target").unwrap();
+    let first_data = first_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("应收到主目标回显");
+    assert_eq!(first_data, b"first target");
+    first_pf.close(first_id);
+
+    // 主会话在线期间，为另一目标建立独立登录会话
+    let mut second_opts = ConnectOptions::new(addr, "880012", "主控端")
+        .with_port_forward_target(second_addr.ip().to_string(), second_addr.port() as u32);
+    second_opts.conn_type = ConnType::PortForward;
+    let mut second = ClientSession::connect(second_opts).expect("附加目标登录应成功");
+    assert!(state.is_busy(), "附加隧道会话不应释放主会话占位");
+    let pf = second.port_forward();
+    let (id, rx) = pf
+        .open(&second_addr.to_string())
+        .expect("应建立第二目标通道");
+    pf.send(id, b"second target").unwrap();
+    let data = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("应收到第二目标回显");
+    assert_eq!(data, b"second target");
+    pf.close(id);
+
+    // 主会话实时收回隧道权限后，附加会话的新通道也被拒绝
+    assert!(state.set_active_permission(PermissionKind::Tunnel, false));
+    let err = pf.open(&second_addr.to_string()).unwrap_err();
+    assert!(
+        err.contains("未允许") || err.contains("未授权"),
+        "应拒绝新通道，实际：{err}"
+    );
+
+    second.close();
+    first.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    first_thread.join().unwrap();
+    second_thread.join().unwrap();
     host.stop();
 }
 

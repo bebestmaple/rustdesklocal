@@ -56,7 +56,7 @@ use restdesk_transport::{Conn, write_clipboard_payload};
 use crate::audio::{apply_audio_control, audio_loop};
 use crate::encode::{downscale_rgb, encode_jpeg};
 use crate::file_rx::FileReceiver;
-use crate::service::{ActiveClient, HostBackend, HostState, PasswordKind};
+use crate::service::{ActiveClient, HostBackend, HostState};
 use crate::switch::SwitchOutboundRequest;
 use crate::video_qos::VideoQoS;
 
@@ -334,7 +334,6 @@ pub fn handle_connection(
         false
     };
     let auth_guard = state.auth_guard();
-    let mut password_match: Option<(PasswordKind, String)> = None;
     let mut trust_grant: Option<restdesk_protocol::TrustGrant> = None;
     if !switch_verified {
         if auth_guard.is_locked(ip, Instant::now()) {
@@ -347,20 +346,17 @@ pub fn handle_connection(
             reject(&mut conn, AuthFail::Paused);
             return;
         }
-        // 密码验证：点击同意模式无需密码；其余模式按验证方式校验一次性/永久密码
-        password_match = if approval_mode.requires_password() {
-            match state.verify_password_hmac(&req.hmac, &nonce) {
-                Some(v) => Some(v),
-                None => {
-                    auth_guard.record_failure(ip, Instant::now());
-                    log::warn!("来自 {peer} 的访问密码错误");
-                    reject(&mut conn, AuthFail::BadPassword);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        // 密码验证：点击同意模式无需密码；其余模式按验证方式校验一次性/永久密码。
+        // 参照 RustDesk：临时密码在手动刷新或重启前保持有效，不因成功登录而轮换，
+        // 从而允许端口转发多映射等场景建立多条独立登录会话。
+        if approval_mode.requires_password()
+            && state.verify_password_hmac(&req.hmac, &nonce).is_none()
+        {
+            auth_guard.record_failure(ip, Instant::now());
+            log::warn!("来自 {peer} 的访问密码错误");
+            reject(&mut conn, AuthFail::BadPassword);
+            return;
+        }
 
         // ---- 3.4 双重认证（2FA）：启用后要求 TOTP 动态验证码，受信任设备可跳过 ----
         let totp_secret = state.totp_secret();
@@ -427,13 +423,17 @@ pub fn handle_connection(
     }
 
     // ---- 3.6 占用检查与点击同意审批（切换回连跳过点击审批） ----
-    if state.is_busy() {
+    // 参照 RustDesk 端口转发多映射：每条映射建立独立隧道路由会话，
+    // 允许在已有活跃会话（桌面或隧道）期间附加端口转发/RDP 登录。
+    let tunnel_request = matches!(req.conn_type, ConnType::PortForward | ConnType::Rdp);
+    let attaching_tunnel = tunnel_request && state.is_busy();
+    if state.is_busy() && !tunnel_request {
         log::info!("已有其他主控端在控制中，拒绝 {peer}");
         reject(&mut conn, AuthFail::Busy);
         return;
     }
     let client_name = sanitize_client_name(&req.client_name, peer);
-    if !switch_verified && approval_mode.requires_click() {
+    if !switch_verified && approval_mode.requires_click() && !attaching_tunnel {
         let wait = match state.begin_approval(client_name.clone(), peer) {
             Ok(w) => w,
             Err(reason) => {
@@ -458,8 +458,13 @@ pub fn handle_connection(
     }
     auth_guard.record_success(ip);
 
-    // ---- 4. 占位控制会话（同时只允许一个主控端） ----
-    let Some(session_guard) = state.try_begin_session(client_name, peer) else {
+    // ---- 4. 占位控制会话（同时只允许一个普通/控制会话；隧道会话可附加） ----
+    let session_guard = if tunnel_request && state.is_busy() {
+        state.try_begin_tunnel_session(client_name, peer)
+    } else {
+        state.try_begin_session(client_name, peer)
+    };
+    let Some(session_guard) = session_guard else {
         log::info!("已有其他主控端在控制中，拒绝 {peer}");
         reject(&mut conn, AuthFail::Busy);
         return;
@@ -827,10 +832,6 @@ pub fn handle_connection(
     {
         conn.shutdown();
         return;
-    }
-    // 一次性密码成功用于建立会话后立即轮换，符合 RustDesk 的一次性密码语义
-    if matches!(password_match, Some((PasswordKind::OneTime, _))) {
-        state.refresh_password();
     }
     log::info!(
         "主控端 {}（{peer}）认证通过，{} {sw}x{sh}（{} 个），加密={}，权限={:?}，开始会话",
@@ -1530,7 +1531,13 @@ pub fn handle_connection(
                         if let Ok(msg) = decode_msg::<PortForwardChannel>(&payload) {
                             // 参照 RustDesk：隧道权限仅在 open 时实时求值
                             port_forward.handle(msg, || {
+                                // 附加隧道会话与主活跃会话共用被控端实时权限开关：
+                                // 任一侧收回「端口转发」后拒绝新通道
                                 permission_enabled(&permissions_handle, PermissionKind::Tunnel)
+                                    && state
+                                        .active()
+                                        .map(|client| client.permissions().tunnel)
+                                        .unwrap_or(true)
                             });
                         }
                     } else {

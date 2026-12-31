@@ -7,6 +7,7 @@ impl SessionView {
         if self.rdp {
             return self.show_rdp(ui);
         }
+        self.poll_port_forward_pending();
         let mut action = SessionAction::None;
         let mut start = false;
         let mut enter_pressed = false;
@@ -63,10 +64,9 @@ impl SessionView {
                     ui.set_max_width(640.0);
                     ui.label(RichText::new("端口转发").strong().size(20.0));
                     ui.add_space(4.0);
-                    ui.label(theme::muted(format!(
-                        "远端目标：{}（登录时绑定，所有映射共用此目标）",
-                        self.port_forward_target
-                    )));
+                    ui.label(theme::muted(
+                        "添加本机监听端口，经被控端转发到其可访问的目标主机与端口",
+                    ));
                     if !tunnel_allowed {
                         ui.label(
                             RichText::new(
@@ -83,36 +83,61 @@ impl SessionView {
                             tunnel_allowed,
                             egui::TextEdit::singleline(&mut self.port_forward_local_port)
                                 .hint_text("1-65535")
-                                .desired_width(100.0),
+                                .desired_width(90.0),
                         );
                         enter_pressed =
                             edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.label("→");
+                        ui.label("远端主机");
+                        ui.add_enabled(
+                            tunnel_allowed,
+                            egui::TextEdit::singleline(&mut self.port_forward_remote_host)
+                                .hint_text("localhost")
+                                .desired_width(140.0),
+                        );
+                        ui.label(":");
+                        ui.label("远端端口");
+                        ui.add_enabled(
+                            tunnel_allowed,
+                            egui::TextEdit::singleline(&mut self.port_forward_remote_port)
+                                .hint_text("1-65535")
+                                .desired_width(75.0),
+                        );
                         if ui
                             .add_enabled(tunnel_allowed, egui::Button::new("添加映射"))
                             .clicked()
                         {
                             start = true;
                         }
-                        if let Some(err) = &self.port_forward_error {
-                            ui.label(RichText::new(err.clone()).color(colors::DANGER));
-                        }
                     });
+                    if let Some(err) = &self.port_forward_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err.clone()).color(colors::DANGER));
+                    }
                     ui.add_space(8.0);
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .max_height(360.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            if self.port_forward_bindings.is_empty() {
+                            if self.port_forward_entries.is_empty() {
                                 ui.add_space(20.0);
-                                ui.label(theme::muted("暂无端口转发映射，请输入本地端口后添加"));
+                                ui.label(theme::muted(
+                                    "暂无端口转发映射，请输入本地端口与远端目标后添加",
+                                ));
                                 return;
                             }
-                            for (idx, binding) in self.port_forward_bindings.iter().enumerate() {
+                            for (idx, entry) in self.port_forward_entries.iter().enumerate() {
                                 ui.horizontal(|ui| {
-                                    ui.label(format!("127.0.0.1:{}", binding.local_port()));
+                                    ui.label(format!("127.0.0.1:{}", entry.rule.local_port));
                                     ui.label("→");
-                                    ui.label(binding.target());
+                                    ui.label(entry.rule.target());
+                                    if entry.rx.is_some() {
+                                        ui.label(RichText::new("正在连接…").color(colors::WARN));
+                                    }
+                                    if let Some(err) = &entry.error {
+                                        ui.label(RichText::new(err.clone()).color(colors::DANGER));
+                                    }
                                     if ui.button("移除").clicked() {
                                         stop_index = Some(idx);
                                     }
@@ -195,8 +220,8 @@ impl SessionView {
                     ui.horizontal(|ui| {
                         ui.label("本地端口");
                         match self
-                            .port_forward_bindings
-                            .first()
+                            .rdp_binding
+                            .as_ref()
                             .map(PortForwardBinding::local_port)
                         {
                             Some(port) => {

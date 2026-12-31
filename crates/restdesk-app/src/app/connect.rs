@@ -53,6 +53,7 @@ impl RustDeskLocalApp {
                     self.cfg.displays_as_individual_windows,
                     self.cfg.keyboard_shortcuts.clone(),
                     initial_port_forward_rules,
+                    None,
                     id,
                 );
                 if self.cfg.auto_record_outgoing {
@@ -128,6 +129,7 @@ impl RustDeskLocalApp {
                 let encrypted = session.is_encrypted();
                 let addr = pending.addr.clone();
                 let rdp = pending.rdp.clone();
+                let port_forward_auth = pending.port_forward_auth.clone();
                 log::info!(
                     "已连接到 {}（{}）@ {}×{}，加密={}",
                     info.hostname,
@@ -204,6 +206,7 @@ impl RustDeskLocalApp {
                     self.cfg.displays_as_individual_windows,
                     self.cfg.keyboard_shortcuts.clone(),
                     initial_port_forward_rules,
+                    port_forward_auth,
                     id,
                 );
                 if let Some(rdp) = rdp {
@@ -336,7 +339,7 @@ impl RustDeskLocalApp {
         };
         let client_device_id = self.cfg.device_id.clone();
         let now = Self::now_secs();
-        let trust_tokens = self
+        let trust_tokens: std::collections::HashMap<String, restdesk_protocol::TrustGrant> = self
             .cfg
             .trust_tokens
             .iter()
@@ -347,6 +350,21 @@ impl RustDeskLocalApp {
         let pinned_host_identities = self.cfg.pinned_host_identities.clone();
         let video_codec_preference = self.cfg.video_codec_preference;
         let hardware_codec = self.cfg.hardware_codec;
+        // 端口转发会话保存创建跨目标映射独立登录所需的连接参数模板
+        let port_forward_auth = if port_forward_flag {
+            Some(crate::session::port_forward::PortForwardAuthTemplate {
+                addr,
+                password: password.clone(),
+                client_name: client_name.clone(),
+                encryption,
+                client_device_id: client_device_id.clone(),
+                trust_tokens: trust_tokens.clone(),
+                remember_device,
+                pinned_host_identities: pinned_host_identities.clone(),
+            })
+        } else {
+            None
+        };
         let addr_text = addr.to_string();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
         let spawned = std::thread::Builder::new()
@@ -391,6 +409,7 @@ impl RustDeskLocalApp {
                     rx,
                     addr: addr_text,
                     rdp: rdp_info,
+                    port_forward_auth,
                 });
                 dialog.busy = true;
                 dialog.error = None;

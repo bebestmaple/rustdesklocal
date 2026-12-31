@@ -95,13 +95,8 @@ impl SessionView {
         }
     }
 
-    /// 根据输入启动一条本地端口转发（本地端口必须为 1-65535，参照 RustDesk 端口转发页面）。
+    /// 根据输入添加一条本地端口转发（本地端口与被控端目标均可编辑，参照 RustDesk 端口转发页面）。
     pub(super) fn start_port_forward(&mut self) {
-        let target = self.port_forward_target.trim().to_string();
-        if target.is_empty() {
-            self.port_forward_error = Some("缺少端口转发目标".to_string());
-            return;
-        }
         let port_text = self.port_forward_local_port.trim();
         let local_port = match port_text.parse::<u16>() {
             Ok(p) if p >= 1 => p,
@@ -110,51 +105,220 @@ impl SessionView {
                 return;
             }
         };
+        let remote_host = self.port_forward_remote_host.trim().to_string();
+        let remote_port = match self.port_forward_remote_port.trim().parse::<u32>() {
+            Ok(p) if (1..=65_535).contains(&p) => p as u16,
+            _ => {
+                self.port_forward_error = Some("远端端口必须是 1-65535 之间的整数".to_string());
+                return;
+            }
+        };
+        let (remote_host, remote_port) = match restdesk_protocol::port_forward::normalize_target(
+            &remote_host,
+            u32::from(remote_port),
+        ) {
+            Ok((host, port, _)) => (host, port as u16),
+            Err(e) => {
+                self.port_forward_error = Some(e);
+                return;
+            }
+        };
         if self
-            .port_forward_bindings
+            .port_forward_entries
             .iter()
-            .any(|binding| binding.local_port() == local_port)
+            .any(|entry| entry.rule.local_port == local_port)
         {
             self.port_forward_error = Some(format!("本地端口 {local_port} 已存在转发映射"));
             return;
         }
-        // 目标已由登录阶段规范化，这里解析回主机与端口以持久化（对应 RustDesk port_forwards 三元组）
-        let (remote_host, remote_port) =
-            match restdesk_protocol::port_forward::parse_target(&target) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.port_forward_error = Some(e);
-                    return;
+        self.port_forward_local_port.clear();
+        self.start_port_forward_rule(
+            PortForwardRule {
+                local_port,
+                remote_host,
+                remote_port,
+            },
+            true,
+        );
+    }
+
+    /// 启动或登记一条端口转发规则：目标与主会话登录目标一致时复用主会话，否则建立独立登录会话。
+    pub(super) fn start_port_forward_rule(&mut self, rule: PortForwardRule, mark_dirty: bool) {
+        if self
+            .port_forward_entries
+            .iter()
+            .any(|entry| entry.rule.local_port == rule.local_port)
+        {
+            self.port_forward_error = Some(format!("本地端口 {} 已存在转发映射", rule.local_port));
+            return;
+        }
+        let target = rule.target();
+        if target.is_empty() {
+            self.port_forward_error = Some("远端端口无效".to_string());
+            return;
+        }
+        if mark_dirty {
+            self.port_forward_rules_dirty = true;
+        }
+        if target == self.port_forward_target {
+            // 与本次登录目标一致，直接复用主会话隧道
+            match PortForwardBinding::start(
+                self.session.port_forward(),
+                rule.local_port,
+                target.clone(),
+            ) {
+                Ok(binding) => {
+                    self.set_notice(format!(
+                        "端口转发已启动：127.0.0.1:{} → {target}",
+                        binding.local_port()
+                    ));
+                    self.port_forward_entries.push(PortForwardEntry {
+                        rule,
+                        binding: Some(binding),
+                        session: None,
+                        rx: None,
+                        error: None,
+                    });
                 }
-            };
-        match PortForwardBinding::start(self.session.port_forward(), local_port, target.clone()) {
-            Ok(binding) => {
-                let port = binding.local_port();
-                self.port_forward_local_port.clear();
-                self.port_forward_bindings.push(binding);
-                self.port_forward_rules.push(PortForwardRule {
-                    local_port: port,
-                    remote_host,
-                    remote_port,
+                Err(e) => {
+                    self.port_forward_error = Some(e.clone());
+                    self.port_forward_entries.push(PortForwardEntry {
+                        rule,
+                        binding: None,
+                        session: None,
+                        rx: None,
+                        error: Some(e),
+                    });
+                }
+            }
+            return;
+        }
+        // 不同远端目标：参照 RustDesk 每条映射各自建立独立登录会话与监听
+        let Some(template) = self.port_forward_auth.clone() else {
+            let msg = "需要重新连接并输入访问密码后才能创建其它远端目标的映射".to_string();
+            self.port_forward_error = Some(msg.clone());
+            self.port_forward_entries.push(PortForwardEntry {
+                rule,
+                binding: None,
+                session: None,
+                rx: None,
+                error: Some(msg),
+            });
+            return;
+        };
+        let opts = match template.connect_options(&rule) {
+            Ok(opts) => opts,
+            Err(e) => {
+                self.port_forward_error = Some(e.clone());
+                self.port_forward_entries.push(PortForwardEntry {
+                    rule,
+                    binding: None,
+                    session: None,
+                    rx: None,
+                    error: Some(e),
                 });
-                self.port_forward_rules_dirty = true;
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let local_port = rule.local_port;
+        let target_for_log = target.clone();
+        let spawned = std::thread::Builder::new()
+            .name("restdesk-app-pf-login".to_string())
+            .spawn(move || {
+                let result = ClientSession::connect(opts);
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
                 self.port_forward_error = None;
-                self.set_notice(format!("端口转发已启动：127.0.0.1:{port} → {target}"));
+                self.set_notice(format!(
+                    "正在连接被控端以建立独立端口转发登录：本地 {local_port} → {target_for_log}"
+                ));
+                self.port_forward_entries.push(PortForwardEntry {
+                    rule,
+                    binding: None,
+                    session: None,
+                    rx: Some(rx),
+                    error: None,
+                });
             }
             Err(e) => {
-                self.port_forward_error = Some(e);
+                let msg = format!("无法创建端口转发连接线程：{e}");
+                self.port_forward_error = Some(msg.clone());
+                self.port_forward_entries.push(PortForwardEntry {
+                    rule,
+                    binding: None,
+                    session: None,
+                    rx: None,
+                    error: Some(msg),
+                });
             }
         }
     }
 
-    /// 停止并移除指定序号的本地端口转发绑定，同时从持久化配置中移除对应规则。
+    /// 轮询尚未完成的独立端口转发登录，成功后在对应本地端口启动监听。
+    pub(super) fn poll_port_forward_pending(&mut self) {
+        let mut completed = Vec::new();
+        let mut disconnected = Vec::new();
+        for (idx, entry) in self.port_forward_entries.iter_mut().enumerate() {
+            let Some(rx) = &entry.rx else {
+                continue;
+            };
+            match rx.try_recv() {
+                Ok(result) => completed.push((idx, result)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => disconnected.push(idx),
+            }
+        }
+        for idx in disconnected {
+            if let Some(entry) = self.port_forward_entries.get_mut(idx) {
+                entry.rx = None;
+                entry.error = Some("端口转发登录线程异常退出".to_string());
+            }
+        }
+        for (idx, result) in completed {
+            let Some(entry) = self.port_forward_entries.get_mut(idx) else {
+                continue;
+            };
+            entry.rx = None;
+            let rule = entry.rule.clone();
+            let target = rule.target();
+            match result {
+                Ok(session) => {
+                    match PortForwardBinding::start(
+                        session.port_forward(),
+                        rule.local_port,
+                        target.clone(),
+                    ) {
+                        Ok(binding) => {
+                            let port = binding.local_port();
+                            entry.binding = Some(binding);
+                            entry.session = Some(session);
+                            entry.error = None;
+                            self.set_notice(format!("端口转发已启动：127.0.0.1:{port} → {target}"));
+                        }
+                        Err(e) => {
+                            entry.error = Some(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("独立端口转发登录失败：{}", e.zh_message());
+                    log::warn!("{msg}");
+                    entry.error = Some(msg);
+                }
+            }
+        }
+    }
+
+    /// 停止并移除指定序号的本地端口转发，同时从持久化配置中移除对应规则。
     pub(super) fn stop_port_forward(&mut self, idx: usize) {
-        if idx < self.port_forward_bindings.len() {
-            let mut binding = self.port_forward_bindings.remove(idx);
-            let local_port = binding.local_port();
-            binding.stop();
-            self.port_forward_rules
-                .retain(|rule| rule.local_port != local_port);
+        if idx < self.port_forward_entries.len() {
+            let mut entry = self.port_forward_entries.remove(idx);
+            if let Some(mut binding) = entry.binding.take() {
+                binding.stop();
+            }
             self.port_forward_rules_dirty = true;
         }
     }
@@ -165,10 +329,12 @@ impl SessionView {
             return None;
         }
         self.port_forward_rules_dirty = false;
-        Some((
-            self.port_forward_peer_id.clone(),
-            self.port_forward_rules.clone(),
-        ))
+        let rules = self
+            .port_forward_entries
+            .iter()
+            .map(|entry| entry.rule.clone())
+            .collect();
+        Some((self.port_forward_peer_id.clone(), rules))
     }
 
     /// 启动 RDP 转发：在临时回环端口上监听并映射到登录时绑定的被控端 RDP 目标，
@@ -184,7 +350,7 @@ impl SessionView {
         match PortForwardBinding::start(self.session.port_forward(), 0, target) {
             Ok(binding) => {
                 let port = binding.local_port();
-                self.port_forward_bindings.push(binding);
+                self.rdp_binding = Some(binding);
                 self.port_forward_error = None;
                 self.launch_rdp(port);
             }
@@ -197,8 +363,8 @@ impl SessionView {
     /// 在已有临时端口上再次启动 mstsc（对应 RustDesk RDP 页面的 `New RDP`）。
     pub(super) fn new_rdp_window(&mut self) {
         let Some(port) = self
-            .port_forward_bindings
-            .first()
+            .rdp_binding
+            .as_ref()
             .map(PortForwardBinding::local_port)
         else {
             self.port_forward_error = Some("RDP 转发尚未建立".to_string());

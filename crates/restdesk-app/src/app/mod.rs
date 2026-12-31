@@ -142,6 +142,8 @@ struct PendingConnect {
     addr: String,
     /// 本次是 RDP 连接时的启动信息；非 RDP 为 None
     rdp: Option<RdpConnectInfo>,
+    /// 端口转发会话用于创建跨目标映射独立登录的参数模板
+    port_forward_auth: Option<crate::session::port_forward::PortForwardAuthTemplate>,
 }
 
 /// 切换控制端后反向回连的后台线程接收端。

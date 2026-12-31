@@ -4,23 +4,72 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use restdesk_client::PortForwardClient;
+use restdesk_client::{ClientSession, ConnectError, ConnectOptions, PortForwardClient};
+use restdesk_protocol::EncryptionMode;
+use restdesk_protocol::TrustGrant;
 
-/// 单个本地转发最多同时保持的连接数。
+use crate::config::PortForwardRule;
+
+/// 单条本地转发最多同时保持的连接数。
 const MAX_CONNECTIONS: usize = 32;
 /// 接受循环空闲休眠时间。
 const ACCEPT_IDLE: Duration = Duration::from_millis(15);
 
+/// 创建独立端口转发登录（每条不同远端目标的映射各用自己的登录会话）所需的连接参数模板。
+#[derive(Clone)]
+pub struct PortForwardAuthTemplate {
+    pub addr: SocketAddr,
+    pub password: String,
+    pub client_name: String,
+    pub encryption: EncryptionMode,
+    pub client_device_id: String,
+    pub trust_tokens: HashMap<String, TrustGrant>,
+    pub remember_device: bool,
+    pub pinned_host_identities: HashMap<String, String>,
+}
+
+impl PortForwardAuthTemplate {
+    /// 为指定映射规则构造绑定该远端目标的 `ConnType::PortForward` 登录参数。
+    pub fn connect_options(&self, rule: &PortForwardRule) -> Result<ConnectOptions, String> {
+        let (host, port) = restdesk_protocol::port_forward::parse_target(&rule.target())?;
+        let mut opts =
+            ConnectOptions::new(self.addr, self.password.clone(), self.client_name.clone());
+        opts.encryption = self.encryption;
+        opts.client_device_id = self.client_device_id.clone();
+        opts.trust_tokens = self.trust_tokens.clone();
+        opts.remember_device = self.remember_device;
+        opts.pinned_host_identities = self.pinned_host_identities.clone();
+        opts.conn_type = restdesk_protocol::ConnType::PortForward;
+        opts.port_forward_host = host;
+        opts.port_forward_port = u32::from(port);
+        Ok(opts)
+    }
+}
+
+/// 端口转发页面中的一条映射：持有本地监听、独立登录会话（跨目标映射）或后台连接结果。
+pub struct PortForwardEntry {
+    /// 持久化规则
+    pub rule: PortForwardRule,
+    /// 已启动的本地监听；连接中或失败时为 None
+    pub binding: Option<PortForwardBinding>,
+    /// 独立登录的会话（仅复用主会话目标时为 None），用于保持隧道存活
+    pub session: Option<ClientSession>,
+    /// 后台连接通道（连接完成后创建监听）
+    pub rx: Option<Receiver<Result<ClientSession, ConnectError>>>,
+    /// 启动或登录失败原因
+    pub error: Option<String>,
+}
+
 /// 一条本地端口转发绑定（析构或 `stop` 时关闭监听与已建立的连接）。
 pub struct PortForwardBinding {
     local_port: u16,
-    target: String,
     stop: Arc<AtomicBool>,
     active: Arc<Mutex<HashMap<i32, ()>>>,
     client: PortForwardClient,
@@ -86,7 +135,6 @@ impl PortForwardBinding {
             .map_err(|e| format!("启动端口转发线程失败：{e}"))?;
         Ok(Self {
             local_port: actual_port,
-            target,
             stop,
             active,
             client,
@@ -97,11 +145,6 @@ impl PortForwardBinding {
     /// 实际监听的本地端口（`127.0.0.1`）。
     pub fn local_port(&self) -> u16 {
         self.local_port
-    }
-
-    /// 被控端目标地址。
-    pub fn target(&self) -> &str {
-        &self.target
     }
 
     /// 停止监听并关闭全部已建立的转发连接（幂等）。
@@ -215,4 +258,44 @@ fn handle_local_connection(
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 端口转发认证模板绑定映射目标() {
+        let addr: SocketAddr = "127.0.0.1:21118".parse().expect("地址");
+        let template = PortForwardAuthTemplate {
+            addr,
+            password: "pw".to_string(),
+            client_name: "主控端".to_string(),
+            encryption: EncryptionMode::Required,
+            client_device_id: "123456789".to_string(),
+            trust_tokens: HashMap::new(),
+            remember_device: true,
+            pinned_host_identities: HashMap::new(),
+        };
+        let rule = PortForwardRule {
+            local_port: 13389,
+            remote_host: "localhost".to_string(),
+            remote_port: 3389,
+        };
+        let opts = template.connect_options(&rule).expect("构造登录参数");
+        assert_eq!(opts.addr, addr);
+        assert_eq!(opts.password, "pw");
+        assert_eq!(opts.encryption, EncryptionMode::Required);
+        assert_eq!(opts.conn_type, restdesk_protocol::ConnType::PortForward);
+        assert_eq!(opts.port_forward_host, "localhost");
+        assert_eq!(opts.port_forward_port, 3389);
+        assert!(opts.remember_device);
+
+        let bad = PortForwardRule {
+            local_port: 13390,
+            remote_host: "localhost".to_string(),
+            remote_port: 0,
+        };
+        assert!(template.connect_options(&bad).is_err());
+    }
 }

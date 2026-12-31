@@ -29,7 +29,7 @@ use crate::infra::file_dialog;
 use crate::infra::keymap_egui::{map_key, map_pointer_button};
 use crate::infra::logger;
 use crate::session::manager::{self, FramePipeline};
-use crate::session::port_forward::PortForwardBinding;
+use crate::session::port_forward::{PortForwardAuthTemplate, PortForwardBinding, PortForwardEntry};
 use crate::shortcuts::{ShortcutAction, ShortcutConfig};
 use crate::ui::theme::{self, colors};
 
@@ -892,14 +892,20 @@ pub struct SessionView {
     port_forward_target: String,
     /// 端口转发映射持久化键（设备码，缺失时为远端地址）
     port_forward_peer_id: String,
-    /// 当前生效映射对应的持久化规则（与 `port_forward_bindings` 顺序一致）
-    port_forward_rules: Vec<PortForwardRule>,
+    /// 创建跨目标映射独立登录会话的连接参数模板（不保存动态验证码）
+    port_forward_auth: Option<PortForwardAuthTemplate>,
+    /// 当前映射列表（每条含规则、监听与独立登录会话/连接状态）
+    port_forward_entries: Vec<PortForwardEntry>,
     /// 映射新增或移除后待主应用写回配置的标志
     port_forward_rules_dirty: bool,
-    /// 端口转发输入的本地监听端口（留空自动选择）
+    /// 端口转发输入的本地监听端口
     port_forward_local_port: String,
-    /// 当前生效的本地端口转发
-    port_forward_bindings: Vec<PortForwardBinding>,
+    /// 端口转发输入的被控端目标主机（留空为 localhost）
+    port_forward_remote_host: String,
+    /// 端口转发输入的被控端目标端口
+    port_forward_remote_port: String,
+    /// RDP 转发临时回环监听（与普通映射分开保存）
+    rdp_binding: Option<PortForwardBinding>,
     /// 端口转发错误提示
     port_forward_error: Option<String>,
     /// 等待确认的高风险远程系统动作（目前仅远程重启需要二次确认）
@@ -955,6 +961,7 @@ impl SessionView {
         displays_as_individual_windows: bool,
         shortcuts: ShortcutConfig,
         initial_port_forward_rules: Vec<PortForwardRule>,
+        port_forward_auth: Option<PortForwardAuthTemplate>,
         instance_id: u64,
     ) -> Self {
         let info = session.info().clone();
@@ -969,15 +976,17 @@ impl SessionView {
         } else {
             String::new()
         };
-        // 只恢复目标与本次登录目标一致的持久化映射（旧目标规则由被控端拒绝，不能自动启动）
+        // 参照 RustDesk PeerConfig.port_forwards：允许映射到被控端任意可达目标，
+        // 登录目标相同的映射复用主会话，其它目标各建独立登录会话。
         let initial_port_forward_rules = if port_forward && !rdp {
             crate::config::normalize_port_forward_rules(initial_port_forward_rules)
-                .into_iter()
-                .filter(|rule| rule.target() == port_forward_target)
-                .collect()
         } else {
             Vec::new()
         };
+        let initial_remote_port =
+            restdesk_protocol::port_forward::parse_target(&port_forward_target)
+                .map(|(_, port)| port.to_string())
+                .unwrap_or_default();
         let terminal_persistent = session.terminal_persistent();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
@@ -1116,10 +1125,13 @@ impl SessionView {
             chat_unread: 0,
             port_forward_target,
             port_forward_peer_id,
-            port_forward_rules: Vec::new(),
+            port_forward_auth,
+            port_forward_entries: Vec::new(),
             port_forward_rules_dirty: false,
             port_forward_local_port: String::new(),
-            port_forward_bindings: Vec::new(),
+            port_forward_remote_host: "localhost".to_string(),
+            port_forward_remote_port: initial_remote_port,
+            rdp_binding: None,
             port_forward_error: None,
             system_action_confirm: None,
             switch_confirm: false,
@@ -1150,25 +1162,9 @@ impl SessionView {
         }
         if port_forward && !rdp {
             // 参照 RustDesk PeerConfig.port_forwards：连接成功后自动重建上次保存的本地映射。
-            // 启动失败的规则保留在配置中，下次重连继续尝试，并在页面显示错误提示。
+            // 启动失败的规则保留在列表中并显示错误，下次重连继续尝试。
             for rule in initial_port_forward_rules {
-                let target = rule.target();
-                match PortForwardBinding::start(
-                    view.session.port_forward(),
-                    rule.local_port,
-                    target,
-                ) {
-                    Ok(binding) => {
-                        view.port_forward_bindings.push(binding);
-                        view.port_forward_rules.push(rule);
-                    }
-                    Err(e) => {
-                        view.port_forward_error = Some(format!(
-                            "自动恢复本地端口 {} 转发失败：{e}",
-                            rule.local_port
-                        ));
-                    }
-                }
+                view.start_port_forward_rule(rule, false);
             }
         }
         view

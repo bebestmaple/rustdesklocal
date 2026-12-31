@@ -1535,7 +1535,31 @@ impl HostState {
         Some(SessionGuard {
             state: Arc::clone(self),
             active_snapshot: Some(client),
+            registered: true,
         })
+    }
+
+    /// 为端口转发/RDP 隧道建立附加登录会话：已有活跃会话时允许并存，
+    /// 权限初始值复制当前活跃会话，但不占用单会话控制槽且不覆盖活跃会话快照。
+    ///
+    /// 返回的守卫 drop 时不会清理已有活跃会话；若当前无活跃会话则按普通会话登记。
+    pub fn try_begin_tunnel_session(
+        self: &Arc<Self>,
+        name: String,
+        addr: SocketAddr,
+    ) -> Option<SessionGuard> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = active.as_ref() {
+            let permissions = existing.permissions();
+            let client = ActiveClient::new(name, addr, permissions);
+            return Some(SessionGuard {
+                state: Arc::clone(self),
+                active_snapshot: Some(client),
+                registered: false,
+            });
+        }
+        drop(active);
+        self.try_begin_session(name, addr)
     }
 
     fn end_session(&self) {
@@ -1549,6 +1573,8 @@ impl HostState {
 pub struct SessionGuard {
     state: Arc<HostState>,
     active_snapshot: Option<ActiveClient>,
+    /// 是否占用并负责释放全局活跃会话槽（附加隧道会话为 false）
+    registered: bool,
 }
 
 impl SessionGuard {
@@ -1567,7 +1593,9 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.state.end_session();
+        if self.registered {
+            self.state.end_session();
+        }
     }
 }
 
