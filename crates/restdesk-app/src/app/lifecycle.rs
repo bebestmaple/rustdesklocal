@@ -190,6 +190,25 @@ impl RustDeskLocalApp {
                 log::warn!("保存远程终端服务编号失败: {e}");
             }
         }
+        // 端口转发映射按设备持久化（参照 RustDesk PeerConfig.port_forwards），重连自动恢复
+        let mut port_forward_updates: Vec<(String, Vec<crate::config::PortForwardRule>)> =
+            Vec::new();
+        for tab in &mut self.sessions {
+            if let Some(update) = tab.view.take_port_forward_rules_update() {
+                port_forward_updates.push(update);
+            }
+        }
+        let mut port_forwards_changed = false;
+        for (peer_key, rules) in port_forward_updates {
+            if self.cfg.set_port_forward_rules(&peer_key, rules) {
+                port_forwards_changed = true;
+            }
+        }
+        if port_forwards_changed {
+            if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                log::warn!("保存端口转发映射失败: {e}");
+            }
+        }
         for (id, reason) in ended_sessions {
             self.close_session(ctx, id);
             self.push_toast(format!("远程会话已结束：{reason}"), true);

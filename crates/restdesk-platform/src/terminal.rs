@@ -1218,8 +1218,15 @@ mod tests {
         assert_eq!(manager.session_count(), 0);
     }
 
+    /// 真实 shell 测试串行执行：并行拉起多个 ConPTY/管道 shell 时，系统负载高可能
+    /// 导致测试进程在超时前收不到子 shell 输出（并非终端实现失败）。
+    static REAL_SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn 打开真实shell并回显命令输出() {
+        let _guard = REAL_SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut manager = TerminalManager::new("svc-test");
         let resp = manager.handle_action(TerminalActionMsg::Open(OpenTerminal {
             terminal_id: 0,
@@ -1285,6 +1292,9 @@ mod tests {
 
     #[test]
     fn 持久终端重连恢复会话并重放最近输出() {
+        let _guard = REAL_SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut manager = TerminalManager::new("ts_persist_test");
         manager.set_persistent(true);
         let opened = match manager.handle_action(TerminalActionMsg::Open(OpenTerminal {
@@ -1393,6 +1403,9 @@ mod tests {
 
     #[test]
     fn 持久终端重连返回多个会话列表并可逐个恢复() {
+        let _guard = REAL_SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut manager = TerminalManager::new("ts_multi_test");
         manager.set_persistent(true);
         let open = |manager: &mut TerminalManager, id: i32| match manager.handle_action(

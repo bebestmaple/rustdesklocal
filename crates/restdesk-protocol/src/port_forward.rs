@@ -67,6 +67,34 @@ pub fn normalize_target(host: &str, port: u32) -> Result<(String, u32, String), 
     Ok((host.to_string(), port, target))
 }
 
+/// 解析 `主机:端口`（允许 `[IPv6]:端口`），返回去括号后的主机与端口。
+///
+/// 与 [`normalize_target`] 使用同一套校验规则；用于主机需要接受用户输入的登录目标、
+/// 本地映射配置与多路复用 `open` 请求。
+pub fn parse_target(target: &str) -> Result<(String, u16), String> {
+    let target = target.trim();
+    if target.is_empty()
+        || target.len() > 255
+        || target.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("端口转发目标地址无效（格式：主机:端口）".to_string());
+    }
+    let (host, port_text) = target
+        .rsplit_once(':')
+        .ok_or_else(|| "端口转发目标地址无效（格式：主机:端口）".to_string())?;
+    if host.trim().is_empty() {
+        return Err("端口转发目标主机不能为空".to_string());
+    }
+    // 空主机在字符串形式（":80"）里不合法；这里保留与 `normalize_target` 一致的
+    // 主机校验（去 IPv6 方括号、拒绝空白/控制字符/斜杠）
+    let port = port_text
+        .parse::<u32>()
+        .map_err(|_| "端口转发目标端口必须是 1-65535".to_string())?;
+    let (host, port, _) = normalize_target(host, port)?;
+    let port = u16::try_from(port).map_err(|_| "端口转发目标端口必须是 1-65535".to_string())?;
+    Ok((host, port))
+}
+
 /// 接收窗口状态：剩余额度与自上次 `window_update` 以来本地消费的额度。
 #[derive(Debug)]
 pub struct RecvWindow {

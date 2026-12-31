@@ -64,5 +64,5 @@ pub use netfilter::{
 pub use port_forward::{
     CHANNEL_WINDOW, INITIAL_WINDOW, MAX_CHANNELS, MAX_FRAME, MAX_PACKET, MAX_SEND_CREDIT,
     MIN_FRAME_CHARGE, RecvWindow, SendCredit, UPDATE_THRESHOLD, charge, effective_window,
-    normalize_target,
+    normalize_target, parse_target,
 };

@@ -110,11 +110,34 @@ impl SessionView {
                 return;
             }
         };
+        if self
+            .port_forward_bindings
+            .iter()
+            .any(|binding| binding.local_port() == local_port)
+        {
+            self.port_forward_error = Some(format!("本地端口 {local_port} 已存在转发映射"));
+            return;
+        }
+        // 目标已由登录阶段规范化，这里解析回主机与端口以持久化（对应 RustDesk port_forwards 三元组）
+        let (remote_host, remote_port) =
+            match restdesk_protocol::port_forward::parse_target(&target) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.port_forward_error = Some(e);
+                    return;
+                }
+            };
         match PortForwardBinding::start(self.session.port_forward(), local_port, target.clone()) {
             Ok(binding) => {
                 let port = binding.local_port();
                 self.port_forward_local_port.clear();
                 self.port_forward_bindings.push(binding);
+                self.port_forward_rules.push(PortForwardRule {
+                    local_port: port,
+                    remote_host,
+                    remote_port,
+                });
+                self.port_forward_rules_dirty = true;
                 self.port_forward_error = None;
                 self.set_notice(format!("端口转发已启动：127.0.0.1:{port} → {target}"));
             }
@@ -124,12 +147,28 @@ impl SessionView {
         }
     }
 
-    /// 停止并移除指定序号的本地端口转发绑定。
+    /// 停止并移除指定序号的本地端口转发绑定，同时从持久化配置中移除对应规则。
     pub(super) fn stop_port_forward(&mut self, idx: usize) {
         if idx < self.port_forward_bindings.len() {
             let mut binding = self.port_forward_bindings.remove(idx);
+            let local_port = binding.local_port();
             binding.stop();
+            self.port_forward_rules
+                .retain(|rule| rule.local_port != local_port);
+            self.port_forward_rules_dirty = true;
         }
+    }
+
+    /// 若本轮会话新增/移除了端口转发映射，返回待主应用写回配置的设备键与规则列表。
+    pub fn take_port_forward_rules_update(&mut self) -> Option<(String, Vec<PortForwardRule>)> {
+        if !self.port_forward_rules_dirty {
+            return None;
+        }
+        self.port_forward_rules_dirty = false;
+        Some((
+            self.port_forward_peer_id.clone(),
+            self.port_forward_rules.clone(),
+        ))
     }
 
     /// 向被控端请求切换显示器。

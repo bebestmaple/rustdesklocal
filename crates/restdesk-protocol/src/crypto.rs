@@ -34,7 +34,7 @@ pub const ED25519_SIGNATURE_LEN: usize = 64;
 /// 密钥派生用途标识（前向保密会话密钥）。
 const HKDF_INFO_PFS: &[u8] = b"restdesk-e2e-pfs-v1";
 /// 握手 transcript 域分离前缀。
-const TRANSCRIPT_CONTEXT: &[u8] = b"restdesk-local-handshake-v1";
+const TRANSCRIPT_CONTEXT: &[u8] = b"restdesk-local-handshake-v2";
 
 /// 传输加密设置（主控端与被控端各自配置，握手时协商）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -257,6 +257,10 @@ impl HostIdentity {
 }
 
 /// 握手 transcript 的全部绑定字段（由被控端签名、主控端校验）。
+///
+/// 除基础会话参数外，还绑定登录范围（连接类型、终端服务编号与持久化标志、
+/// 端口转发登录目标），对应 RustDesk `login_scope_digest` 将审批/白名单决策
+/// 与同一主控端身份和会话范围绑定的意图，防止审批后篡改登录范围。
 pub struct HandshakeTranscript<'a> {
     pub protocol: u32,
     pub device_id: &'a str,
@@ -268,6 +272,10 @@ pub struct HandshakeTranscript<'a> {
     pub client_device_id: &'a str,
     pub switch_uuid: &'a str,
     pub conn_type: u8,
+    pub terminal_service_id: &'a str,
+    pub terminal_persistent: bool,
+    pub port_forward_host: &'a str,
+    pub port_forward_port: u32,
     pub challenge_encryption: u8,
     pub client_encryption: u8,
     pub approval_mode: u8,
@@ -276,7 +284,7 @@ pub struct HandshakeTranscript<'a> {
     pub encryption: bool,
 }
 
-/// 计算握手 transcript 的 SHA-256 摘要；字段全部按长度前缀编码，避免拼接歧义。
+/// 计算握手 transcript 的 SHA-256 摘要；字段全部按长度前缀/定长编码，避免拼接歧义。
 pub fn handshake_transcript(t: &HandshakeTranscript<'_>) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update((TRANSCRIPT_CONTEXT.len() as u32).to_be_bytes());
@@ -290,13 +298,17 @@ pub fn handshake_transcript(t: &HandshakeTranscript<'_>) -> [u8; 32] {
         t.client_name,
         t.client_device_id,
         t.switch_uuid,
+        t.terminal_service_id,
+        t.port_forward_host,
     ] {
         hasher.update((field.len() as u32).to_be_bytes());
         hasher.update(field.as_bytes());
     }
     hasher.update(t.protocol.to_be_bytes());
+    hasher.update(t.port_forward_port.to_be_bytes());
     hasher.update([
         t.conn_type,
+        u8::from(t.terminal_persistent),
         t.challenge_encryption,
         t.client_encryption,
         t.approval_mode,
@@ -412,10 +424,8 @@ mod tests {
         assert_eq!(fp.matches('-').count(), 3);
     }
 
-    #[test]
-    fn 会话密钥由共享密钥与握手摘要派生且方向隔离() {
-        let shared = [9u8; 32];
-        let t1 = handshake_transcript(&HandshakeTranscript {
+    fn base_transcript() -> HandshakeTranscript<'static> {
+        HandshakeTranscript {
             protocol: 1,
             device_id: "123456789",
             hostname: "host",
@@ -426,13 +436,23 @@ mod tests {
             client_device_id: "987654321",
             switch_uuid: "",
             conn_type: 0,
+            terminal_service_id: "",
+            terminal_persistent: false,
+            port_forward_host: "",
+            port_forward_port: 0,
             challenge_encryption: 1,
             client_encryption: 1,
             approval_mode: 0,
             host_ephemeral_pub: [1u8; 32],
             client_ephemeral_pub: [2u8; 32],
             encryption: true,
-        });
+        }
+    }
+
+    #[test]
+    fn 会话密钥由共享密钥与握手摘要派生且方向隔离() {
+        let shared = [9u8; 32];
+        let t1 = handshake_transcript(&base_transcript());
         let (a1, b1) = derive_session_keys(&shared, &t1);
         let (a2, b2) = derive_session_keys(&shared, &t1);
         assert_eq!(a1, a2);
@@ -446,24 +466,58 @@ mod tests {
         t2[0] ^= 1;
         let (a4, _) = derive_session_keys(&shared, &t2);
         assert_ne!(a4, a1);
-        let t3 = handshake_transcript(&HandshakeTranscript {
-            protocol: 1,
-            device_id: "123456789",
-            hostname: "host",
-            host_nonce: "h1",
-            client_nonce: "c1",
-            hmac: "abc",
-            client_name: "client",
-            client_device_id: "987654321",
-            switch_uuid: "",
-            conn_type: 0,
-            challenge_encryption: 1,
-            client_encryption: 1,
-            approval_mode: 0,
-            host_ephemeral_pub: [1u8; 32],
-            client_ephemeral_pub: [3u8; 32],
-            encryption: true,
-        });
+        let mut other = base_transcript();
+        other.client_ephemeral_pub = [3u8; 32];
+        let t3 = handshake_transcript(&other);
         assert_ne!(t3, t1);
+    }
+
+    #[test]
+    fn 握手摘要绑定端口转发与终端登录范围字段() {
+        let base = handshake_transcript(&base_transcript());
+
+        // 端口转发登录目标的主机或端口任一变化都必须改变摘要
+        let mut host = base_transcript();
+        host.port_forward_host = "localhost";
+        host.port_forward_port = 3389;
+        let pf = handshake_transcript(&host);
+        assert_ne!(pf, base);
+        let mut other_port = base_transcript();
+        other_port.port_forward_host = "localhost";
+        other_port.port_forward_port = 3390;
+        assert_ne!(handshake_transcript(&other_port), pf);
+        let mut other_host = base_transcript();
+        other_host.port_forward_host = "192.168.1.5";
+        other_host.port_forward_port = 3389;
+        assert_ne!(handshake_transcript(&other_host), pf);
+
+        // 终端服务编号与断线保留标志必须纳入摘要，防止审批后切换复用目标
+        let mut terminal = base_transcript();
+        terminal.conn_type = 3;
+        terminal.terminal_service_id = "svc-a";
+        let term_a = handshake_transcript(&terminal);
+        terminal.terminal_persistent = true;
+        let term_a_persistent = handshake_transcript(&terminal);
+        assert_ne!(term_a_persistent, term_a);
+        terminal.terminal_service_id = "svc-b";
+        assert_ne!(handshake_transcript(&terminal), term_a_persistent);
+        assert_ne!(term_a, base);
+
+        // 被控端对原始登录范围签名后，主控端若把目标替换为其他主机/端口必须验签失败
+        let identity = HostIdentity::generate();
+        let sig = identity.sign(&base);
+        let sig_hex = crate::auth::to_hex(&sig);
+        assert_eq!(
+            HostIdentity::verify(&identity.public_hex(), &base, &sig_hex),
+            Ok(())
+        );
+        let mut tampered = base_transcript();
+        tampered.port_forward_host = "127.0.0.1";
+        tampered.port_forward_port = 3389;
+        let tampered_digest = handshake_transcript(&tampered);
+        assert_eq!(
+            HostIdentity::verify(&identity.public_hex(), &tampered_digest, &sig_hex),
+            Err(CryptoError::InvalidSignature)
+        );
     }
 }

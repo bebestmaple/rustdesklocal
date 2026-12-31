@@ -21,6 +21,64 @@ use crate::infra::secret::{
 };
 use crate::shortcuts::{ShortcutConfig, deserialize_shortcut_config};
 
+/// 单条本地端口转发映射（参照 RustDesk peer 配置中的 `port_forwards` 三元组
+/// `(local_port, remote_host, remote_port)`，新软件改用命名结构持久化）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    /// 本机监听端口（`127.0.0.1:<local_port>`）
+    pub local_port: u16,
+    /// 被控端目标主机（经统一目标规范化）
+    pub remote_host: String,
+    /// 被控端目标端口
+    pub remote_port: u16,
+}
+
+impl PortForwardRule {
+    /// 规范化的 `主机:端口` 目标字符串。
+    pub fn target(&self) -> String {
+        restdesk_protocol::port_forward::normalize_target(
+            &self.remote_host,
+            u32::from(self.remote_port),
+        )
+        .map(|(_, _, target)| target)
+        .unwrap_or_default()
+    }
+}
+
+/// 单台设备最多保存的端口转发映射数量（与单条隧道最大通道数一致）。
+pub const MAX_PORT_FORWARD_RULES: usize = 256;
+
+/// 去重并规范化端口转发映射：丢弃 0 端口、非法主机/端口，同一本地端口只保留首项。
+pub fn normalize_port_forward_rules(rules: Vec<PortForwardRule>) -> Vec<PortForwardRule> {
+    let mut out = Vec::new();
+    for rule in rules {
+        if rule.local_port == 0 || out.len() >= MAX_PORT_FORWARD_RULES {
+            continue;
+        }
+        let Ok((host, port, _)) = restdesk_protocol::port_forward::normalize_target(
+            &rule.remote_host,
+            u32::from(rule.remote_port),
+        ) else {
+            continue;
+        };
+        let Ok(remote_port) = u16::try_from(port) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|r: &PortForwardRule| r.local_port == rule.local_port)
+        {
+            continue;
+        }
+        out.push(PortForwardRule {
+            local_port: rule.local_port,
+            remote_host: host,
+            remote_port,
+        });
+    }
+    out
+}
+
 /// 最近连接记录（最多保留 [`MAX_RECENT`] 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentEntry {
@@ -163,6 +221,10 @@ pub struct AppConfig {
     /// 主控端按被控端地址保存的远程终端持久服务编号（地址 -> 服务编号，断线重连时恢复会话）
     #[serde(default)]
     pub terminal_services: HashMap<String, String>,
+    /// 主控端按设备码保存的端口转发映射（对应 RustDesk PeerConfig.port_forwards，
+    /// 重连设备时自动重建本地监听；设备码为空时以远端地址作为键）
+    #[serde(default)]
+    pub port_forwards: HashMap<String, Vec<PortForwardRule>>,
 }
 
 impl Default for AppConfig {
@@ -213,6 +275,7 @@ impl Default for AppConfig {
             host_identity_secret_protected: String::new(),
             pinned_host_identities: HashMap::new(),
             terminal_services: HashMap::new(),
+            port_forwards: HashMap::new(),
         }
     }
 }
@@ -545,7 +608,59 @@ impl AppConfig {
             self.recent.truncate(MAX_RECENT);
             changed = true;
         }
+        // 端口转发映射：丢弃空设备键、非法规则与重复本地端口，主机/端口写入规范形式
+        let normalized_pf: HashMap<String, Vec<PortForwardRule>> = self
+            .port_forwards
+            .iter()
+            .filter_map(|(peer, rules)| {
+                let peer = peer.trim();
+                if peer.is_empty() {
+                    return None;
+                }
+                let rules = normalize_port_forward_rules(rules.clone());
+                (!rules.is_empty()).then(|| (peer.to_string(), rules))
+            })
+            .collect();
+        if normalized_pf != self.port_forwards {
+            self.port_forwards = normalized_pf;
+            changed = true;
+        }
         changed
+    }
+
+    /// 端口转发映射的设备键：优先使用设备码，缺失时退回远端地址。
+    pub fn port_forward_peer_key(device_id: &str, remote_addr: &str) -> String {
+        let device_id = device_id.trim();
+        if device_id.is_empty() {
+            remote_addr.trim().to_string()
+        } else {
+            device_id.to_string()
+        }
+    }
+
+    /// 读取某台设备保存的端口转发映射。
+    pub fn port_forward_rules(&self, peer_key: &str) -> Vec<PortForwardRule> {
+        self.port_forwards
+            .get(peer_key.trim())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 更新某台设备的端口转发映射；空列表表示移除该设备的配置。返回配置是否变化。
+    pub fn set_port_forward_rules(&mut self, peer_key: &str, rules: Vec<PortForwardRule>) -> bool {
+        let peer_key = peer_key.trim();
+        if peer_key.is_empty() {
+            return false;
+        }
+        let rules = normalize_port_forward_rules(rules);
+        if rules.is_empty() {
+            return self.port_forwards.remove(peer_key).is_some();
+        }
+        if self.port_forwards.get(peer_key) == Some(&rules) {
+            return false;
+        }
+        self.port_forwards.insert(peer_key.to_string(), rules);
+        true
     }
 
     /// 加载配置并修复不合法字段；文件不存在或发生修复时写回磁盘。
@@ -1123,5 +1238,102 @@ mod tests {
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&key_path);
+    }
+
+    #[test]
+    fn 端口转发映射按设备持久化并重连读取() {
+        let path = temp_path("port-forwards");
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "123456789".into();
+        let rules = vec![
+            PortForwardRule {
+                local_port: 13389,
+                remote_host: "localhost".into(),
+                remote_port: 3389,
+            },
+            PortForwardRule {
+                local_port: 18080,
+                remote_host: "::1".into(),
+                remote_port: 8080,
+            },
+        ];
+        assert!(cfg.set_port_forward_rules(" 987654321 ", rules.clone()));
+        assert!(!cfg.set_port_forward_rules("987654321", rules.clone()));
+        cfg.save(&path).unwrap();
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded.port_forward_rules("987654321"), rules);
+        assert_eq!(
+            loaded.port_forward_rules("987654321")[1].target(),
+            "[::1]:8080"
+        );
+        assert!(loaded.port_forward_rules("missing").is_empty());
+
+        let mut loaded = loaded;
+        assert!(loaded.set_port_forward_rules("987654321", Vec::new()));
+        assert!(loaded.port_forward_rules("987654321").is_empty());
+        assert!(!loaded.set_port_forward_rules("987654321", Vec::new()));
+        assert!(!loaded.set_port_forward_rules("  ", rules));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(secret_key_path(&path));
+    }
+
+    #[test]
+    fn 端口转发映射规范化过滤坏项并去重本地端口() {
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            ..Default::default()
+        };
+        cfg.port_forwards.insert(
+            " 987654321 ".into(),
+            vec![
+                PortForwardRule {
+                    local_port: 0,
+                    remote_host: "localhost".into(),
+                    remote_port: 3389,
+                },
+                PortForwardRule {
+                    local_port: 13389,
+                    remote_host: " localhost ".into(),
+                    remote_port: 3389,
+                },
+                PortForwardRule {
+                    local_port: 13389,
+                    remote_host: "192.168.1.5".into(),
+                    remote_port: 22,
+                },
+                PortForwardRule {
+                    local_port: 18080,
+                    remote_host: "bad host".into(),
+                    remote_port: 80,
+                },
+                PortForwardRule {
+                    local_port: 18081,
+                    remote_host: "localhost".into(),
+                    remote_port: 0,
+                },
+                PortForwardRule {
+                    local_port: 18082,
+                    remote_host: "[::1]".into(),
+                    remote_port: 8080,
+                },
+            ],
+        );
+        cfg.port_forwards.insert("   ".into(), Vec::new());
+        assert!(cfg.sanitize("seed"));
+        let rules = cfg.port_forward_rules("987654321");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].local_port, 13389);
+        assert_eq!(rules[0].remote_host, "localhost");
+        assert_eq!(rules[0].remote_port, 3389);
+        assert_eq!(rules[1].target(), "[::1]:8080");
+        assert!(!cfg.sanitize("seed"), "规范化后再次 sanitize 应稳定");
+        assert_eq!(
+            AppConfig::port_forward_peer_key(" 123456789 ", "192.168.1.5:21118"),
+            "123456789"
+        );
+        assert_eq!(
+            AppConfig::port_forward_peer_key("", " 192.168.1.5:21118 "),
+            "192.168.1.5:21118"
+        );
     }
 }

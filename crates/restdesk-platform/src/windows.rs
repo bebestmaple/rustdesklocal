@@ -907,9 +907,9 @@ impl WindowsClipboard {
     }
 }
 
-/// 打开剪贴板（可能被其他进程短暂占用，重试几次；最多等待约 200ms）。
+/// 打开剪贴板（可能被其他进程或剪贴板管理器短暂占用，重试；最多等待约 500ms）。
 fn open_clipboard_with_retry() -> bool {
-    for _ in 0..20 {
+    for _ in 0..50 {
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
             return true;
         }

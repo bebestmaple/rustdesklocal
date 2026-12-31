@@ -292,32 +292,9 @@ impl PortForwardClient {
     }
 }
 
-/// 解析 `主机:端口`（允许 `[IPv6]:端口`），拒绝空白/控制字符与 0 端口。
+/// 解析 `主机:端口`（允许 `[IPv6]:端口`），复用协议库的统一校验规则。
 fn parse_target(target: &str) -> Result<(String, u16), String> {
-    let target = target.trim();
-    if target.is_empty()
-        || target.len() > 255
-        || target.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err("端口转发目标地址无效（格式：主机:端口）".to_string());
-    }
-    let (host, port_text) = target
-        .rsplit_once(':')
-        .ok_or_else(|| "端口转发目标地址无效（格式：主机:端口）".to_string())?;
-    let port = port_text
-        .parse::<u16>()
-        .map_err(|_| "端口转发目标端口必须是 1-65535".to_string())?;
-    if port == 0 {
-        return Err("端口转发目标端口必须是 1-65535".to_string());
-    }
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.is_empty() {
-        return Err("端口转发目标主机不能为空".to_string());
-    }
-    Ok((host.to_string(), port))
+    restdesk_protocol::port_forward::parse_target(target)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

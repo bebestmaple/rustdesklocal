@@ -35,6 +35,15 @@ impl RustDeskLocalApp {
                 }
                 self.switch_connecting = None;
                 let id = self.allocate_session_id();
+                let initial_port_forward_rules = if session.is_port_forward() {
+                    let key = crate::config::AppConfig::port_forward_peer_key(
+                        &info.device_id,
+                        session.remote_addr(),
+                    );
+                    self.cfg.port_forward_rules(&key)
+                } else {
+                    Vec::new()
+                };
                 let mut view = SessionView::new(
                     session,
                     ctx,
@@ -43,6 +52,7 @@ impl RustDeskLocalApp {
                     self.cfg.recording_directory(),
                     self.cfg.displays_as_individual_windows,
                     self.cfg.keyboard_shortcuts.clone(),
+                    initial_port_forward_rules,
                     id,
                 );
                 if self.cfg.auto_record_outgoing {
@@ -164,6 +174,15 @@ impl RustDeskLocalApp {
                 self.connecting = None;
                 self.connect_dialog = None;
                 let id = self.allocate_session_id();
+                let initial_port_forward_rules = if session.is_port_forward() {
+                    let key = crate::config::AppConfig::port_forward_peer_key(
+                        &info.device_id,
+                        session.remote_addr(),
+                    );
+                    self.cfg.port_forward_rules(&key)
+                } else {
+                    Vec::new()
+                };
                 let mut view = SessionView::new(
                     session,
                     ctx,
@@ -172,6 +191,7 @@ impl RustDeskLocalApp {
                     self.cfg.recording_directory(),
                     self.cfg.displays_as_individual_windows,
                     self.cfg.keyboard_shortcuts.clone(),
+                    initial_port_forward_rules,
                     id,
                 );
                 if self.cfg.auto_record_outgoing {

@@ -23,6 +23,7 @@ use restdesk_protocol::{
     TerminalResponseMsg, VideoCodecKind, VideoCodecPreference, merged_display_info,
 };
 
+use crate::config::PortForwardRule;
 use crate::infra::file_dialog;
 use crate::infra::keymap_egui::{map_key, map_pointer_button};
 use crate::infra::logger;
@@ -880,6 +881,12 @@ pub struct SessionView {
     chat_unread: usize,
     /// 端口转发会话登录时绑定的远端目标（`主机:端口`，只读）
     port_forward_target: String,
+    /// 端口转发映射持久化键（设备码，缺失时为远端地址）
+    port_forward_peer_id: String,
+    /// 当前生效映射对应的持久化规则（与 `port_forward_bindings` 顺序一致）
+    port_forward_rules: Vec<PortForwardRule>,
+    /// 映射新增或移除后待主应用写回配置的标志
+    port_forward_rules_dirty: bool,
     /// 端口转发输入的本地监听端口（留空自动选择）
     port_forward_local_port: String,
     /// 当前生效的本地端口转发
@@ -932,6 +939,7 @@ impl SessionView {
         recording_dir: PathBuf,
         displays_as_individual_windows: bool,
         shortcuts: ShortcutConfig,
+        initial_port_forward_rules: Vec<PortForwardRule>,
         instance_id: u64,
     ) -> Self {
         let info = session.info().clone();
@@ -940,6 +948,20 @@ impl SessionView {
         let terminal = session.is_terminal();
         let port_forward = session.is_port_forward();
         let port_forward_target = session.port_forward_target().unwrap_or("").to_string();
+        let port_forward_peer_id = if port_forward {
+            crate::config::AppConfig::port_forward_peer_key(&info.device_id, session.remote_addr())
+        } else {
+            String::new()
+        };
+        // 只恢复目标与本次登录目标一致的持久化映射（旧目标规则由被控端拒绝，不能自动启动）
+        let initial_port_forward_rules = if port_forward {
+            crate::config::normalize_port_forward_rules(initial_port_forward_rules)
+                .into_iter()
+                .filter(|rule| rule.target() == port_forward_target)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let terminal_persistent = session.terminal_persistent();
         let local_clipboard = create_clipboard();
         let last_clip_seq = local_clipboard.sequence_number();
@@ -1055,6 +1077,9 @@ impl SessionView {
             chat_log: Vec::new(),
             chat_unread: 0,
             port_forward_target,
+            port_forward_peer_id,
+            port_forward_rules: Vec::new(),
+            port_forward_rules_dirty: false,
             port_forward_local_port: String::new(),
             port_forward_bindings: Vec::new(),
             port_forward_error: None,
@@ -1081,6 +1106,29 @@ impl SessionView {
         }
         if terminal {
             view.open_terminal_tab();
+        }
+        if port_forward {
+            // 参照 RustDesk PeerConfig.port_forwards：连接成功后自动重建上次保存的本地映射。
+            // 启动失败的规则保留在配置中，下次重连继续尝试，并在页面显示错误提示。
+            for rule in initial_port_forward_rules {
+                let target = rule.target();
+                match PortForwardBinding::start(
+                    view.session.port_forward(),
+                    rule.local_port,
+                    target,
+                ) {
+                    Ok(binding) => {
+                        view.port_forward_bindings.push(binding);
+                        view.port_forward_rules.push(rule);
+                    }
+                    Err(e) => {
+                        view.port_forward_error = Some(format!(
+                            "自动恢复本地端口 {} 转发失败：{e}",
+                            rule.local_port
+                        ));
+                    }
+                }
+            }
         }
         view
     }
