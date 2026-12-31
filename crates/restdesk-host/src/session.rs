@@ -314,6 +314,16 @@ pub fn handle_connection(
             reject(&mut conn, AuthFail::SwitchRejected);
             return;
         }
+        // 参照 RustDesk：切换控制端响应只允许桌面远控会话，非远程桌面连接（摄像头/文件/终端/端口转发）
+        // 即使携带一次性 UUID 也拒绝，避免免密授权被挪作其他连接类型
+        if req.conn_type != ConnType::Desktop {
+            log::warn!(
+                "拒绝非桌面会话使用切换控制端授权（连接类型 {:?}）",
+                req.conn_type
+            );
+            reject(&mut conn, AuthFail::SwitchRejected);
+            return;
+        }
         true
     } else {
         false

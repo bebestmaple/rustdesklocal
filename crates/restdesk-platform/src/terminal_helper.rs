@@ -884,6 +884,43 @@ fn open_pipe(pipe_name: &str, for_read: bool) -> Result<File, String> {
 mod tests {
     use super::*;
 
+    fn 测试管道服务端(pipe_name: &str, server_writes: bool) -> HANDLE {
+        let access = if server_writes {
+            PIPE_ACCESS_OUTBOUND
+        } else {
+            PIPE_ACCESS_INBOUND
+        };
+        let name_wide = to_wide(pipe_name);
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name_wide.as_ptr(),
+                access,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                PIPE_BUFFER_SIZE,
+                PIPE_BUFFER_SIZE,
+                5000,
+                ptr::null(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "创建测试管道失败");
+        handle
+    }
+
+    fn 连接测试管道(handle: HANDLE, pipe_name: &str) -> File {
+        let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+        if connected == 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error().map(|code| code as u32),
+                Some(ERROR_PIPE_CONNECTED),
+                "连接测试管道 {pipe_name} 失败: {err}"
+            );
+        }
+        // SAFETY: handle 是上面 CreateNamedPipeW 创建的有效服务端管道句柄，所有权转交 File。
+        unsafe { File::from_raw_handle(handle as _) }
+    }
+
     #[test]
     fn helper消息编解码格式与rustdesk一致() {
         let data = encode_data_message(b"hello");
@@ -897,5 +934,89 @@ mod tests {
         assert_eq!(&resize[1..5], &4u32.to_le_bytes());
         assert_eq!(u16::from_le_bytes([resize[5], resize[6]]), 30);
         assert_eq!(u16::from_le_bytes([resize[7], resize[8]]), 100);
+    }
+
+    #[test]
+    fn helper自然退出返回成功并透传shell输出() {
+        let _guard = crate::terminal::REAL_SHELL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = format!(
+            r"\\.\pipe\rustdesklocal_term_helper_test_{}_{}",
+            std::process::id(),
+            seq
+        );
+        let input_name = format!("{base}_in");
+        let output_name = format!("{base}_out");
+        let input_handle = 测试管道服务端(&input_name, true);
+        let output_handle = 测试管道服务端(&output_name, false);
+
+        let args = vec![
+            input_name.clone(),
+            output_name.clone(),
+            "24".to_string(),
+            "80".to_string(),
+            "7".to_string(),
+        ];
+        let helper = thread::spawn(move || run_terminal_helper(&args));
+        let mut input = 连接测试管道(input_handle, &input_name);
+        let output = 连接测试管道(output_handle, &output_name);
+
+        // 发送命令后正常退出 shell，验证 helper 能自然退出并把回显透传给输出管道
+        let marker = "RESTDESK_HELPER_EXIT_OK_4821";
+        let script = format!("echo {marker}\r\nexit\r\n");
+        input
+            .write_all(&encode_data_message(script.as_bytes()))
+            .unwrap();
+        input.flush().unwrap();
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let reader = thread::spawn(move || {
+            let mut output = output;
+            let mut buf = [0u8; 4096];
+            loop {
+                match output.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut collected = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !helper.is_finished() {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
+                collected.extend_from_slice(&chunk);
+            }
+        }
+        let result = helper.join().expect("helper 线程不应 panic");
+        assert!(result.is_ok(), "helper 自然退出应返回成功: {result:?}");
+        // helper 退出前最多等待输出泵 300ms 排空，这里再给读线程短暂收集尾部输出
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(chunk) => collected.extend_from_slice(&chunk),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= drain_deadline || reader.is_finished() {
+                        break;
+                    }
+                }
+            }
+        }
+        while let Ok(chunk) = rx.try_recv() {
+            collected.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&collected);
+        assert!(
+            text.contains(marker),
+            "helper 输出应包含命令回显，实际收到: {text:?}"
+        );
     }
 }

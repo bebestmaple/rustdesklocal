@@ -40,6 +40,11 @@ const EMPTY_PERSISTENT_IDLE_TIMEOUT: Duration = Duration::from_secs(7200);
 /// 重连时重放的最近输出上限（参照 RustDesk `DEFAULT_RECONNECT_BUFFER_BYTES`）。
 const RECONNECT_BUFFER_BYTES: usize = 8 * 1024;
 
+/// 真实 shell 测试串行锁（终端管理器与终端 helper 测试共用）：并行拉起多个 ConPTY/管道
+/// shell 时系统负载高可能导致测试进程在超时前收不到子 shell 输出。
+#[cfg(test)]
+pub(crate) static REAL_SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// 按行缓存终端输出，供断线重连或历史回放使用。
 struct OutputBuffer {
     lines: VecDeque<Vec<u8>>,
@@ -1217,10 +1222,6 @@ mod tests {
         manager.shutdown_all();
         assert_eq!(manager.session_count(), 0);
     }
-
-    /// 真实 shell 测试串行执行：并行拉起多个 ConPTY/管道 shell 时，系统负载高可能
-    /// 导致测试进程在超时前收不到子 shell 输出（并非终端实现失败）。
-    static REAL_SHELL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn 打开真实shell并回显命令输出() {

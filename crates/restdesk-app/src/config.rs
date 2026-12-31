@@ -608,6 +608,24 @@ impl AppConfig {
             self.recent.truncate(MAX_RECENT);
             changed = true;
         }
+        // 远程终端持久服务映射：丢弃空地址或空服务编号并裁剪空白，避免无意义的陈旧映射
+        let normalized_terminal_services: HashMap<String, String> = self
+            .terminal_services
+            .iter()
+            .filter_map(|(addr, service_id)| {
+                let addr = addr.trim();
+                let service_id = service_id.trim();
+                if addr.is_empty() || service_id.is_empty() {
+                    None
+                } else {
+                    Some((addr.to_string(), service_id.to_string()))
+                }
+            })
+            .collect();
+        if normalized_terminal_services != self.terminal_services {
+            self.terminal_services = normalized_terminal_services;
+            changed = true;
+        }
         // 端口转发映射：丢弃空设备键、非法规则与重复本地端口，主机/端口写入规范形式
         let normalized_pf: HashMap<String, Vec<PortForwardRule>> = self
             .port_forwards
@@ -626,6 +644,32 @@ impl AppConfig {
             changed = true;
         }
         changed
+    }
+
+    /// 读取主控端按被控端地址保存的远程终端持久服务编号；未保存或为空时返回空串。
+    pub fn terminal_service_id(&self, addr: &str) -> String {
+        self.terminal_services
+            .get(addr.trim())
+            .map(|id| id.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// 保存或清理远程终端持久服务编号：空编号表示移除映射。返回配置是否变化。
+    pub fn set_terminal_service(&mut self, addr: &str, service_id: &str) -> bool {
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return false;
+        }
+        let service_id = service_id.trim();
+        if service_id.is_empty() {
+            return self.terminal_services.remove(addr).is_some();
+        }
+        if self.terminal_services.get(addr).map(String::as_str) == Some(service_id) {
+            return false;
+        }
+        self.terminal_services
+            .insert(addr.to_string(), service_id.to_string());
+        true
     }
 
     /// 端口转发映射的设备键：优先使用设备码，缺失时退回远端地址。
@@ -1273,6 +1317,45 @@ mod tests {
         assert!(loaded.port_forward_rules("987654321").is_empty());
         assert!(!loaded.set_port_forward_rules("987654321", Vec::new()));
         assert!(!loaded.set_port_forward_rules("  ", rules));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(secret_key_path(&path));
+    }
+
+    #[test]
+    fn 远程终端服务映射支持保存清理与规范化() {
+        let path = temp_path("terminal-services");
+        let mut cfg = AppConfig {
+            device_id: "123456789".into(),
+            ..Default::default()
+        };
+        assert!(cfg.terminal_service_id("192.168.1.5:21118").is_empty());
+        assert!(cfg.set_terminal_service(" 192.168.1.5:21118 ", " ts_abc "));
+        assert!(!cfg.set_terminal_service("192.168.1.5:21118", "ts_abc"));
+        assert_eq!(cfg.terminal_service_id("192.168.1.5:21118"), "ts_abc");
+
+        cfg.save(&path).unwrap();
+        let mut loaded = AppConfig::load(&path);
+        assert_eq!(loaded.terminal_service_id("192.168.1.5:21118"), "ts_abc");
+        // 清空编号即移除映射，用于关闭“断线后保留终端会话”后不再恢复旧 shell
+        assert!(loaded.set_terminal_service("192.168.1.5:21118", ""));
+        assert!(!loaded.set_terminal_service("192.168.1.5:21118", ""));
+        assert!(loaded.terminal_service_id("192.168.1.5:21118").is_empty());
+        assert!(!loaded.set_terminal_service("   ", "ts_x"));
+
+        // sanitize 丢弃空白项并裁剪合法项
+        loaded
+            .terminal_services
+            .insert("   ".into(), "ts_empty_key".into());
+        loaded
+            .terminal_services
+            .insert("10.0.0.2:21118".into(), "  ".into());
+        loaded
+            .terminal_services
+            .insert(" 10.0.0.3:21118 ".into(), " ts_trim ".into());
+        assert!(loaded.sanitize("seed"));
+        assert_eq!(loaded.terminal_services.len(), 1);
+        assert_eq!(loaded.terminal_service_id("10.0.0.3:21118"), "ts_trim");
+        assert!(!loaded.sanitize("seed"), "规范化后再次 sanitize 应稳定");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(secret_key_path(&path));
     }

@@ -2871,6 +2871,20 @@ fn 切换控制端支持免密回连一次性授权与切回() {
     // 普通被控会话不允许直接切回控制端
     assert!(state_b.send_switch_back().is_err());
 
+    // 非桌面连接类型携带合法切换 UUID 也必须被拒绝（参照 RustDesk SwitchSidesResponse 限制）
+    let bad_uuid = generate_switch_uuid();
+    state_a
+        .register_switch_expect("222222222", &bad_uuid)
+        .unwrap();
+    let mut bad_type = ConnectOptions::new(addr_a, "", "B-PC");
+    bad_type.client_device_id = "222222222".to_string();
+    bad_type.conn_type = restdesk_protocol::ConnType::FileTransfer;
+    bad_type.switch_uuid = bad_uuid;
+    assert!(matches!(
+        ClientSession::connect(bad_type),
+        Err(ConnectError::Auth(AuthFail::SwitchRejected))
+    ));
+
     // A 登记一次性切换 UUID 并把切换请求发给 B，随后关闭当前会话
     let uuid = generate_switch_uuid();
     state_a.register_switch_expect("222222222", &uuid).unwrap();

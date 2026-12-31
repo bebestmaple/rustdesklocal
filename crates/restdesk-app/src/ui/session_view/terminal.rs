@@ -438,6 +438,14 @@ fn terminal_color(color: vt100::Color, default: Color32) -> Color32 {
     }
 }
 
+/// 需要写入配置供下次重连恢复的持久终端服务编号：仅持久模式且编号非空时保存。
+pub(super) fn terminal_service_to_persist<'a>(
+    persistent: bool,
+    service_id: &'a str,
+) -> Option<&'a str> {
+    (persistent && !service_id.is_empty()).then_some(service_id)
+}
+
 /// 关闭终端标签时是否需要保留远端会话等待重连恢复（参照 RustDesk 终端标签关闭规则）：
 /// 仅持久模式、当前为最后一个标签且已关联远端终端编号时保留，其余情况发送 Close 销毁。
 pub(super) fn should_keep_session_on_tab_close(
@@ -963,6 +971,10 @@ mod tests {
         assert!(!should_keep_session_on_tab_close(true, 2, true));
         assert!(!should_keep_session_on_tab_close(false, 1, true));
         assert!(!should_keep_session_on_tab_close(true, 1, false));
+        // 仅持久模式且服务编号非空时写入配置供重连恢复
+        assert_eq!(terminal_service_to_persist(true, "ts_123"), Some("ts_123"));
+        assert_eq!(terminal_service_to_persist(false, "ts_123"), None);
+        assert_eq!(terminal_service_to_persist(true, ""), None);
     }
 
     #[test]

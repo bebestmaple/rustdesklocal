@@ -283,14 +283,16 @@ impl RustDeskLocalApp {
         if dialog.port_forward {
             dialog.port_forward_host = port_forward_host.clone();
         }
-        // 已经与该地址建立过持久终端时，重连自动携带上次的终端服务编号以恢复原 shell
-        let terminal_service_id = if terminal {
-            self.cfg
-                .terminal_services
-                .get(&addr.to_string())
-                .cloned()
-                .unwrap_or_default()
+        // 已经与该地址建立过持久终端时，重连自动携带上次的终端服务编号以恢复原 shell；
+        // 关闭“断线后保留终端会话”时不再恢复旧服务，并清理该地址的旧映射
+        let terminal_service_id = if terminal && terminal_persistent {
+            self.cfg.terminal_service_id(&addr.to_string())
         } else {
+            if terminal && self.cfg.set_terminal_service(&addr.to_string(), "") {
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("清理远程终端服务编号失败: {e}");
+                }
+            }
             String::new()
         };
         let client_device_id = self.cfg.device_id.clone();

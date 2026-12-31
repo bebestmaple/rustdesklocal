@@ -1251,17 +1251,19 @@ impl SessionView {
         &self.info.device_id
     }
 
-    /// 远程终端会话重连信息：`(被控端地址, 持久终端服务编号)`，尚未分配编号时返回 None。
+    /// 远程终端会话重连信息：`(被控端地址, 持久终端服务编号)`；
+    /// 非远程终端、非持久模式或尚未分配编号时返回 None。
     pub fn terminal_reconnect_info(&self) -> Option<(String, String)> {
         if !self.terminal {
             return None;
         }
         let service_id = self.session.terminal_service_id();
-        if service_id.is_empty() {
-            None
-        } else {
-            Some((self.session.remote_addr().to_string(), service_id))
-        }
+        let service_id =
+            terminal::terminal_service_to_persist(self.terminal_persistent, &service_id)?;
+        Some((
+            self.session.remote_addr().to_string(),
+            service_id.to_string(),
+        ))
     }
 
     /// 发送切换控制端请求（携带一次性 UUID 与本机控制端口）。

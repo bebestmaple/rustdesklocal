@@ -243,9 +243,19 @@ fn main() -> ExitCode {
     // 远程终端 helper 入口：由后台服务 worker 以登录用户令牌拉起，不启动 GUI
     #[cfg(windows)]
     if args.first().map(String::as_str) == Some("--terminal-helper") {
+        // helper 独立进程拥有自己的日志文件，写入后台服务日志目录便于与服务日志一起排查；
+        // 初始化失败不影响终端功能
+        let _ = infra::logger::FileLogger::init(
+            config::service_log_dir().join("terminal-helper.log"),
+            log::LevelFilter::Info,
+        );
         return match restdesk_platform::terminal_helper::run_terminal_helper(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => {
+                log::info!("远程终端 helper 正常退出");
+                ExitCode::SUCCESS
+            }
             Err(e) => {
+                log::error!("远程终端 helper 失败: {e}");
                 eprintln!("远程终端 helper 失败: {e}");
                 ExitCode::FAILURE
             }
