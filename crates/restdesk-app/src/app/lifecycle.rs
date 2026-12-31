@@ -534,6 +534,7 @@ impl RustDeskLocalApp {
         new_cfg.audio_input = self.settings_audio_input.clone();
         new_cfg.auto_record_outgoing = self.settings_auto_record_outgoing;
         new_cfg.auto_record_incoming = self.settings_auto_record_incoming;
+        new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
         new_cfg.encryption_mode = self.settings_encryption;

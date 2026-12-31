@@ -43,10 +43,12 @@ use restdesk_protocol::message::{
     DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
     FilePullRequest, FileResult, InputEvent, MouseButton, MultiClipboardsMsg, PermissionInfoMsg,
     PermissionKind, Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    RemoteClipboardFiles, RemoteFileEntry, SelectedSidMsg, SessionInfo, SessionOptionMsg,
+    SwitchSidesMsg,
     SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalError, TerminalResponseMsg,
     TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, WireMessage, decode_file_chunk, decode_msg, encode_file_chunk,
+    VoiceCallResponseMsg, WindowsSessions, WireMessage, decode_file_chunk, decode_msg,
+    encode_file_chunk,
     encode_msg, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
@@ -746,7 +748,30 @@ pub fn handle_connection(
         state.fps(),
         state.quality(),
     )));
+    // 参照 RustDesk `handle_windows_specific_session`：RDP 会话共享开启且存在多个登录会话时，
+    // 在认证结果中下发会话列表并等待主控端选择（仅主屏幕会话，不含文件传输/终端/端口转发/摄像头）。
+    let windows_sessions = if !view_camera
+        && !file_transfer
+        && !terminal
+        && !port_forward
+        && state.share_rdp()
+    {
+        let sessions = backend.list_windows_sessions();
+        let current_sid = backend.current_windows_session_id();
+        if sessions.len() > 1 && sessions.iter().any(|s| s.sid == current_sid) {
+            Some(WindowsSessions {
+                sessions,
+                current_sid,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let windows_sessions_wait = windows_sessions.clone();
     let info = SessionInfo {
+        windows_sessions,
         device_id: state.device_id.clone(),
         hostname: state.hostname.clone(),
         screen_width: sw,
@@ -869,6 +894,57 @@ pub fn handle_connection(
     let writer = Arc::new(Mutex::new(writer_conn));
     // 会话期间读超时放宽到空闲超时；主控端每 2 秒一次的 Ping 会持续刷新
     let _ = conn.set_read_timeout(Some(SESSION_IDLE_TIMEOUT));
+
+    // 参照 RustDesk：多 Windows 会话且未确认前先等待主控端下发 SelectedSid，
+    // 选择当前会话则继续推流，选择其它会话则请求服务切换 worker 并结束本连接。
+    if let Some(ws) = windows_sessions_wait.as_ref() {
+        loop {
+            match conn.read_frame() {
+                Ok((FrameKind::SelectedSid, payload)) => {
+                    let Ok(msg) = decode_msg::<SelectedSidMsg>(&payload) else {
+                        continue;
+                    };
+                    if msg.sid == ws.current_sid {
+                        log::info!("主控端选择当前 Windows 会话 {}", msg.sid);
+                        break;
+                    }
+                    log::info!("主控端请求切换到 Windows 会话 {}，通知服务重启 worker", msg.sid);
+                    if let Err(e) = backend.switch_windows_session(msg.sid) {
+                        log::warn!("切换到 Windows 会话 {} 失败: {e}", msg.sid);
+                        continue;
+                    }
+                    let _ = write_locked(
+                        &writer,
+                        FrameKind::Bye,
+                        &encode_msg(&ByeMsg {
+                            reason: "正在切换到所选 Windows 会话，请稍后重新连接".to_string(),
+                        })
+                        .unwrap_or_default(),
+                    );
+                    conn.shutdown();
+                    return;
+                }
+                Ok((FrameKind::Ping, payload)) => {
+                    if let Ok(ping) = decode_msg::<PingMsg>(&payload) {
+                        let pong = PongMsg {
+                            ts_ms: ping.ts_ms,
+                            host_ts_ms: now_ms(),
+                        };
+                        if let Ok(bytes) = encode_msg(&pong) {
+                            let _ = write_locked(&writer, FrameKind::Pong, &bytes);
+                        }
+                    }
+                }
+                Ok((FrameKind::Bye, _)) | Err(_) => {
+                    conn.shutdown();
+                    return;
+                }
+                Ok(_) => {
+                    // 等待会话选择期间忽略其它帧
+                }
+            }
+        }
+    }
 
     let last_files_sig: Arc<Mutex<Option<u64>>> =
         Arc::new(Mutex::new(if initial_files.is_empty() {

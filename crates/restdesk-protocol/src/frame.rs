@@ -125,6 +125,8 @@ pub enum FrameKind {
     BackNotification = 53,
     /// 双向：切换虚拟显示器（参照 RustDesk ToggleVirtualDisplay；`display=-1` 表示拔出全部）
     VirtualDisplay = 54,
+    /// 客户端 -> 服务端：选择要共享的 Windows 登录会话（参照 RustDesk `Misc.selected_sid`）
+    SelectedSid = 55,
 }
 
 impl FrameKind {
@@ -178,6 +180,7 @@ impl FrameKind {
             52 => Some(Self::PortForwardChannel),
             53 => Some(Self::BackNotification),
             54 => Some(Self::VirtualDisplay),
+            55 => Some(Self::SelectedSid),
             _ => None,
         }
     }

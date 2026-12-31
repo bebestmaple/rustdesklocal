@@ -467,6 +467,25 @@ struct SessionInfoWire {
     displays: Vec<DisplayInfoWire>,
     #[prost(int32, tag = "9")]
     conn_type: i32,
+    /// 参照 RustDesk `PeerInfo.windows_sessions = 13`，本项目 SessionInfo 新分配字段 10
+    #[prost(message, optional, tag = "10")]
+    windows_sessions: Option<WindowsSessionsWire>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WindowsSessionWire {
+    #[prost(uint32, tag = "1")]
+    sid: u32,
+    #[prost(string, tag = "2")]
+    name: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct WindowsSessionsWire {
+    #[prost(message, repeated, tag = "1")]
+    sessions: Vec<WindowsSessionWire>,
+    #[prost(uint32, tag = "2")]
+    current_sid: u32,
 }
 
 impl SessionInfo {
@@ -481,6 +500,17 @@ impl SessionInfo {
             display_index: self.display_index,
             displays: self.displays.iter().map(DisplayInfo::to_wire).collect(),
             conn_type: self.conn_type.into(),
+            windows_sessions: self.windows_sessions.as_ref().map(|ws| WindowsSessionsWire {
+                sessions: ws
+                    .sessions
+                    .iter()
+                    .map(|s| WindowsSessionWire {
+                        sid: s.sid,
+                        name: s.name.clone(),
+                    })
+                    .collect(),
+                current_sid: ws.current_sid,
+            }),
         }
     }
 
@@ -499,6 +529,19 @@ impl SessionInfo {
                 .map(DisplayInfo::from_wire)
                 .collect(),
             conn_type: enum_from_i32(wire.conn_type, "conn_type")?,
+            windows_sessions: wire.windows_sessions.map(|ws| {
+                crate::WindowsSessions {
+                    sessions: ws
+                        .sessions
+                        .into_iter()
+                        .map(|s| crate::WindowsSession {
+                            sid: s.sid,
+                            name: s.name,
+                        })
+                        .collect(),
+                    current_sid: ws.current_sid,
+                }
+            }),
         })
     }
 }
@@ -1871,6 +1914,23 @@ impl WireMessage for VirtualDisplayMsg {
             count: wire.count,
             error: wire.error,
         })
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SelectedSidMsgWire {
+    #[prost(uint32, tag = "1")]
+    sid: u32,
+}
+
+impl WireMessage for crate::SelectedSidMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_proto(&SelectedSidMsgWire { sid: self.sid })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire: SelectedSidMsgWire = decode_proto(bytes)?;
+        Ok(Self { sid: wire.sid })
     }
 }
 

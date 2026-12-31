@@ -162,6 +162,16 @@ enum ServiceOutcome {
     Uninstalled,
 }
 
+/// 多 Windows 登录会话选择对话框状态。
+struct WindowsSessionDialog {
+    /// 目标会话标签页 ID
+    tab_id: u64,
+    /// 可共享的会话列表
+    sessions: Vec<restdesk_protocol::WindowsSession>,
+    /// 被控端当前进程所在会话
+    current_sid: u32,
+}
+
 /// 底部短暂提示。
 struct Toast {
     text: String,
@@ -208,6 +218,8 @@ pub struct RustDeskLocalApp {
     /// 下一个远程会话标签 id
     next_session_id: u64,
     connect_dialog: Option<ConnectDialog>,
+    /// 多 Windows 登录会话选择对话框（参照 RustDesk “Multiple Windows sessions found”）
+    windows_session_dialog: Option<WindowsSessionDialog>,
     /// 独立的 RDP 设置对话框（设备卡片右键菜单打开）
     rdp_settings_dialog: Option<RdpSettingsDialog>,
     connecting: Option<PendingConnect>,
@@ -238,6 +250,8 @@ pub struct RustDeskLocalApp {
     audio_input_devices: Vec<String>,
     /// 设置页：传入会话（本机被控）自动录制到被控端本机录像目录
     settings_auto_record_incoming: bool,
+    /// 设置页“启用 RDP 会话共享”开关
+    settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
     settings_auto_record_outgoing: bool,
     /// 设置页：录像保存目录（空串表示使用默认 `Videos\RustDeskLocal`）
@@ -354,6 +368,7 @@ impl RustDeskLocalApp {
             audio_input_devices: restdesk_platform::list_audio_input_devices(),
             settings_auto_record_outgoing: cfg.auto_record_outgoing,
             settings_auto_record_incoming: cfg.auto_record_incoming,
+            settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),
             settings_keep_awake_outgoing: cfg.keep_awake_outgoing,
@@ -405,6 +420,7 @@ impl RustDeskLocalApp {
             active_session: None,
             next_session_id: 1,
             connect_dialog: None,
+            windows_session_dialog: None,
             rdp_settings_dialog: None,
             connecting: None,
             switch_connecting: None,
@@ -550,6 +566,7 @@ impl eframe::App for RustDeskLocalApp {
 
         self.show_connect_dialog(&ctx);
         self.show_rdp_settings_dialog(&ctx);
+        self.show_windows_session_dialog(&ctx);
         self.show_toast(&ctx);
         // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件
         ctx.request_repaint_after(std::time::Duration::from_millis(300));

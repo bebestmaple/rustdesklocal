@@ -1303,6 +1303,11 @@ impl SessionView {
         ))
     }
 
+    /// 选择要共享的 Windows 登录会话（参照 RustDesk `Misc.selected_sid`）。
+    pub(crate) fn send_selected_sid(&self, sid: u32) -> Result<(), String> {
+        self.session.send_selected_sid(sid)
+    }
+
     /// 发送切换控制端请求（携带一次性 UUID 与本机控制端口）。
     pub(crate) fn send_switch_sides_request(
         &self,

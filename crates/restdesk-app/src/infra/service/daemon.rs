@@ -43,6 +43,8 @@ struct SharedState {
     session_id: Option<u32>,
     /// 当前 worker PID（握手后回填）
     worker_pid: u32,
+    /// 主控端显式选择的 Windows 登录会话（参照 RustDesk `stored_usid`；None 跟随活动控制台会话）
+    requested_session: Option<u32>,
     /// 与 worker 的长连接（用于下发 Stop）
     control_conn: Option<std::fs::File>,
 }
@@ -141,7 +143,12 @@ fn run_daemon_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
     log::info!("后台服务已启动，程序路径: {}", exe.display());
 
     while !stop.load(Ordering::SeqCst) {
-        let active_session = win::active_console_session_id();
+        let active_session = {
+            let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .requested_session
+                .or_else(win::active_console_session_id)
+        };
 
         // 1. 检查现有 worker 是否仍适配当前会话
         if let Some(current) = worker.as_ref() {
@@ -180,6 +187,11 @@ fn run_daemon_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
                 }
                 Err(e) => {
                     log::warn!("拉起会话 worker 失败: {e}");
+                    // 显式选择的会话不可用时回退跟随活动控制台会话
+                    {
+                        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        state.requested_session = None;
+                    }
                     clear_worker_state(&shared);
                 }
             }
@@ -325,6 +337,32 @@ fn handle_worker_pipe(file: std::fs::File, shared: Shared, exe: PathBuf) {
                         ok: false,
                         error: Some(e),
                     },
+                }
+            }
+        }
+        ServiceWorkerRequest::SwitchSession { token, sid } => {
+            let allowed = {
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let valid = state.token.as_deref() == Some(token.as_str())
+                    && state.worker_pid != 0
+                    && identity.is_some_and(|(pid, session)| {
+                        pid == state.worker_pid && Some(session) == state.session_id
+                    });
+                if valid {
+                    state.requested_session = Some(sid);
+                }
+                valid
+            };
+            if !allowed {
+                ServiceWorkerReply {
+                    ok: false,
+                    error: Some("worker 身份校验失败".to_string()),
+                }
+            } else {
+                log::info!("收到主控端会话切换请求，worker 将切换到 Windows 会话 {sid}");
+                ServiceWorkerReply {
+                    ok: true,
+                    error: None,
                 }
             }
         }

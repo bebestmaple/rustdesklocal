@@ -144,6 +144,24 @@ pub trait HostBackend: Send + Sync {
         Ok(())
     }
 
+    /// 枚举可共享的 Windows 登录会话（参照 RustDesk `get_available_sessions`；
+    /// 仅后台服务模式返回非空，本地直连返回空表示不启用 RDP 会话共享）。
+    fn list_windows_sessions(&self) -> Vec<restdesk_protocol::WindowsSession> {
+        Vec::new()
+    }
+
+    /// 当前 worker 所在的 Windows 会话 ID（0 表示未知）。
+    fn current_windows_session_id(&self) -> u32 {
+        0
+    }
+
+    /// 请求后台服务把被控端 worker 切换到指定 Windows 登录会话
+    /// （参照 RustDesk `ipc::connect_to_user_session`）。
+    fn switch_windows_session(&self, sid: u32) -> Result<(), String> {
+        let _ = sid;
+        Err("当前模式不支持切换 Windows 登录会话".to_string())
+    }
+
     /// 是否支持系统音频采集（Windows 上默认支持 WASAPI 环回）。
     fn supports_audio(&self) -> bool {
         false
@@ -348,6 +366,8 @@ pub struct HostConfig {
     pub audio_input: String,
     /// 是否自动录制传入会话到被控端本机录像目录（对应 RustDesk 的 `allow-auto-record-incoming`）
     pub auto_record_incoming: bool,
+    /// 是否启用 RDP 会话共享（对应 RustDesk 的 `share_rdp`，仅在后台服务模式且存在多个登录会话时生效）
+    pub share_rdp: bool,
     /// 传入会话自动录像保存目录（空时使用用户 `Videos\RustDeskLocal`）
     pub recording_dir: PathBuf,
     /// 初始访问密码（沿用旧字段名：作为永久密码；为空表示未设置永久密码）
@@ -393,6 +413,7 @@ impl HostConfig {
             adaptive_bitrate: true,
             audio_input: String::new(),
             auto_record_incoming: false,
+            share_rdp: true,
             recording_dir: default_recording_dir(),
             password: String::new(),
             one_time_password_len: 6,
@@ -760,6 +781,8 @@ pub struct HostState {
     audio_input: RwLock<String>,
     /// 是否自动录制传入会话到本机（打开新会话时读取，对应 RustDesk 服务端录制）
     auto_record_incoming: AtomicBool,
+    /// 是否启用 RDP 会话共享（对应 RustDesk `share_rdp`）
+    share_rdp: AtomicBool,
     /// 传入会话录像保存目录
     recording_dir: RwLock<PathBuf>,
     active: Mutex<Option<ActiveClient>>,
@@ -825,6 +848,7 @@ impl HostState {
             adaptive_bitrate: AtomicBool::new(true),
             audio_input: RwLock::new(String::new()),
             auto_record_incoming: AtomicBool::new(false),
+            share_rdp: AtomicBool::new(true),
             recording_dir: RwLock::new(default_recording_dir()),
             active: Mutex::new(None),
             pending_approval: Mutex::new(None),
@@ -1430,6 +1454,16 @@ impl HostState {
         self.auto_record_incoming.store(enabled, Ordering::Relaxed);
     }
 
+    /// 是否启用 RDP 会话共享（参照 RustDesk `share_rdp`）。
+    pub fn share_rdp(&self) -> bool {
+        self.share_rdp.load(Ordering::Relaxed)
+    }
+
+    /// 设置是否启用 RDP 会话共享。
+    pub fn set_share_rdp(&self, enabled: bool) {
+        self.share_rdp.store(enabled, Ordering::Relaxed);
+    }
+
     /// 当前传入会话录像目录。
     pub fn recording_dir(&self) -> PathBuf {
         self.recording_dir
@@ -1628,6 +1662,7 @@ impl HostService {
         state.set_adaptive_bitrate(config.adaptive_bitrate);
         state.set_audio_input(&config.audio_input);
         state.set_auto_record_incoming(config.auto_record_incoming);
+        state.set_share_rdp(config.share_rdp);
         state.set_recording_dir(&config.recording_dir);
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);

@@ -39,7 +39,8 @@ use restdesk_protocol::message::{
     InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal,
     OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardChannel,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal,
-    SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg,
+    SessionInfo, SessionOptionMsg, SelectedSidMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg,
     TerminalActionMsg, TerminalData, TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind,
     VideoCodecPreference, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
     VoiceCallResponseMsg, compress_terminal_data, decode_file_chunk, decode_msg,
@@ -1163,6 +1164,14 @@ impl ClientSession {
     /// 登录时被控端当前活动的虚拟显示器数量。
     pub fn virtual_display_initial_count(&self) -> u32 {
         self.virtual_display_initial_count
+    }
+
+    /// 选择要共享的 Windows 登录会话（参照 RustDesk `Misc.selected_sid`）。
+    pub fn send_selected_sid(&self, sid: u32) -> Result<(), String> {
+        let payload =
+            encode_msg(&SelectedSidMsg { sid }).map_err(|e| format!("编码会话选择失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SelectedSid, &payload)
+            .map_err(|e| format!("发送会话选择失败：{e}"))
     }
 
     /// 请求被控端切换虚拟显示器（参照 RustDesk ToggleVirtualDisplay）。

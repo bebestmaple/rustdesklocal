@@ -216,6 +216,15 @@ impl RustDeskLocalApp {
                     view.auto_start_recording();
                 }
                 self.add_session_tab(ctx, id, view);
+                if let Some(ws) = info.windows_sessions.as_ref()
+                    && ws.sessions.len() > 1
+                {
+                    self.windows_session_dialog = Some(WindowsSessionDialog {
+                        tab_id: id,
+                        sessions: ws.sessions.clone(),
+                        current_sid: ws.current_sid,
+                    });
+                }
             }
             Ok(Err(e)) => {
                 log::warn!("连接失败: {e}");
@@ -472,6 +481,53 @@ impl RustDeskLocalApp {
             password_visible: false,
             error: None,
         });
+    }
+
+    /// 显示多 Windows 登录会话选择对话框（参照 RustDesk “Multiple Windows sessions found”）。
+    pub(super) fn show_windows_session_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.windows_session_dialog.take() else {
+            return;
+        };
+        let mut chosen: Option<u32> = None;
+        let mut cancel = false;
+        let modal =
+            egui::Modal::new(Id::unique("restdesk-windows-session-dialog")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(
+                    RichText::new("发现多个 Windows 登录会话")
+                        .strong()
+                        .size(16.0),
+                );
+                ui.add_space(6.0);
+                ui.label(theme::muted("请选择要共享的桌面会话："));
+                for s in &dialog.sessions {
+                    let label = if s.sid == dialog.current_sid {
+                        format!("{}（当前）", s.name)
+                    } else {
+                        s.name.clone()
+                    };
+                    if ui.button(label).clicked() {
+                        chosen = Some(s.sid);
+                    }
+                }
+                ui.add_space(6.0);
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        if let Some(sid) = chosen {
+            if let Some(tab) = self.sessions.iter().find(|t| t.id == dialog.tab_id) {
+                if let Err(e) = tab.view.send_selected_sid(sid) {
+                    self.push_toast(format!("选择会话失败：{e}"), true);
+                } else if sid != dialog.current_sid {
+                    self.push_toast("已请求被控端切换到所选会话，请稍后重新连接", false);
+                }
+            }
+            return;
+        }
+        if !cancel && !modal.should_close() {
+            self.windows_session_dialog = Some(dialog);
+        }
     }
 
     /// 独立的 RDP 设置对话框（参照 RustDesk peer 卡片右键菜单的「RDP Settings」）。

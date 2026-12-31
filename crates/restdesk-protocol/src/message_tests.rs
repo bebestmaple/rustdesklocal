@@ -39,6 +39,19 @@ fn field_len(tag: u8, data: &[u8]) -> Vec<u8> {
 
 fn sample_session_info() -> SessionInfo {
     SessionInfo {
+        windows_sessions: Some(crate::WindowsSessions {
+            sessions: vec![
+                crate::WindowsSession {
+                    sid: 1,
+                    name: "Console:Administrator".into(),
+                },
+                crate::WindowsSession {
+                    sid: 2,
+                    name: "RDP-Tcp:User".into(),
+                },
+            ],
+            current_sid: 1,
+        }),
         device_id: "111111111".into(),
         hostname: "h".into(),
         screen_width: 1920,
@@ -1794,4 +1807,16 @@ fn 终端数据压缩阈值与解压上限() {
     let (packed, compressed) = compress_terminal_data(&bomb);
     assert!(compressed);
     assert!(decompress_terminal_data(&packed).is_err());
+}
+
+#[test]
+fn 选择_windows_登录会话消息_protobuf_往返() {
+    let msg = crate::SelectedSidMsg { sid: 3 };
+    let bytes = encode_msg(&msg).unwrap();
+    assert_eq!(decode_msg::<crate::SelectedSidMsg>(&bytes).unwrap(), msg);
+    assert_eq!(crate::FrameKind::SelectedSid.as_u8(), 55);
+    assert_eq!(
+        crate::FrameKind::from_u8(55),
+        Some(crate::FrameKind::SelectedSid)
+    );
 }

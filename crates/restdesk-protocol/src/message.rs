@@ -493,6 +493,28 @@ pub fn merged_display_info(displays: &[DisplayInfo]) -> Option<DisplayInfo> {
     })
 }
 
+/// 一个可共享的 Windows 登录会话（参照 RustDesk `WindowsSession`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsSession {
+    /// Windows 会话 ID
+    pub sid: u32,
+    /// 会话名称（如 `Console:用户`、`RDP-Tcp:用户`）
+    pub name: String,
+}
+
+/// 被控端可切换的 Windows 会话列表与当前进程所在会话（参照 RustDesk `WindowsSessions`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsSessions {
+    pub sessions: Vec<WindowsSession>,
+    pub current_sid: u32,
+}
+
+/// 主控端 -> 被控端：选择要共享的 Windows 会话（参照 RustDesk `Misc.selected_sid`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedSidMsg {
+    pub sid: u32,
+}
+
 /// 单个显示器的信息（多显示器切换使用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayInfo {
@@ -512,6 +534,8 @@ pub struct DisplayInfo {
 /// 认证通过后下发的会话信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
+    /// 被控端可选的 Windows 登录会话（参照 RustDesk `PeerInfo.windows_sessions`，仅多会话时下发）
+    pub windows_sessions: Option<WindowsSessions>,
     pub device_id: String,
     pub hostname: String,
     pub screen_width: u32,

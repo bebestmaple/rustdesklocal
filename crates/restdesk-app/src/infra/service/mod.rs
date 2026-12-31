@@ -64,6 +64,7 @@ pub fn host_config_from_app(
     hc.adaptive_bitrate = cfg.adaptive_bitrate;
     hc.audio_input = cfg.audio_input.clone();
     hc.auto_record_incoming = cfg.auto_record_incoming;
+    hc.share_rdp = cfg.share_rdp;
     hc.recording_dir = recording_dir;
     hc.encryption = cfg.encryption_mode;
     hc.password = cfg.fixed_password.clone();
@@ -88,6 +89,7 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_adaptive_bitrate(cfg.adaptive_bitrate);
     st.set_audio_input(&cfg.audio_input);
     st.set_auto_record_incoming(cfg.auto_record_incoming);
+    st.set_share_rdp(cfg.share_rdp);
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
     st.set_trusted_clients(cfg.trusted_clients.clone());

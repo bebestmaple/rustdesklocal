@@ -58,6 +58,12 @@ pub struct TestBackend {
     virtual_display_error: Arc<Mutex<Option<String>>>,
     /// 测试观测：会话结束调用 `reset_virtual_displays` 的次数
     virtual_display_reset_calls: Arc<AtomicUsize>,
+    /// 测试替身：可共享的 Windows 登录会话列表
+    windows_sessions: Arc<Mutex<Vec<restdesk_protocol::WindowsSession>>>,
+    /// 测试替身：当前 worker 所在 Windows 会话 ID
+    current_windows_sid: Arc<AtomicUsize>,
+    /// 测试观测：主控端请求切换到的 Windows 会话 ID 记录
+    switched_windows_sessions: Arc<Mutex<Vec<u32>>>,
 }
 
 impl TestBackend {
@@ -111,7 +117,29 @@ impl TestBackend {
             virtual_display_calls: Arc::new(Mutex::new(Vec::new())),
             virtual_display_error: Arc::new(Mutex::new(None)),
             virtual_display_reset_calls: Arc::new(AtomicUsize::new(0)),
+            windows_sessions: Arc::new(Mutex::new(Vec::new())),
+            current_windows_sid: Arc::new(AtomicUsize::new(0)),
+            switched_windows_sessions: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// 配置模拟的 Windows 登录会话列表与当前会话（用于 RDP 会话共享测试）。
+    pub fn with_windows_sessions(
+        mut self,
+        sessions: Vec<restdesk_protocol::WindowsSession>,
+        current_sid: u32,
+    ) -> Self {
+        self.windows_sessions = Arc::new(Mutex::new(sessions));
+        self.current_windows_sid = Arc::new(AtomicUsize::new(current_sid as usize));
+        self
+    }
+
+    /// 测试观测：主控端请求切换到的 Windows 会话 ID 列表。
+    pub fn switched_windows_sessions(&self) -> Vec<u32> {
+        self.switched_windows_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 启用模拟虚拟显示器支持并设置初始活动数量（默认 0 块）。
@@ -678,6 +706,25 @@ impl HostBackend for TestBackend {
         self.virtual_display_reset_calls
             .fetch_add(1, Ordering::SeqCst);
         self.virtual_display_count.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn list_windows_sessions(&self) -> Vec<restdesk_protocol::WindowsSession> {
+        self.windows_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn current_windows_session_id(&self) -> u32 {
+        self.current_windows_sid.load(Ordering::SeqCst) as u32
+    }
+
+    fn switch_windows_session(&self, sid: u32) -> Result<(), String> {
+        self.switched_windows_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sid);
         Ok(())
     }
 

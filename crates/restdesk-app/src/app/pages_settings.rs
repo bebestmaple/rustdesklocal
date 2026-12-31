@@ -216,6 +216,13 @@ impl RustDeskLocalApp {
                 ui.add_space(6.0);
                 ui.checkbox(&mut self.settings_auto_record_incoming, "自动录制传入会话");
                 ui.checkbox(&mut self.settings_auto_record_outgoing, "自动录制传出会话");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.settings_share_rdp, "启用 RDP 会话共享");
+                    theme::help_icon(
+                        ui,
+                        "参照 RustDesk：Windows 后台服务模式且本机存在多个登录会话（控制台与远程桌面）时，主控端连接后可选择要共享的会话。",
+                    );
+                });
                 ui.add_space(4.0);
 
                 // 服务模式下传入录像落在可配置的服务目录；用户目录用于传出会话录制

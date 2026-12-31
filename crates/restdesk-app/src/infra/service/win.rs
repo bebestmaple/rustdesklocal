@@ -41,7 +41,8 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+    ProcessIdToSessionId, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE, WTSUserName, WTSWinStationName,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
@@ -925,6 +926,74 @@ pub fn current_session_id() -> Option<u32> {
     } else {
         None
     }
+}
+
+/// 会话用户名字符串查询（`WTSUserName`）。
+fn query_wts_string(session_id: u32, class: windows_sys::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> String {
+    unsafe {
+        let mut buf: *mut u16 = ptr::null_mut();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            class,
+            &mut buf,
+            &mut bytes,
+        ) != 0
+        {
+            if !buf.is_null() {
+                let mut len = (bytes as usize / 2).min(256) as usize;
+                while len > 0 && *buf.add(len - 1) == 0 {
+                    len -= 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(buf, len));
+                WTSFreeMemory(buf as *mut c_void);
+                return s;
+            }
+        }
+        String::new()
+    }
+}
+
+/// 枚举本机可共享的 Windows 登录会话（参照 RustDesk `get_available_sessions`）：
+/// 名称格式为 `窗口站:用户名`（如 `Console:Administrator`、`RDP-Tcp:User`）。
+pub fn list_logon_sessions() -> Vec<restdesk_protocol::WindowsSession> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut info: *mut windows_sys::Win32::System::RemoteDesktop::WTS_SESSION_INFOW =
+            ptr::null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count) == 0 {
+            return out;
+        }
+        for i in 0..count as usize {
+            let session = &*info.add(i);
+            let sid = session.SessionId;
+            if sid == 0 {
+                continue;
+            }
+            let user = query_wts_string(sid, WTSUserName);
+            if user.is_empty() {
+                continue;
+            }
+            let mut station = query_wts_string(sid, WTSWinStationName);
+            if station.is_empty() {
+                let raw = session.pWinStationName;
+                if !raw.is_null() {
+                    let mut len = 0usize;
+                    while *raw.add(len) != 0 && len < 256 {
+                        len += 1;
+                    }
+                    station = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+                }
+            }
+            let name = format!("{station}:{user}");
+            out.push(restdesk_protocol::WindowsSession { sid, name });
+        }
+        WTSFreeMemory(info as *mut c_void);
+    }
+    out.sort_by_key(|s| s.sid);
+    out
 }
 
 /// 启动服务控制分发器的编译期常量（避免在模块外部重复写状态码）。

@@ -152,6 +152,27 @@ fn request_service_sas(token: &str) -> Result<(), String> {
     }
 }
 
+/// 请求 LocalSystem 服务把 worker 切换到指定 Windows 登录会话。
+fn request_service_switch_session(token: &str, sid: u32) -> Result<(), String> {
+    let mut file = win::connect_pipe(SERVICE_WORKER_PIPE)?;
+    write_json_msg(
+        &mut file,
+        &ServiceWorkerRequest::SwitchSession {
+            token: token.to_string(),
+            sid,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let reply: ServiceWorkerReply = read_json_msg(&mut file).map_err(|e| e.to_string())?;
+    if reply.ok {
+        Ok(())
+    } else {
+        Err(reply
+            .error
+            .unwrap_or_else(|| "服务未能切换 Windows 登录会话".to_string()))
+    }
+}
+
 /// 服务模式被控端后端：其余平台能力沿用 [`SystemBackend`]，仅 Ctrl+Alt+Del 交由服务执行。
 struct ServiceBackend {
     token: String,
@@ -268,6 +289,19 @@ impl HostBackend for ServiceBackend {
 
     fn reset_virtual_displays(&self) -> Result<(), String> {
         restdesk_platform::virtual_display::remove_all_virtual_displays().map_err(|e| e.to_string())
+    }
+
+    /// 仅后台服务模式可共享多个 Windows 登录会话（参照 RustDesk `get_available_sessions`）。
+    fn list_windows_sessions(&self) -> Vec<restdesk_protocol::WindowsSession> {
+        win::list_logon_sessions()
+    }
+
+    fn current_windows_session_id(&self) -> u32 {
+        win::current_session_id().unwrap_or(0)
+    }
+
+    fn switch_windows_session(&self, sid: u32) -> Result<(), String> {
+        request_service_switch_session(&self.token, sid)
     }
 }
 

@@ -88,6 +88,9 @@ pub enum ServiceToWorker {
 pub enum ServiceWorkerRequest {
     /// 请求发送 Ctrl+Alt+Del（SendSAS）
     SendSas { token: String },
+    /// 请求服务把被控端 worker 切换到指定 Windows 登录会话
+    /// （参照 RustDesk `ipc::connect_to_user_session` 的 `Data::UserSid`）
+    SwitchSession { token: String, sid: u32 },
 }
 
 /// 服务对 [`ServiceWorkerRequest`] 的回复。

@@ -52,7 +52,8 @@ pub use message::{
     TerminalClosed, TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg,
     TrustGrant, TrustedClient, VerificationMethod, VideoCodecKind, VideoCodecPreference,
     VideoCodecUpdateMsg, VideoFrameData, VirtualDisplayMsg, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, WireMessage, compress_terminal_data, decode_file_chunk, decode_msg,
+    VoiceCallResponseMsg, SelectedSidMsg, WindowsSession, WindowsSessions, WireMessage,
+    compress_terminal_data, decode_file_chunk, decode_msg,
     decode_video_payload, decompress_terminal_data, encode_file_chunk, encode_msg,
     encode_video_payload, generate_switch_uuid, is_valid_switch_uuid, merged_display_info,
 };

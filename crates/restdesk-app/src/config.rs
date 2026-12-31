@@ -182,6 +182,10 @@ pub struct AppConfig {
     /// 传入会话（本机被控）自动录制到被控端本机录像目录（参照 RustDesk 的自动录制传入会话）
     #[serde(default)]
     pub auto_record_incoming: bool,
+    /// 启用 RDP 会话共享（参照 RustDesk `share_rdp`：Windows 后台服务模式下允许多个登录会话，
+    /// 主控端连接后可选择要共享的会话；默认开启）
+    #[serde(default = "default_true")]
+    pub share_rdp: bool,
     /// 本机录像保存目录（对应 RustDesk 本地配置项 `video-save-directory`；为空时使用 `Videos\RustDeskLocal`）
     #[serde(default)]
     pub recording_dir: String,
@@ -284,6 +288,7 @@ impl Default for AppConfig {
             audio_input: String::new(),
             auto_record_outgoing: false,
             auto_record_incoming: false,
+            share_rdp: true,
             recording_dir: String::new(),
             service_recording_dir: String::new(),
             encryption_mode: EncryptionMode::Preferred,

@@ -5160,3 +5160,60 @@ fn 持久远程终端断线后重连恢复同一会话并重放输出() {
     assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
     host.stop();
 }
+
+#[test]
+fn 多_windows_会话下发列表并可按选择切换() {
+    use restdesk_protocol::WindowsSession;
+    let sessions = vec![
+        WindowsSession {
+            sid: 1,
+            name: "Console:Administrator".into(),
+        },
+        WindowsSession {
+            sid: 2,
+            name: "RDP-Tcp:User".into(),
+        },
+    ];
+    // 选择当前会话：继续推流并收到视频帧
+    let backend = TestBackend::new(64, 48).with_windows_sessions(sessions.clone(), 1);
+    let (mut host, state, addr) = start_test_host(&backend, "880092");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880092", "主控端")).unwrap();
+    let ws = session
+        .info()
+        .windows_sessions
+        .as_ref()
+        .expect("多会话时应下发 windows_sessions");
+    assert_eq!(ws.current_sid, 1);
+    assert_eq!(ws.sessions.len(), 2);
+    session.send_selected_sid(1).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| matches!(
+            ev,
+            ClientEvent::Frame(_)
+        ))
+        .is_some(),
+        "选择当前会话后应继续收到画面"
+    );
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+
+    // 选择其它会话：请求服务切换并结束当前连接
+    let backend = TestBackend::new(64, 48).with_windows_sessions(sessions, 1);
+    let (mut host, state, addr) = start_test_host(&backend, "880093");
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880093", "主控端")).unwrap();
+    session.send_selected_sid(2).unwrap();
+    assert!(
+        wait_for(&session, Duration::from_secs(3), |ev| matches!(
+            ev,
+            ClientEvent::Disconnected(_)
+        ))
+        .is_some(),
+        "切换会话后应断开当前连接"
+    );
+    assert_eq!(backend.switched_windows_sessions(), vec![2]);
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
