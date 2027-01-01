@@ -217,13 +217,16 @@ impl RustDeskLocalApp {
                             action = Some(TabBarAction::Close(tab.id));
                         }
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("+").size(17.0).color(colors::TEXT))
+                    if !self.conn_mode.is_incoming_only()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+").size(17.0).color(colors::TEXT),
+                                )
                                 .frame(false),
-                        )
-                        .on_hover_text("新建连接")
-                        .clicked()
+                            )
+                            .on_hover_text("新建连接")
+                            .clicked()
                     {
                         action = Some(TabBarAction::NewConnection);
                     }

@@ -11,6 +11,7 @@
 
 mod app;
 mod config;
+mod hard_config;
 mod infra;
 mod selftest;
 mod session;
@@ -277,8 +278,18 @@ fn main() -> ExitCode {
         }
         Cli::SelfTest { out_dir } => run_selftest_cli(&out_dir),
         Cli::ExportDiagnostics { out } => run_diagnostics_cli(&out),
-        Cli::Service => ExitCode::from(infra::service::daemon::run_service_dispatcher() as u8),
+        Cli::Service => {
+            if hard_config::connection_mode().is_outgoing_only() {
+                log::info!("仅主控模式：后台服务不拉起被控端 worker，保持空转等待停止");
+            }
+            ExitCode::from(infra::service::daemon::run_service_dispatcher() as u8)
+        }
         Cli::ServiceWorker { token } => {
+            if hard_config::connection_mode().is_outgoing_only() {
+                // 仅主控模式不接受其他设备连接：即使被旧版服务拉起 worker 也直接退出
+                log::info!("仅主控模式：忽略后台服务 worker 启动请求");
+                return ExitCode::SUCCESS;
+            }
             ExitCode::from(infra::service::worker::run_worker(token) as u8)
         }
         Cli::InstallService { from_config } => run_install_service_cli(from_config.as_deref()),
@@ -317,6 +328,10 @@ fn run_diagnostics_cli(out: &Path) -> ExitCode {
 
 /// 命令行安装/更新后台服务（由桌面端通过 UAC 提权调用）。
 fn run_install_service_cli(from_config: Option<&Path>) -> ExitCode {
+    if hard_config::connection_mode().is_outgoing_only() {
+        eprintln!("仅主控模式不接受远程连接，不能安装后台服务");
+        return ExitCode::FAILURE;
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -442,8 +457,13 @@ fn run_gui() -> ExitCode {
         config::log_dir().join("restdesk.log"),
         log::LevelFilter::Info,
     );
-    // 已安装后台服务且共享配置存在时，桌面端与服务 worker 共用同一份配置
-    let service_installed = infra::service::is_installed();
+    // 已安装后台服务且共享配置存在时，桌面端与服务 worker 共用同一份配置；
+    // 仅主控模式不使用后台服务（即使历史上安装过也按本地模式运行且不启动被控端）。
+    let outgoing_only = hard_config::connection_mode().is_outgoing_only();
+    if outgoing_only {
+        log::warn!("仅主控模式（conn-type=outgoing）：本机不接受远程连接，不启动被控端");
+    }
+    let service_installed = infra::service::is_installed() && !outgoing_only;
     let (cfg_path, cfg_scope) = config::resolve_config_target(service_installed);
     let cfg = config::AppConfig::load_or_init_scoped(&cfg_path, &seed, cfg_scope);
     log::info!(

@@ -44,12 +44,10 @@ use restdesk_protocol::message::{
     FilePullRequest, FileResult, InputEvent, MouseButton, MultiClipboardsMsg, PermissionInfoMsg,
     PermissionKind, Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMsg, QualityMsg,
     RemoteClipboardFiles, RemoteFileEntry, SelectedSidMsg, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg,
-    SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalError, TerminalResponseMsg,
-    TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, WindowsSessions, WireMessage, decode_file_chunk, decode_msg,
-    encode_file_chunk,
-    encode_msg, encode_video_payload,
+    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalError,
+    TerminalResponseMsg, TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, WindowsSessions, WireMessage, decode_file_chunk,
+    decode_msg, encode_file_chunk, encode_msg, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -750,25 +748,21 @@ pub fn handle_connection(
     )));
     // 参照 RustDesk `handle_windows_specific_session`：RDP 会话共享开启且存在多个登录会话时，
     // 在认证结果中下发会话列表并等待主控端选择（仅主屏幕会话，不含文件传输/终端/端口转发/摄像头）。
-    let windows_sessions = if !view_camera
-        && !file_transfer
-        && !terminal
-        && !port_forward
-        && state.share_rdp()
-    {
-        let sessions = backend.list_windows_sessions();
-        let current_sid = backend.current_windows_session_id();
-        if sessions.len() > 1 && sessions.iter().any(|s| s.sid == current_sid) {
-            Some(WindowsSessions {
-                sessions,
-                current_sid,
-            })
+    let windows_sessions =
+        if !view_camera && !file_transfer && !terminal && !port_forward && state.share_rdp() {
+            let sessions = backend.list_windows_sessions();
+            let current_sid = backend.current_windows_session_id();
+            if sessions.len() > 1 && sessions.iter().any(|s| s.sid == current_sid) {
+                Some(WindowsSessions {
+                    sessions,
+                    current_sid,
+                })
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let windows_sessions_wait = windows_sessions.clone();
     let info = SessionInfo {
         windows_sessions,
@@ -908,7 +902,10 @@ pub fn handle_connection(
                         log::info!("主控端选择当前 Windows 会话 {}", msg.sid);
                         break;
                     }
-                    log::info!("主控端请求切换到 Windows 会话 {}，通知服务重启 worker", msg.sid);
+                    log::info!(
+                        "主控端请求切换到 Windows 会话 {}，通知服务重启 worker",
+                        msg.sid
+                    );
                     if let Err(e) = backend.switch_windows_session(msg.sid) {
                         log::warn!("切换到 Windows 会话 {} 失败: {e}", msg.sid);
                         continue;

@@ -24,6 +24,7 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **Windows 后台服务（锁屏/登录/UAC 安全桌面控制）**：参照 RustDesk 的常驻服务架构，可在设置页安装后台服务（需管理员授权）。服务以 LocalSystem 在会话 0 运行，负责拉起并看护当前活动控制台会话内的 SYSTEM worker，worker 负责屏幕采集、键鼠注入、文件接收与局域网发现；因此被控端锁屏、登录界面与 UAC 安全桌面均可采集与操作。桌面端通过本地命名管道与 worker 通信，配置与一次性事件统一为快照；安装后桌面端自动切换到服务模式，卸载后自动切回本地模式。
 - **远程系统动作**：会话工具条「操作」菜单支持发送 `Ctrl+Alt+Del`（由后台服务调用 `SendSAS`）、锁定远端与重启远端（需二次确认）；动作受被控端「键鼠控制」权限约束并回传执行结果。
 - **阻止被控端本机用户输入（参照 RustDesk `BlockInput`）**：被控端同时授予「键鼠控制」与「阻止用户输入」权限时，主控端工具条显示「阻止用户输入 / 解除阻止用户输入」按钮（默认快捷键 `Ctrl+Alt+Shift+I`），经 `SessionOptionMsg.block_input` 调用 Win32 `BlockInput` 临时阻止被控端本机键鼠输入，并以 `BackNotification.BlockInputState` 回执成功或失败原因；只读模式下仅允许解除。被控端收回相关权限、会话结束或清理会话时自动恢复本机输入，避免把被控端锁死。
+- **仅被控 / 仅主控定制模式（参照 RustDesk `hard_config` / `conn-type`）**：在程序同目录放置 `hard_config.toml`（或用环境变量 `RESTDESKLOCAL_HARD_CONFIG` 指定路径），写入 `conn-type = "incoming"` 可制作**仅被控版本**（只接受其他设备连接，隐藏并拦截所有主动连接入口，仅保留「切换控制端」的已验证一次性反向回连）；写入 `conn-type = "outgoing"` 可制作**仅主控版本**（不启动被控端与后台服务 worker、不监听控制端口、不接受后台服务安装，发现服务只被动接收其他设备公告而不再公告自身或回复查询，界面隐藏设备码/密码与本机被控信息）；未配置或其它取值按默认双向模式运行。硬配置不提供界面修改入口，也不随用户配置保存。
 - **无控制台窗口**：release 版本采用 Windows GUI 子系统（PE subsystem=2），启动不弹控制台；debug 版本保留控制台便于诊断。
 
 ### 远程会话
@@ -209,6 +210,7 @@ RustDeskLocal --help / -h                  打印帮助
 | 内容 | 路径 |
 | --- | --- |
 | 配置文件 | `%APPDATA%\restdesk-local\config.json`（目录名沿用旧版以兼容已有配置） |
+| 定制版本硬配置（可选） | 程序可执行文件同目录的 `hard_config.toml`（或环境变量 `RESTDESKLOCAL_HARD_CONFIG` 指定路径；`conn-type = "incoming"` 仅被控 / `"outgoing"` 仅主控，默认双向；不随用户配置保存） |
 | 配置密钥文件 | `%APPDATA%\restdesk-local\config.key`（与配置文件同名同目录，需与配置一并保护与备份） |
 | 日志文件 | `%APPDATA%\restdesk-local\logs\restdesk.log`（单文件上限 2 MiB，最多保留 2 份历史备份） |
 | 后台服务共享配置 | `%ProgramData%\RustDeskLocal\config.json`（安装服务后使用，敏感字段由同目录 `config.key` 加密保存） |
@@ -283,7 +285,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 92 + 传输 25 + 平台 106（+6 ignored）+ 被控端 92 + 主控端 99（16 单测 + 83 集成，另 +1 ignored）+ 录制 10 + 更新验签 10 + 桌面端 129 = 563 项通过；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；远程终端单元/集成测试见上；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
+# 全量单元/集成测试（协议 92 + 传输 26 + 平台 106（+6 ignored）+ 被控端 92 + 主控端 98（16 单测 + 82 集成，另 +1 ignored）+ 录制 10 + 更新验签 10 + 桌面端 131 = 565 项通过；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；远程终端单元/集成测试见上；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
 cargo test --workspace
 
 # 构建发布版

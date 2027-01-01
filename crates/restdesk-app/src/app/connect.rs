@@ -254,8 +254,23 @@ impl RustDeskLocalApp {
         }
     }
 
+    /// 检查是否允许主动发起传出连接（仅被控模式禁止，切换控制端反向回连除外）。
+    pub(super) fn ensure_can_connect_outgoing(&mut self) -> bool {
+        if self.conn_mode.is_incoming_only() {
+            self.push_toast("仅被控模式：不允许主动连接其他设备", true);
+            false
+        } else {
+            true
+        }
+    }
+
     /// 提交连接对话框：解析地址并在后台线程连接（避免阻塞界面）。
     pub(super) fn submit_connect(&mut self, dialog: &mut ConnectDialog) {
+        if self.conn_mode.is_incoming_only() {
+            dialog.busy = false;
+            dialog.error = Some("仅被控模式：不允许主动连接其他设备".to_string());
+            return;
+        }
         let addr_text = dialog.addr.trim();
         if addr_text.is_empty() {
             dialog.error = Some("请输入被控端地址（例如 192.168.1.20:21118）".to_string());
@@ -431,6 +446,9 @@ impl RustDeskLocalApp {
 
     /// 为某台设备打开连接对话框。
     pub(super) fn open_connect_dialog(&mut self, title: String, addr: String) {
+        if !self.ensure_can_connect_outgoing() {
+            return;
+        }
         // 参照 RustDesk peer option：打开对话框时预填该地址上次保存的 RDP 设置
         let rdp = self.cfg.rdp_settings(&addr);
         self.connect_dialog = Some(ConnectDialog {

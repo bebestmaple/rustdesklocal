@@ -500,17 +500,20 @@ impl SessionInfo {
             display_index: self.display_index,
             displays: self.displays.iter().map(DisplayInfo::to_wire).collect(),
             conn_type: self.conn_type.into(),
-            windows_sessions: self.windows_sessions.as_ref().map(|ws| WindowsSessionsWire {
-                sessions: ws
-                    .sessions
-                    .iter()
-                    .map(|s| WindowsSessionWire {
-                        sid: s.sid,
-                        name: s.name.clone(),
-                    })
-                    .collect(),
-                current_sid: ws.current_sid,
-            }),
+            windows_sessions: self
+                .windows_sessions
+                .as_ref()
+                .map(|ws| WindowsSessionsWire {
+                    sessions: ws
+                        .sessions
+                        .iter()
+                        .map(|s| WindowsSessionWire {
+                            sid: s.sid,
+                            name: s.name.clone(),
+                        })
+                        .collect(),
+                    current_sid: ws.current_sid,
+                }),
         }
     }
 
@@ -529,18 +532,16 @@ impl SessionInfo {
                 .map(DisplayInfo::from_wire)
                 .collect(),
             conn_type: enum_from_i32(wire.conn_type, "conn_type")?,
-            windows_sessions: wire.windows_sessions.map(|ws| {
-                crate::WindowsSessions {
-                    sessions: ws
-                        .sessions
-                        .into_iter()
-                        .map(|s| crate::WindowsSession {
-                            sid: s.sid,
-                            name: s.name,
-                        })
-                        .collect(),
-                    current_sid: ws.current_sid,
-                }
+            windows_sessions: wire.windows_sessions.map(|ws| crate::WindowsSessions {
+                sessions: ws
+                    .sessions
+                    .into_iter()
+                    .map(|s| crate::WindowsSession {
+                        sid: s.sid,
+                        name: s.name,
+                    })
+                    .collect(),
+                current_sid: ws.current_sid,
             }),
         })
     }

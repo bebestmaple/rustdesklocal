@@ -252,6 +252,8 @@ pub struct DiscoveryConfig {
     pub enable_broadcast: bool,
     /// 额外的单播目标地址（测试或跨网段手工指定时使用）
     pub extra_targets: Vec<SocketAddr>,
+    /// 是否对外发送自身公告/回复查询（仅主控模式设为 `false`，只被动接收其他设备公告）
+    pub announce: bool,
 }
 
 impl DiscoveryConfig {
@@ -271,6 +273,7 @@ impl DiscoveryConfig {
             timeout: DEVICE_TIMEOUT,
             enable_broadcast: true,
             extra_targets: Vec::new(),
+            announce: true,
         }
     }
 
@@ -482,8 +485,8 @@ fn run_loop(
             }
         }
 
-        // 2. 到时间则广播自身公告
-        let due = last_announce.is_none_or(|t| t.elapsed() >= cfg.interval);
+        // 2. 到时间则广播自身公告（仅主控模式下不对外公告，只被动发现其他设备）
+        let due = cfg.announce && last_announce.is_none_or(|t| t.elapsed() >= cfg.interval);
         if due {
             let packet =
                 cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
@@ -549,6 +552,10 @@ fn handle_incoming(
             }
         }
         DiscoveryPacket::Query => {
+            // 仅主控模式不回复查询，避免向局域网暴露自己可被连接
+            if !cfg.announce {
+                return;
+            }
             // 收到查询后立即单播回复自己的公告，主控端刷新更快
             let reply =
                 cfg.build_announce(busy.load(Ordering::Relaxed), paused.load(Ordering::Relaxed));
@@ -927,6 +934,60 @@ mod tests {
         // 幂等停止
         a.stop();
         let _ = port_b;
+    }
+
+    /// 仅主控模式（announce=false）：能被动发现其他设备，但不发公告也不回复查询。
+    #[test]
+    fn 仅主控模式发现服务不对外公告也不回复查询() {
+        let mut cfg_p = DiscoveryConfig::new("666666666", "PASSIVE", 21118);
+        cfg_p.discovery_port = 0;
+        cfg_p.enable_broadcast = false;
+        cfg_p.interval = Duration::from_millis(30);
+        cfg_p.timeout = Duration::from_secs(2);
+        cfg_p.announce = false;
+        let p = start_discovery(cfg_p).unwrap();
+        let addr_p = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p.local_addr().port());
+
+        let mut cfg_a = DiscoveryConfig::new("777777777", "ACTIVE", 21118);
+        cfg_a.discovery_port = 0;
+        cfg_a.enable_broadcast = false;
+        cfg_a.interval = Duration::from_millis(40);
+        cfg_a.timeout = Duration::from_secs(2);
+        cfg_a.extra_targets = vec![addr_p];
+        let a = start_discovery(cfg_a).unwrap();
+
+        // 被动模式仍能收到并记录其他设备的公告
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && p.book().get("777777777").is_none() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            p.book().get("777777777").is_some(),
+            "被动模式应能发现主动设备"
+        );
+
+        // 被动模式不公告自身，所以主动设备不应发现它
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            a.book().get("666666666").is_none(),
+            "仅主控模式不应向局域网公告自己"
+        );
+
+        // 收到查询也不应回复公告
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let query = encode_packet(&DiscoveryPacket::Query);
+        probe.send_to(&query, addr_p).unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(
+            probe.recv_from(&mut buf).is_err(),
+            "仅主控模式不应回复发现查询"
+        );
+
+        drop(p);
+        drop(a);
     }
 
     #[test]

@@ -39,12 +39,11 @@ use restdesk_protocol::message::{
     InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal,
     OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardChannel,
     PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal,
-    SessionInfo, SessionOptionMsg, SelectedSidMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg,
-    TerminalActionMsg, TerminalData, TerminalResponseMsg, TestDelayMsg, TrustGrant, VideoCodecKind,
-    VideoCodecPreference, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
-    VoiceCallResponseMsg, compress_terminal_data, decode_file_chunk, decode_msg,
-    decode_video_payload, decompress_terminal_data, encode_file_chunk, encode_msg,
+    SelectedSidMsg, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg, TerminalActionMsg, TerminalData, TerminalResponseMsg, TestDelayMsg,
+    TrustGrant, VideoCodecKind, VideoCodecPreference, VideoCodecUpdateMsg, VirtualDisplayMsg,
+    VoiceCallRequestMsg, VoiceCallResponseMsg, compress_terminal_data, decode_file_chunk,
+    decode_msg, decode_video_payload, decompress_terminal_data, encode_file_chunk, encode_msg,
     is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};

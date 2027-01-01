@@ -41,8 +41,8 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
-    WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE, WTSUserName, WTSWinStationName,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName, WTSWinStationName,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
@@ -929,7 +929,10 @@ pub fn current_session_id() -> Option<u32> {
 }
 
 /// 会话用户名字符串查询（`WTSUserName`）。
-fn query_wts_string(session_id: u32, class: windows_sys::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> String {
+fn query_wts_string(
+    session_id: u32,
+    class: windows_sys::Win32::System::RemoteDesktop::WTS_INFO_CLASS,
+) -> String {
     unsafe {
         let mut buf: *mut u16 = ptr::null_mut();
         let mut bytes = 0u32;

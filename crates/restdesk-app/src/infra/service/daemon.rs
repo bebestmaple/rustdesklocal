@@ -134,6 +134,16 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
 
 /// 后台服务主循环：看护活动会话 worker，并处理 SAS 管道请求。
 fn run_daemon_loop(stop: Arc<AtomicBool>) -> Result<(), String> {
+    // 仅主控模式（hard_config.toml conn-type=outgoing）：服务不拉起任何 worker，
+    // 避免历史已安装的后台服务继续在锁屏/登录界面接受远程连接。
+    if crate::hard_config::connection_mode().is_outgoing_only() {
+        log::info!("仅主控模式：后台服务不启动被控端 worker");
+        while !stop.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(500));
+        }
+        log::info!("后台服务已停止");
+        return Ok(());
+    }
     let exe = fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| format!("解析服务程序路径失败: {e}"))?;
     let shared: Shared = Arc::new(Mutex::new(SharedState::default()));

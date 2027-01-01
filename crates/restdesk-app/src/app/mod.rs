@@ -17,6 +17,7 @@ use restdesk_transport::discovery::{
 };
 
 use crate::config::AppConfig;
+use crate::hard_config::ConnectionMode;
 use crate::infra::secret::SecretScope;
 use crate::infra::service::{self, ChatEntryView, HostSnapshot, ServiceHostClient, ServiceState};
 use crate::infra::system_integration::{self, Tray, TrayCommand};
@@ -182,6 +183,8 @@ struct Toast {
 /// RustDeskLocal 主应用。
 pub struct RustDeskLocalApp {
     cfg: AppConfig,
+    /// 定制版本连接方向限制（来自可执行文件同目录的 hard_config.toml）
+    conn_mode: ConnectionMode,
     cfg_path: PathBuf,
     /// 当前配置文件的加密作用域（本地模式为用户作用域，服务模式为本机作用域）
     cfg_scope: SecretScope,
@@ -343,8 +346,15 @@ impl RustDeskLocalApp {
             }
         };
         let service_state = service::query_state();
-        let service_mode = cfg_scope == SecretScope::Machine;
+        let conn_mode = crate::hard_config::connection_mode();
+        let service_mode = cfg_scope == SecretScope::Machine && !conn_mode.is_outgoing_only();
+        let initial_tab = if conn_mode.is_outgoing_only() {
+            Tab::Devices
+        } else {
+            Tab::Local
+        };
         let mut app = Self {
+            conn_mode,
             settings_port: cfg.control_port.to_string(),
             settings_fps: cfg.fps,
             settings_quality: cfg.quality,
@@ -415,7 +425,7 @@ impl RustDeskLocalApp {
             last_host_poll: Instant::now() - Duration::from_secs(1),
             discovery: None,
             book: Arc::new(DeviceBook::new()),
-            tab: Tab::Local,
+            tab: initial_tab,
             sessions: Vec::new(),
             active_session: None,
             next_session_id: 1,
@@ -432,7 +442,14 @@ impl RustDeskLocalApp {
         if service_mode {
             log::info!("后台服务模式：通过本地控制管道接入被控端 worker");
         } else {
-            app.start_host();
+            if app.conn_mode.is_outgoing_only() {
+                // 仅主控模式不监听控制端口、不接受其他设备连接
+                log::info!("仅主控模式：已跳过本机被控端启动");
+                app.host = None;
+                app.host_error = None;
+            } else {
+                app.start_host();
+            }
             if app.cfg.discovery_enabled {
                 app.start_discovery();
             } else {

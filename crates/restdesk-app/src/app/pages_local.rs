@@ -30,13 +30,21 @@ impl RustDeskLocalApp {
                 ui.separator();
                 ui.add_space(10.0);
 
-                for (tab, icon, label) in [
-                    (Tab::Local, "", "本机"),
-                    (Tab::Devices, "", "局域网设备"),
-                    (Tab::Favorites, "★", "收藏"),
-                    (Tab::Recent, "", "最近连接"),
-                    (Tab::Settings, "", "设置"),
-                ] {
+                let nav_items: Vec<(Tab, &str, &str)> = match self.conn_mode {
+                    // 仅被控模式：隐藏所有主动连接入口，只保留本机与设置
+                    ConnectionMode::IncomingOnly => {
+                        vec![(Tab::Local, "", "本机"), (Tab::Settings, "", "设置")]
+                    }
+                    // 默认与仅主控模式：保留全部导航（仅主控模式的“本机”页只显示模式提示）
+                    _ => vec![
+                        (Tab::Local, "", "本机"),
+                        (Tab::Devices, "", "局域网设备"),
+                        (Tab::Favorites, "★", "收藏"),
+                        (Tab::Recent, "", "最近连接"),
+                        (Tab::Settings, "", "设置"),
+                    ],
+                };
+                for (tab, icon, label) in nav_items {
                     let selected = self.tab == tab;
                     let base = if icon.is_empty() {
                         label.to_string()
@@ -82,19 +90,27 @@ impl RustDeskLocalApp {
                         .active_session
                         .and_then(|id| self.sessions.iter().find(|t| t.id == id))
                         .map(|t| &t.view);
-                    let (text, color) = match (self.host_snapshot.running, active_view) {
-                        (true, Some(s)) => (format!("正在控制 {}", s.host_name()), colors::SUCCESS),
-                        (true, None) => ("本机可被控".to_string(), colors::SUCCESS),
-                        (false, _) => ("被控端未启动".to_string(), colors::DANGER),
+                    let (text, color) = if self.conn_mode.is_outgoing_only() {
+                        ("仅主控模式".to_string(), colors::WARN)
+                    } else {
+                        match (self.host_snapshot.running, active_view) {
+                            (true, Some(s)) => {
+                                (format!("正在控制 {}", s.host_name()), colors::SUCCESS)
+                            }
+                            (true, None) => ("本机可被控".to_string(), colors::SUCCESS),
+                            (false, _) => ("被控端未启动".to_string(), colors::DANGER),
+                        }
                     };
                     ui.label(RichText::new(format!("● {text}")).color(color).size(12.5));
-                    ui.label(
-                        theme::muted(format!(
-                            "设备码 {}",
-                            theme::format_device_code(&self.cfg.device_id)
-                        ))
-                        .size(11.5),
-                    );
+                    if !self.conn_mode.is_outgoing_only() {
+                        ui.label(
+                            theme::muted(format!(
+                                "设备码 {}",
+                                theme::format_device_code(&self.cfg.device_id)
+                            ))
+                            .size(11.5),
+                        );
+                    }
                     ui.separator();
                     ui.label(
                         theme::muted(format!("版本 {}", env!("CARGO_PKG_VERSION"))).size(11.5),
@@ -127,6 +143,49 @@ impl RustDeskLocalApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("本机");
             ui.add_space(4.0);
+
+            match self.conn_mode {
+                ConnectionMode::OutgoingOnly => {
+                    // 参照 RustDesk outgoing-only：不展示设备码、密码与本机被控信息
+                    Frame::NONE
+                        .fill(Color32::from_rgb(30, 41, 59))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("仅主控模式")
+                                    .strong()
+                                    .size(16.0)
+                                    .color(colors::TEXT),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(theme::muted(
+                                "此版本只能连接其他设备，其他设备无法连接本机；本机不启动被控服务，也不对外公告。",
+                            ));
+                        });
+                    return;
+                }
+                ConnectionMode::IncomingOnly => {
+                    Frame::NONE
+                        .fill(Color32::from_rgb(30, 41, 59))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("仅被控模式")
+                                    .strong()
+                                    .color(colors::TEXT),
+                            );
+                            ui.label(theme::muted(
+                                "此版本只接受其他设备连接本机，不能主动连接其他设备。",
+                            ));
+                        });
+                    ui.add_space(12.0);
+                }
+                ConnectionMode::Normal => {}
+            }
 
             if let Some(err) = &self.host_snapshot.error {
                 error_banner(ui, err);

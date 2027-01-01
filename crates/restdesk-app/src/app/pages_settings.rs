@@ -617,6 +617,7 @@ impl RustDeskLocalApp {
             });
 
             ui.add_space(14.0);
+            if self.conn_mode != ConnectionMode::OutgoingOnly {
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -721,6 +722,15 @@ impl RustDeskLocalApp {
                         }
                     });
             });
+            } else {
+                theme::card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("仅主控模式").strong().size(15.0));
+                    ui.label(theme::muted(
+                        "此版本不接受其他设备连接本机，已禁用后台服务与入站防火墙放行设置。",
+                    ));
+                });
+            }
         });
     }
 }

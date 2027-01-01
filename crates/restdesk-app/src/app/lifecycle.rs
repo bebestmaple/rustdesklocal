@@ -41,12 +41,17 @@ impl RustDeskLocalApp {
             control_port,
         );
         dc.discovery_port = self.cfg.discovery_port;
+        // 仅主控模式只被动接收其他设备公告，不向局域网公告自身、也不回复查询
+        dc.announce = !self.conn_mode.is_outgoing_only();
         match start_discovery(dc) {
             Ok(handle) => {
                 let addr = handle.local_addr();
                 self.book = handle.book();
                 self.discovery = Some(handle);
                 log::info!("局域网发现服务已启动（UDP {addr}）");
+                if self.conn_mode.is_outgoing_only() {
+                    log::info!("仅主控模式：发现服务以被动模式运行，不对外公告本机");
+                }
             }
             Err(e) => {
                 log::error!("局域网发现服务启动失败: {e}");
