@@ -37,7 +37,8 @@ mod util;
 use tabs::SessionTab;
 use util::error_banner;
 pub use util::{
-    firewall_commands, format_ago, parse_rule_text, parse_target, validate_target_not_self,
+    firewall_commands, format_ago, normalize_unlock_pin, parse_id_whitelist_text, parse_rule_text,
+    parse_target, validate_target_not_self,
 };
 
 /// 自动更新后台线程发回的结果。
@@ -301,6 +302,8 @@ pub struct RustDeskLocalApp {
     settings_fixed_pwd: String,
     /// 设置页：是否启用双重认证（2FA）
     settings_totp_enabled: bool,
+    /// 设置页：是否启用受信任设备（对应 RustDesk `enable-trusted-devices`）
+    settings_enable_trusted_devices: bool,
     /// 设置页：双重认证 Base32 密钥
     settings_totp_secret: String,
     /// 设置页：一次性密码长度（6/8/10）
@@ -314,6 +317,8 @@ pub struct RustDeskLocalApp {
     /// 设置页：IP 白名单/黑名单文本（每行一条）
     settings_ip_whitelist: String,
     settings_ip_blacklist: String,
+    /// 设置页：ID 白名单文本（每行一条，支持通配符）
+    settings_id_whitelist: String,
     settings_encryption: EncryptionMode,
     settings_privacy_lock: bool,
     settings_keyboard_mode: KeyboardMode,
@@ -326,6 +331,16 @@ pub struct RustDeskLocalApp {
     settings_autostart: bool,
     /// 当前系统里实际生效的开机自启状态
     autostart_current: bool,
+    /// 设置页：是否已通过 PIN 码解锁（仅本次运行有效）
+    settings_unlocked: bool,
+    /// 设置页锁定状态：PIN 码输入与错误
+    settings_unlock_pin_input: String,
+    settings_unlock_pin_error: Option<String>,
+    /// 设置/清除解锁 PIN 的对话框
+    pin_dialog_open: bool,
+    pin_dialog_input: String,
+    pin_dialog_confirm: String,
+    pin_dialog_error: Option<String>,
     settings_message: Option<(String, bool)>,
     /// 设置页：诊断包导出结果（文案，是否失败）
     diagnostics_message: Option<(String, bool)>,
@@ -397,6 +412,7 @@ impl RustDeskLocalApp {
             settings_quality: cfg.quality,
             settings_fixed_pwd: cfg.fixed_password.clone(),
             settings_totp_enabled: !cfg.totp_secret.is_empty(),
+            settings_enable_trusted_devices: cfg.enable_trusted_devices,
             settings_totp_secret: cfg.totp_secret.clone(),
             settings_one_time_len: cfg.one_time_password_len,
             settings_verification: cfg.verification_method,
@@ -404,6 +420,7 @@ impl RustDeskLocalApp {
             settings_permissions: cfg.host_permissions,
             settings_ip_whitelist: cfg.ip_whitelist.join("\n"),
             settings_ip_blacklist: cfg.ip_blacklist.join("\n"),
+            settings_id_whitelist: cfg.id_whitelist.join("\n"),
             settings_encryption: cfg.encryption_mode,
             settings_privacy_lock: cfg.privacy_lock_input,
             settings_keyboard_mode: cfg.keyboard_mode,
@@ -432,6 +449,13 @@ impl RustDeskLocalApp {
             settings_start_minimized: cfg.start_minimized,
             settings_autostart: autostart_current,
             autostart_current,
+            settings_unlocked: false,
+            settings_unlock_pin_input: String::new(),
+            settings_unlock_pin_error: None,
+            pin_dialog_open: false,
+            pin_dialog_input: String::new(),
+            pin_dialog_confirm: String::new(),
+            pin_dialog_error: None,
             settings_message: None,
             diagnostics_message: None,
             tray,

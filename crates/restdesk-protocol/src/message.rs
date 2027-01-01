@@ -396,6 +396,10 @@ pub enum AuthFail {
     Internal,
     /// 来源 IP 被黑名单拦截或不在白名单内
     NotAllowed,
+    /// 主控端设备码不在被控端 ID 白名单内
+    IdNotAllowed,
+    /// 登录失败次数过多，被被控端暂时限流
+    TooManyAttempts,
     /// 被控端操作者拒绝了本次连接
     ApprovalDenied,
     /// 等待被控端操作者点击接受超时
@@ -434,6 +438,8 @@ impl AuthFail {
             Self::EncryptionMismatch => "传输加密要求不一致：一方要求强制加密，另一方已关闭加密",
             Self::Internal => "被控端内部错误（例如无法采集屏幕）",
             Self::NotAllowed => "本机 IP 不在被控端允许范围内（被黑名单拦截或不在白名单中）",
+            Self::IdNotAllowed => "本机设备码不在被控端 ID 白名单内",
+            Self::TooManyAttempts => "登录失败次数过多，请稍后重试",
             Self::ApprovalDenied => "被控端拒绝了本次连接请求",
             Self::ApprovalTimeout => "等待被控端点击接受超时",
             Self::TotpRequired => "被控端已启用双重认证，请输入动态验证码",

@@ -169,13 +169,16 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "only_allow_conn_window_open": cfg.only_allow_conn_window_open,
         "fixed_password_configured": !cfg.fixed_password.is_empty(),
         "two_factor_enabled": !cfg.totp_secret.is_empty(),
+        "unlock_pin_configured": !cfg.unlock_pin.is_empty(),
         "audio_input_selected": !cfg.audio_input.trim().is_empty(),
         "recording_directory_configured": !cfg.recording_dir.trim().is_empty(),
         "service_recording_directory_configured": !cfg.service_recording_dir.trim().is_empty(),
         "trusted_client_count": cfg.trusted_clients.len(),
+        "trusted_devices_enabled": cfg.enable_trusted_devices,
         "trust_token_count": cfg.trust_tokens.len(),
         "ip_whitelist_count": cfg.ip_whitelist.len(),
         "ip_blacklist_count": cfg.ip_blacklist.len(),
+        "id_whitelist_count": cfg.id_whitelist.len(),
         "favorites_count": cfg.favorites.len(),
         "recent_count": cfg.recent.len(),
         "auto_update_check": cfg.auto_update_check,
@@ -557,7 +560,9 @@ mod tests {
         cfg.device_id = "987654321".to_string();
         cfg.fixed_password = "p@ssw0rd".to_string();
         cfg.totp_secret = "SECRET".to_string();
+        cfg.unlock_pin = "246810".to_string();
         cfg.ip_whitelist.push("192.168.1.0/24".to_string());
+        cfg.id_whitelist.push("222333444".to_string());
         cfg.favorites.push("10.0.0.9:21118".to_string());
         cfg.audio_input = "麦克风阵列".to_string();
         cfg.recording_dir = r"C:\Users\tester\Videos".to_string();
@@ -591,10 +596,12 @@ mod tests {
         for secret in [
             "p@ssw0rd",
             "SECRET",
+            "246810",
             "987654321",
             "TEST-HOST-999",
             "10.0.0.8",
             "192.168.1.0/24",
+            "222333444",
             "10.0.0.9:21118",
             "麦克风阵列",
             r"C:\Users\tester\Videos",
@@ -608,6 +615,8 @@ mod tests {
         assert!(text.contains("fixed_password_configured"));
         assert!(text.contains("\"fixed_password_configured\": true"));
         assert!(text.contains("\"ip_whitelist_count\": 1"));
+        assert!(text.contains("\"id_whitelist_count\": 1"));
+        assert!(text.contains("\"unlock_pin_configured\": true"));
         assert!(text.contains("C:\\Users\\[用户]\\x"));
         let _ = fs::remove_dir_all(&dir);
     }

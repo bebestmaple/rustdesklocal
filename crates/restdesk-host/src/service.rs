@@ -21,7 +21,8 @@ use restdesk_platform::{
 use restdesk_protocol::auth::{constant_time_eq, sha256_hex, verify_hmac};
 use restdesk_protocol::{
     ApprovalMode, AuthFail, ChatMsg, DisplayInfo, EncryptionMode, PermissionKind, Permissions,
-    SystemActionKind, TrustedClient, VerificationMethod, is_ip_allowed,
+    SystemActionKind, TrustedClient, VerificationMethod, id_whitelist_allows, is_ip_allowed,
+    normalize_id_whitelist,
 };
 
 use crate::session::handle_connection;
@@ -38,6 +39,13 @@ pub const MAX_AUTH_FAILURES: u32 = 5;
 pub const AUTH_LOCK_DURATION: Duration = Duration::from_secs(60);
 /// 超过该时间没有新的失败，失败计数自动清零。
 pub const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(120);
+
+/// ID 白名单拒绝尝试的统计衰减时长（参照 RustDesk `ID_WHITELIST_FAILURE_DECAY_MINUTES = 10`）。
+pub const ID_WHITELIST_FAILURE_DECAY: Duration = Duration::from_secs(10 * 60);
+/// 同一分钟内被 ID 白名单拒绝超过该次数后暂缓处理（参照 RustDesk `> 6`）。
+pub const MAX_ID_WHITELIST_FAILURES_PER_MINUTE: u32 = 6;
+/// 衰减窗口内被 ID 白名单拒绝超过该次数后按次数过多拒绝（参照 RustDesk `> 30`）。
+pub const MAX_ID_WHITELIST_FAILURES_TOTAL: u32 = 30;
 
 /// 默认自动断开不活跃会话的超时分钟数（参照 RustDesk `auto-disconnect-timeout` 缺省 10）。
 pub const DEFAULT_AUTO_DISCONNECT_TIMEOUT_MINUTES: u64 = 10;
@@ -446,6 +454,8 @@ pub struct HostConfig {
     pub ip_whitelist: Vec<String>,
     /// IP 黑名单（优先于白名单）
     pub ip_blacklist: Vec<String>,
+    /// ID 白名单（空表示不限制；支持 `*` / `?` 通配符，对应 RustDesk `id-whitelist`）
+    pub id_whitelist: Vec<String>,
     /// 接收主控端发送文件的保存目录（默认 `下载/RustDeskLocal`）
     pub receive_dir: PathBuf,
     /// 传输加密设置（默认优先加密）
@@ -454,6 +464,8 @@ pub struct HostConfig {
     pub totp_secret: String,
     /// 已记住的受信任设备列表（保存令牌摘要，不含明文令牌）
     pub trusted_clients: Vec<TrustedClient>,
+    /// 是否启用受信任设备（参照 RustDesk `enable-trusted-devices`，默认开启）
+    pub enable_trusted_devices: bool,
     /// 被控端长期 Ed25519 身份私钥种子（十六进制，32 字节）；为空时本次启动随机生成
     pub identity_secret_hex: String,
 }
@@ -488,10 +500,12 @@ impl HostConfig {
             permissions: Permissions::all(),
             ip_whitelist: Vec::new(),
             ip_blacklist: Vec::new(),
+            id_whitelist: Vec::new(),
             receive_dir: default_receive_dir(),
             encryption: EncryptionMode::Preferred,
             totp_secret: String::new(),
             trusted_clients: Vec::new(),
+            enable_trusted_devices: true,
             identity_secret_hex: String::new(),
         }
     }
@@ -556,6 +570,109 @@ impl AuthGuard {
 
     /// 认证成功：清除该 IP 的失败记录。
     pub fn record_success(&self, ip: IpAddr) {
+        self.lock().remove(&ip);
+    }
+
+    /// 当前跟踪的 IP 数量。
+    pub fn tracked_ips(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// ID 白名单拒绝限速器：照搬 RustDesk 的独立失败桶。
+///
+/// - 只有 ID 白名单非空时才启用；
+/// - 在匹配白名单之前先检查限流（避免枚举设备码绕过）；
+/// - 同一地址 1 分钟内被拒绝超过 6 次后暂缓，10 分钟窗口内累计超过 30 次后拒绝；
+/// - 只有在完整认证通过后才清除该地址的失败记录（设备码由客户端自报，不能因一次匹配就重置）。
+#[derive(Debug)]
+pub struct IdWhitelistGuard {
+    inner: Mutex<HashMap<IpAddr, IdWhitelistFailState>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IdWhitelistFailState {
+    /// 当前一分钟窗口的起点
+    minute_start: Instant,
+    /// 当前一分钟窗口内的失败次数
+    minute_count: u32,
+    /// 衰减窗口内的累计失败次数
+    total: u32,
+    /// 最近一次失败时间（用于 10 分钟衰减）
+    last_fail: Instant,
+}
+
+impl Default for IdWhitelistGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdWhitelistGuard {
+    /// 创建空的 ID 白名单限速器。
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, IdWhitelistFailState>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn decay(&self, map: &mut HashMap<IpAddr, IdWhitelistFailState>, ip: IpAddr, now: Instant) {
+        if map.get(&ip).is_some_and(|s| {
+            now.saturating_duration_since(s.last_fail) >= ID_WHITELIST_FAILURE_DECAY
+        }) {
+            map.remove(&ip);
+        }
+    }
+
+    /// 在匹配前检查该地址是否已被限流（对应 RustDesk `check_failure`）。
+    pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), AuthFail> {
+        let mut map = self.lock();
+        self.decay(&mut map, ip, now);
+        let Some(s) = map.get(&ip) else {
+            return Ok(());
+        };
+        if s.total > MAX_ID_WHITELIST_FAILURES_TOTAL {
+            return Err(AuthFail::TooManyAttempts);
+        }
+        if now.saturating_duration_since(s.minute_start) < Duration::from_secs(60)
+            && s.minute_count > MAX_ID_WHITELIST_FAILURES_PER_MINUTE
+        {
+            return Err(AuthFail::TooManyAttempts);
+        }
+        Ok(())
+    }
+
+    /// 记录一次被 ID 白名单拒绝的尝试（对应 RustDesk `update_failure`）。
+    pub fn record_failure(&self, ip: IpAddr, now: Instant) {
+        let mut map = self.lock();
+        self.decay(&mut map, ip, now);
+        // 防止表无限增长：条目过多时清理已过衰减窗口的记录
+        if map.len() > 512 {
+            map.retain(|_, s| {
+                now.saturating_duration_since(s.last_fail) < ID_WHITELIST_FAILURE_DECAY
+            });
+        }
+        let entry = map.entry(ip).or_insert(IdWhitelistFailState {
+            minute_start: now,
+            minute_count: 0,
+            total: 0,
+            last_fail: now,
+        });
+        if now.saturating_duration_since(entry.minute_start) >= Duration::from_secs(60) {
+            entry.minute_start = now;
+            entry.minute_count = 0;
+        }
+        entry.minute_count = entry.minute_count.saturating_add(1);
+        entry.total = entry.total.saturating_add(1);
+        entry.last_fail = now;
+    }
+
+    /// 完整认证通过后清除该地址的失败记录。
+    pub fn clear(&self, ip: IpAddr) {
         self.lock().remove(&ip);
     }
 
@@ -836,6 +953,10 @@ pub struct HostState {
     /// IP 白名单 / 黑名单
     ip_whitelist: RwLock<Vec<String>>,
     ip_blacklist: RwLock<Vec<String>>,
+    /// ID 白名单（空表示不限制；支持通配符）
+    id_whitelist: RwLock<Vec<String>>,
+    /// ID 白名单失败限速（独立于密码失败桶）
+    id_whitelist_guard: IdWhitelistGuard,
     paused: AtomicBool,
     fps: AtomicU8,
     quality: AtomicU8,
@@ -874,6 +995,8 @@ pub struct HostState {
     totp_secret: RwLock<String>,
     /// 受信任设备列表（用于通过双重认证后的免验证码连接）
     trusted_clients: RwLock<Vec<TrustedClient>>,
+    /// 是否启用受信任设备（关闭后忽略已有令牌且不再颁发新令牌）
+    enable_trusted_devices: AtomicBool,
     /// 本次会话中新授予的受信任设备（供桌面端持久化）
     pending_trusted_clients: Mutex<Vec<TrustedClient>>,
     /// 当前会话的本机 -> 主控端聊天发送端（会话建立后注册，结束时清空）
@@ -915,6 +1038,8 @@ impl HostState {
             default_permissions: RwLock::new(Permissions::all()),
             ip_whitelist: RwLock::new(Vec::new()),
             ip_blacklist: RwLock::new(Vec::new()),
+            id_whitelist: RwLock::new(Vec::new()),
+            id_whitelist_guard: IdWhitelistGuard::new(),
             paused: AtomicBool::new(false),
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
@@ -942,6 +1067,7 @@ impl HostState {
             encryption: RwLock::new(EncryptionMode::Preferred),
             totp_secret: RwLock::new(String::new()),
             trusted_clients: RwLock::new(Vec::new()),
+            enable_trusted_devices: AtomicBool::new(true),
             pending_trusted_clients: Mutex::new(Vec::new()),
             chat_tx: Mutex::new(None),
             chat_log: Mutex::new(VecDeque::new()),
@@ -1095,8 +1221,36 @@ impl HostState {
             .clone()
     }
 
-    /// 更新受信任设备列表（对后续新连接生效）。
+    /// 更新是否启用受信任设备；关闭时按 RustDesk 行为立即清空已有受信任设备记录。
+    pub fn set_enable_trusted_devices(&self, enabled: bool) {
+        self.enable_trusted_devices
+            .store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.trusted_clients
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.pending_trusted_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    /// 当前是否启用受信任设备。
+    pub fn enable_trusted_devices(&self) -> bool {
+        self.enable_trusted_devices.load(Ordering::Relaxed)
+    }
+
+    /// 更新受信任设备列表（对后续新连接生效；禁用受信任设备时忽略并清空）。
     pub fn set_trusted_clients(&self, list: Vec<TrustedClient>) {
+        if !self.enable_trusted_devices() {
+            self.trusted_clients
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            return;
+        }
         let now = current_unix_secs();
         let mut valid: Vec<TrustedClient> = list
             .into_iter()
@@ -1132,7 +1286,7 @@ impl HostState {
 
     /// 校验主控端提交的受信任设备令牌是否有效（常量时间比较令牌摘要）。
     pub fn is_trusted_client(&self, device_id: &str, token: &str, now_secs: u64) -> bool {
-        if device_id.is_empty() || token.is_empty() {
+        if !self.enable_trusted_devices() || device_id.is_empty() || token.is_empty() {
             return false;
         }
         let digest = sha256_hex(token);
@@ -1145,9 +1299,12 @@ impl HostState {
             .any(|c| c.device_id == device_id && constant_time_eq(&c.token_hash, &digest))
     }
 
-    /// 记录新授予的受信任设备（同设备旧记录会被替换）。
+    /// 记录新授予的受信任设备（同设备旧记录会被替换；禁用时不记录）。
     pub fn add_trusted_client(&self, client: TrustedClient) {
-        if client.device_id.is_empty() || client.token_hash.is_empty() {
+        if !self.enable_trusted_devices()
+            || client.device_id.is_empty()
+            || client.token_hash.is_empty()
+        {
             return;
         }
         {
@@ -1308,6 +1465,48 @@ impl HostState {
         let white = self.ip_whitelist.read().unwrap_or_else(|e| e.into_inner());
         let black = self.ip_blacklist.read().unwrap_or_else(|e| e.into_inner());
         is_ip_allowed(ip, &white, &black)
+    }
+
+    /// 设置 ID 白名单（去除首尾空白并丢弃空项；空列表表示不限制）。
+    pub fn set_id_whitelist(&self, entries: Vec<String>) {
+        *self.id_whitelist.write().unwrap_or_else(|e| e.into_inner()) =
+            normalize_id_whitelist(&entries);
+    }
+
+    /// 读取当前 ID 白名单。
+    pub fn id_whitelist(&self) -> Vec<String> {
+        self.id_whitelist
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 校验客户端设备码是否通过 ID 白名单（空名单直接放行）。
+    ///
+    /// 参照 RustDesk：先检查该地址是否已被文档中记录的失败次数限流，再匹配白名单；
+    /// 不匹配时记录一次失败并返回 [`AuthFail::IdNotAllowed`]。
+    pub fn verify_id_whitelist(
+        &self,
+        client_id: &str,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Result<(), AuthFail> {
+        let whitelist = self.id_whitelist.read().unwrap_or_else(|e| e.into_inner());
+        if whitelist.is_empty() {
+            return Ok(());
+        }
+        self.id_whitelist_guard.check(ip, now)?;
+        if id_whitelist_allows(&whitelist, client_id) {
+            return Ok(());
+        }
+        drop(whitelist);
+        self.id_whitelist_guard.record_failure(ip, now);
+        Err(AuthFail::IdNotAllowed)
+    }
+
+    /// 完整认证通过后清除该地址在 ID 白名单桶中的失败记录。
+    pub fn clear_id_whitelist_failures(&self, ip: IpAddr) {
+        self.id_whitelist_guard.clear(ip);
     }
 
     /// 校验客户端提交的挑战响应，返回命中的密码类型及用于会话密钥派生的实际口令。
@@ -1795,6 +1994,7 @@ impl HostService {
         state.set_recording_dir(&config.recording_dir);
         state.set_encryption(config.encryption);
         state.set_totp_secret(&config.totp_secret);
+        state.set_enable_trusted_devices(config.enable_trusted_devices);
         state.set_trusted_clients(config.trusted_clients.clone());
         // 一次性密码按配置长度生成；永久密码来自兼容字段 `password`
         state.set_one_time_password_len(config.one_time_password_len);
@@ -1803,6 +2003,7 @@ impl HostService {
         state.set_approval_mode(config.approval_mode);
         state.set_default_permissions(config.permissions);
         state.set_ip_rules(config.ip_whitelist.clone(), config.ip_blacklist.clone());
+        state.set_id_whitelist(config.id_whitelist.clone());
         state.set_identity_secret(&config.identity_secret_hex);
         state.set_listening(true);
 
@@ -2047,6 +2248,134 @@ mod tests {
             "过期条目应被清理，剩余 {}",
             guard.tracked_ips()
         );
+    }
+
+    #[test]
+    fn id白名单空列表放行且支持通配符和裸设备码() {
+        let state = HostState::new("123456789", "PC", 21118, "", 15, 70, PathBuf::from("."));
+        let t0 = Instant::now();
+        let peer = ip(50);
+        // 空名单不限制，空设备码也放行
+        assert!(state.verify_id_whitelist("", peer, t0).is_ok());
+        assert!(state.verify_id_whitelist("987654321", peer, t0).is_ok());
+
+        state.set_id_whitelist(vec![
+            " 123456789 ".into(),
+            "abc*".into(),
+            "192.168.?".into(),
+            "".into(),
+            "   ".into(),
+        ]);
+        assert_eq!(state.id_whitelist(), vec!["123456789", "abc*", "192.168.?"]);
+        assert!(state.verify_id_whitelist("123456789", peer, t0).is_ok());
+        assert!(
+            state
+                .verify_id_whitelist("123456789@example.com:21116", peer, t0)
+                .is_ok()
+        );
+        assert!(state.verify_id_whitelist("ABCDEF", peer, t0).is_ok());
+        assert!(state.verify_id_whitelist("192.168.5", peer, t0).is_ok());
+        assert_eq!(
+            state.verify_id_whitelist("987654321", peer, t0),
+            Err(AuthFail::IdNotAllowed)
+        );
+        // 清空后重新放行
+        state.set_id_whitelist(Vec::new());
+        assert!(state.verify_id_whitelist("987654321", peer, t0).is_ok());
+    }
+
+    #[test]
+    fn id白名单拒绝次数触发独立限流且认证成功或衰减后清除() {
+        let guard = IdWhitelistGuard::new();
+        let t0 = Instant::now();
+        let attacker = ip(51);
+        // 同一分钟前 7 次拒绝正常返回拒绝原因
+        for _ in 0..MAX_ID_WHITELIST_FAILURES_PER_MINUTE + 1 {
+            assert!(guard.check(attacker, t0).is_ok());
+            guard.record_failure(attacker, t0);
+        }
+        // 第 8 次尝试在匹配前被限流
+        assert_eq!(guard.check(attacker, t0), Err(AuthFail::TooManyAttempts));
+        // 其他地址不受影响
+        assert!(guard.check(ip(52), t0).is_ok());
+        // 过一分钟进入新窗口后可继续（累计次数仍未超过 30）
+        let later = t0 + Duration::from_secs(61);
+        assert!(guard.check(attacker, later).is_ok());
+        guard.record_failure(attacker, later);
+        // 累计超过 30 次后拒绝：先累计 4 个完整分钟窗口（28 次）
+        guard.clear(attacker);
+        let mut t = later;
+        for _ in 0..4 {
+            for _ in 0..(MAX_ID_WHITELIST_FAILURES_PER_MINUTE + 1) {
+                assert!(guard.check(attacker, t).is_ok());
+                guard.record_failure(attacker, t);
+            }
+            t += Duration::from_secs(61);
+        }
+        // 第 5 个分钟窗口再失败 3 次，累计 31 次；下一次检查即按“次数过多”限流
+        for _ in 0..3 {
+            assert!(guard.check(attacker, t).is_ok());
+            guard.record_failure(attacker, t);
+        }
+        assert_eq!(guard.check(attacker, t), Err(AuthFail::TooManyAttempts));
+        // 10 分钟无新失败后衰减清零
+        let decayed = t + ID_WHITELIST_FAILURE_DECAY;
+        assert!(guard.check(attacker, decayed).is_ok());
+    }
+
+    #[test]
+    fn id白名单认证成功后清除失败计数() {
+        let state = HostState::new("123456789", "PC", 21118, "", 15, 70, PathBuf::from("."));
+        state.set_id_whitelist(vec!["123456789".into()]);
+        let t0 = Instant::now();
+        let attacker = ip(53);
+        for _ in 0..MAX_ID_WHITELIST_FAILURES_PER_MINUTE + 1 {
+            assert_eq!(
+                state.verify_id_whitelist("987654321", attacker, t0),
+                Err(AuthFail::IdNotAllowed)
+            );
+        }
+        assert_eq!(
+            state.verify_id_whitelist("987654321", attacker, t0),
+            Err(AuthFail::TooManyAttempts)
+        );
+        state.clear_id_whitelist_failures(attacker);
+        assert_eq!(
+            state.verify_id_whitelist("987654321", attacker, t0),
+            Err(AuthFail::IdNotAllowed)
+        );
+    }
+
+    #[test]
+    fn 关闭受信任设备后已有令牌失效且不再记录新设备() {
+        let state = HostState::new("123456789", "PC", 21118, "", 15, 70, PathBuf::from("."));
+        let now = current_unix_secs();
+        let token = "trusted-token";
+        let record = TrustedClient {
+            device_id: "111222333".into(),
+            name: "主控端".into(),
+            token_hash: sha256_hex(token),
+            expires_at: now + 3600,
+        };
+        assert!(state.enable_trusted_devices());
+        state.add_trusted_client(record.clone());
+        assert!(state.is_trusted_client("111222333", token, now));
+
+        // 关闭后立即清空已有记录且忽略令牌
+        state.set_enable_trusted_devices(false);
+        assert!(!state.enable_trusted_devices());
+        assert!(state.trusted_clients().is_empty());
+        assert!(!state.is_trusted_client("111222333", token, now));
+        state.add_trusted_client(record.clone());
+        assert!(state.trusted_clients().is_empty());
+        state.set_trusted_clients(vec![record.clone()]);
+        assert!(state.trusted_clients().is_empty());
+
+        // 重新开启后不会恢复旧令牌，需要重新验证并记住设备
+        state.set_enable_trusted_devices(true);
+        assert!(!state.is_trusted_client("111222333", token, now));
+        state.add_trusted_client(record.clone());
+        assert!(state.is_trusted_client("111222333", token, now));
     }
 
     #[test]

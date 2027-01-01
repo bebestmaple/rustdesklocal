@@ -2215,6 +2215,61 @@ fn ip黑名单拒绝连接且不进入密码校验() {
 }
 
 #[test]
+fn id白名单拒绝未授权设备码并支持通配符() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880013");
+    // 空名单：默认不携带设备码的客户端仍可连接
+    let mut anonymous = ClientSession::connect(ConnectOptions::new(addr, "880013", "匿名主控端"))
+        .expect("空 ID 白名单应放行");
+    anonymous.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "匿名会话关闭后应释放占位"
+    );
+
+    state.set_id_whitelist(vec!["123456789".to_string()]);
+    let mut blocked = ConnectOptions::new(addr, "880013", "被拒主控端");
+    blocked.client_device_id = "987654321".to_string();
+    let err = match ClientSession::connect(blocked) {
+        Ok(_) => panic!("未在白名单内的设备码应被拒绝"),
+        Err(e) => e,
+    };
+    assert_eq!(err, ConnectError::Auth(AuthFail::IdNotAllowed));
+    assert!(err.zh_message().contains("ID 白名单"));
+
+    // 支持 `*` / `?` 通配符与 `@服务器` 场景下的裸设备码匹配
+    state.set_id_whitelist(vec!["987654*".to_string()]);
+    let mut allowed = ConnectOptions::new(addr, "880013", "白名单主控端");
+    allowed.client_device_id = "987654321".to_string();
+    let mut session = ClientSession::connect(allowed).expect("通配符匹配的设备码应放行");
+    assert!(wait_until(Duration::from_secs(3), || state.is_busy()));
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn id白名单对切换控制端免密回连同样生效() {
+    use restdesk_protocol::generate_switch_uuid;
+
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880014");
+    let uuid = generate_switch_uuid();
+    state
+        .register_switch_expect("222222222", &uuid)
+        .expect("登记切换期待应成功");
+    state.set_id_whitelist(vec!["999999999".to_string()]);
+    let mut options = ConnectOptions::new(addr, "", "切换回连主控端");
+    options.client_device_id = "222222222".to_string();
+    options.switch_uuid = uuid;
+    let err = match ClientSession::connect(options) {
+        Ok(_) => panic!("免密切换回连不能绕过 ID 白名单"),
+        Err(e) => e,
+    };
+    assert_eq!(err, ConnectError::Auth(AuthFail::IdNotAllowed));
+    host.stop();
+}
+
+#[test]
 fn 永久密码模式仅接受永久密码() {
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880012");
@@ -2699,6 +2754,72 @@ fn 双重认证需要并校验动态验证码() {
     ok.totp_code = code;
     let mut session = ClientSession::connect(ok).expect("携带正确验证码应连接成功");
     session.close();
+    host.stop();
+}
+
+#[test]
+fn 关闭受信任设备后令牌失效且不再颁发新令牌() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880015");
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    state.set_totp_secret(secret);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = restdesk_protocol::totp::totp_code(secret, now).unwrap();
+
+    // 先正常记住设备并取得令牌
+    let mut first = ConnectOptions::new(addr, "880015", "主控端");
+    first.totp_code = code.clone();
+    first.client_device_id = "111222333".to_string();
+    first.remember_device = true;
+    let mut session = ClientSession::connect(first).expect("验证码正确应连接成功");
+    let grant = session.trust_grant().cloned().expect("应颁发令牌");
+    let host_device_id = session.info().device_id.clone();
+    session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "首次会话关闭后应释放占位"
+    );
+    assert_eq!(state.trusted_clients().len(), 1);
+
+    // 参照 RustDesk `enable-trusted-devices`：关闭后旧令牌不再跳过 2FA
+    state.set_enable_trusted_devices(false);
+    assert!(state.trusted_clients().is_empty());
+    let mut with_old_token = ConnectOptions::new(addr, "880015", "主控端");
+    with_old_token.client_device_id = "111222333".to_string();
+    with_old_token
+        .trust_tokens
+        .insert(host_device_id.clone(), grant.clone());
+    assert!(matches!(
+        ClientSession::connect(with_old_token),
+        Err(ConnectError::Auth(AuthFail::TotpRequired))
+    ));
+
+    // 关闭状态下即使通过验证码并勾选记住设备，也不会颁发新令牌
+    let mut disabled_remember = ConnectOptions::new(addr, "880015", "主控端");
+    disabled_remember.totp_code = code.clone();
+    disabled_remember.client_device_id = "111222333".to_string();
+    disabled_remember.remember_device = true;
+    let mut session = ClientSession::connect(disabled_remember).expect("验证码正确应连接成功");
+    assert!(session.trust_grant().is_none());
+    session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || !state.is_busy()),
+        "关闭状态下会话关闭后应释放占位"
+    );
+    assert!(state.trusted_clients().is_empty());
+
+    // 重新开启后旧令牌仍无效，必须重新记住设备
+    state.set_enable_trusted_devices(true);
+    let mut still_old = ConnectOptions::new(addr, "880015", "主控端");
+    still_old.client_device_id = "111222333".to_string();
+    still_old.trust_tokens.insert(host_device_id, grant);
+    assert!(matches!(
+        ClientSession::connect(still_old),
+        Err(ConnectError::Auth(AuthFail::TotpRequired))
+    ));
     host.stop();
 }
 

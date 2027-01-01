@@ -81,6 +81,8 @@ pub fn host_config_from_app(
     hc.permissions = cfg.host_permissions;
     hc.ip_whitelist = cfg.ip_whitelist.clone();
     hc.ip_blacklist = cfg.ip_blacklist.clone();
+    hc.id_whitelist = cfg.id_whitelist.clone();
+    hc.enable_trusted_devices = cfg.enable_trusted_devices;
     hc.receive_dir = receive_dir;
     hc
 }
@@ -111,6 +113,8 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_approval_mode(cfg.approval_mode);
     st.set_default_permissions(cfg.host_permissions);
     st.set_ip_rules(cfg.ip_whitelist.clone(), cfg.ip_blacklist.clone());
+    st.set_id_whitelist(cfg.id_whitelist.clone());
+    st.set_enable_trusted_devices(cfg.enable_trusted_devices);
 }
 
 /// 把运行中的被控端状态写入快照。
@@ -253,6 +257,8 @@ mod tests {
         cfg.auto_disconnect = true;
         cfg.auto_disconnect_timeout_minutes = 25;
         cfg.only_allow_conn_window_open = true;
+        cfg.id_whitelist = vec!["111222333".into(), "987654*".into()];
+        cfg.enable_trusted_devices = false;
         let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"), PathBuf::from("REC"));
         assert!(!hc_off.dxgi_capture);
         assert!(!hc_off.adaptive_bitrate);
@@ -262,6 +268,8 @@ mod tests {
         assert!(hc_off.auto_disconnect);
         assert_eq!(hc_off.auto_disconnect_timeout_minutes, 25);
         assert!(hc_off.only_allow_conn_window_open);
+        assert_eq!(hc_off.id_whitelist, vec!["111222333", "987654*"]);
+        assert!(!hc_off.enable_trusted_devices);
         assert_eq!(hc_off.recording_dir, PathBuf::from("REC"));
 
         // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
@@ -277,6 +285,8 @@ mod tests {
         assert!(svc.state().auto_disconnect());
         assert_eq!(svc.state().auto_disconnect_timeout_minutes(), 25);
         assert!(svc.state().only_allow_conn_window_open());
+        assert_eq!(svc.state().id_whitelist(), vec!["111222333", "987654*"]);
+        assert!(!svc.state().enable_trusted_devices());
         assert_eq!(svc.state().recording_dir(), PathBuf::from("REC"));
         cfg.dxgi_capture = true;
         cfg.adaptive_bitrate = true;
@@ -286,6 +296,8 @@ mod tests {
         cfg.auto_disconnect = false;
         cfg.auto_disconnect_timeout_minutes = 0;
         cfg.only_allow_conn_window_open = false;
+        cfg.id_whitelist.clear();
+        cfg.enable_trusted_devices = true;
         apply_live_settings(&svc.state(), &cfg);
         assert!(svc.state().dxgi_capture());
         assert!(svc.state().adaptive_bitrate());
@@ -296,6 +308,8 @@ mod tests {
         // 参照 RustDesk：超时为 0 时回退默认 10 分钟
         assert_eq!(svc.state().auto_disconnect_timeout_minutes(), 10);
         assert!(!svc.state().only_allow_conn_window_open());
+        assert!(svc.state().id_whitelist().is_empty());
+        assert!(svc.state().enable_trusted_devices());
     }
 
     #[test]

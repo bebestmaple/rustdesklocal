@@ -531,6 +531,13 @@ impl RustDeskLocalApp {
                 return;
             }
         };
+        let id_whitelist = match parse_id_whitelist_text(&self.settings_id_whitelist) {
+            Ok(v) => v,
+            Err(e) => {
+                self.settings_message = Some((format!("ID 白名单规则无效：{e}"), true));
+                return;
+            }
+        };
         let totp_secret = if self.settings_totp_enabled {
             let s = self.settings_totp_secret.trim().to_uppercase();
             if restdesk_protocol::totp::base32_decode(&s)
@@ -546,12 +553,20 @@ impl RustDeskLocalApp {
         };
         new_cfg.fixed_password = fixed;
         new_cfg.totp_secret = totp_secret;
+        new_cfg.enable_trusted_devices = self.settings_enable_trusted_devices;
+        // 参照 RustDesk：关闭受信任设备会撤销已有信任并使其失效，重新开启后需重新验证并记住设备
+        if self.cfg.enable_trusted_devices && !self.settings_enable_trusted_devices {
+            new_cfg.trusted_clients.clear();
+            new_cfg.trust_tokens.clear();
+            new_cfg.trust_tokens_protected.clear();
+        }
         new_cfg.one_time_password_len = self.settings_one_time_len;
         new_cfg.verification_method = self.settings_verification;
         new_cfg.approval_mode = self.settings_approval;
         new_cfg.host_permissions = self.settings_permissions;
         new_cfg.ip_whitelist = white;
         new_cfg.ip_blacklist = black;
+        new_cfg.id_whitelist = id_whitelist;
         new_cfg.fps = self.settings_fps.clamp(1, 60);
         new_cfg.quality = self.settings_quality.clamp(10, 95);
         new_cfg.dxgi_capture = self.settings_dxgi_capture;

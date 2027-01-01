@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod device;
 pub mod filename;
 pub mod frame;
+pub mod id_whitelist;
 pub mod key;
 pub mod message;
 pub mod netaddr;
@@ -33,6 +34,7 @@ pub use frame::{
     DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, FRAME_HEADER_LEN, FrameDecoder, FrameKind,
     MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, decode_frame, encode_frame,
 };
+pub use id_whitelist::{id_whitelist_allows, normalize_id_whitelist, wildcard_match};
 pub use key::KeyCode;
 pub use message::{
     ALL_DISPLAYS_INDEX, ApprovalMode, AudioControlMsg, AudioFormatMsg, AuthFail, AuthRequest,

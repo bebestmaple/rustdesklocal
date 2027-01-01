@@ -106,6 +106,8 @@ wire_enum!(AuthFail {
     TunnelNotAllowed => 18,
     InvalidPortForwardTarget => 19,
     HandshakeFailed => 16,
+    IdNotAllowed => 20,
+    TooManyAttempts => 21,
 });
 wire_enum!(ClipboardFormat {
     Text => 0,

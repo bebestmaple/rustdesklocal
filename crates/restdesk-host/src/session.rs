@@ -357,6 +357,14 @@ pub fn handle_connection(
     } else {
         false
     };
+    // ---- 3.1 ID 白名单（参照 RustDesk `check_id_whitelist`） ----
+    // 白名单为空时不限制；切换控制端免密回连同样必须通过，不能绕过白名单。
+    // 在密码/2FA/审批之前检查，且独立记录失败次数，避免通过枚举设备码绕过限制。
+    if let Err(fail) = state.verify_id_whitelist(&controller_device_id, ip, Instant::now()) {
+        log::warn!("来自 {peer} 的主控端设备码未通过 ID 白名单校验: {fail:?}");
+        reject(&mut conn, fail);
+        return;
+    }
     let auth_guard = state.auth_guard();
     let mut trust_grant: Option<restdesk_protocol::TrustGrant> = None;
     if !switch_verified {
@@ -410,7 +418,10 @@ pub fn handle_connection(
                     return;
                 }
                 // 通过双重认证且主控端请求记住设备时，签发 30 天有效的受信任设备令牌
-                if req.remember_device && !controller_device_id.is_empty() {
+                if req.remember_device
+                    && !controller_device_id.is_empty()
+                    && state.enable_trusted_devices()
+                {
                     let token = random_hex(32);
                     let expires_at = now_secs + 30 * 24 * 3600;
                     let record = restdesk_protocol::TrustedClient {
@@ -481,6 +492,7 @@ pub fn handle_connection(
         }
     }
     auth_guard.record_success(ip);
+    state.clear_id_whitelist_failures(ip);
 
     // ---- 4. 占位控制会话（同时只允许一个普通/控制会话；隧道会话可附加） ----
     let session_guard = if tunnel_request && state.is_busy() {

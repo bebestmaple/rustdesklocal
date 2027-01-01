@@ -161,6 +161,8 @@ pub struct AppConfig {
     pub ip_whitelist: Vec<String>,
     /// 被控端 IP 黑名单（优先于白名单）
     pub ip_blacklist: Vec<String>,
+    /// 被控端 ID 白名单（空表示不限制；支持 `*` / `?` 通配符，对照 RustDesk `id-whitelist`）
+    pub id_whitelist: Vec<String>,
     /// 默认推流帧率上限（1..=60）
     pub fps: u8,
     /// 默认 JPEG 质量（10..=95）
@@ -234,6 +236,15 @@ pub struct AppConfig {
     /// 加密保护后的双重认证密钥（仅用于落盘）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub totp_secret_protected: String,
+    /// 解锁设置页的 PIN 码（内存明文，不直接落盘；留空表示不启用）
+    #[serde(skip)]
+    pub unlock_pin: String,
+    /// 加密保护后的解锁 PIN 码（仅用于落盘）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unlock_pin_protected: String,
+    /// 是否启用受信任设备（关闭后已有令牌失效且不再签发新令牌，参照 RustDesk `enable-trusted-devices`）
+    #[serde(default = "default_true")]
+    pub enable_trusted_devices: bool,
     /// 本机作为被控端时已记住的受信任设备（仅保存令牌摘要）
     #[serde(default)]
     pub trusted_clients: Vec<TrustedClient>,
@@ -296,6 +307,7 @@ impl Default for AppConfig {
             host_permissions: Permissions::all(),
             ip_whitelist: Vec::new(),
             ip_blacklist: Vec::new(),
+            id_whitelist: Vec::new(),
             fps: 15,
             quality: 70,
             dxgi_capture: true,
@@ -321,6 +333,9 @@ impl Default for AppConfig {
             keep_awake_incoming: true,
             totp_secret: String::new(),
             totp_secret_protected: String::new(),
+            unlock_pin: String::new(),
+            unlock_pin_protected: String::new(),
+            enable_trusted_devices: true,
             trusted_clients: Vec::new(),
             trust_tokens: HashMap::new(),
             trust_tokens_protected: String::new(),
@@ -463,6 +478,23 @@ impl AppConfig {
                         }
                         cfg.totp_secret_protected.clear();
                     }
+                    if !cfg.unlock_pin_protected.is_empty() {
+                        if is_protected(&cfg.unlock_pin_protected) {
+                            match unprotect_secret(&cfg.unlock_pin_protected, &key_path) {
+                                Some(s) => cfg.unlock_pin = s,
+                                None => {
+                                    log::warn!(
+                                        "配置文件中的解锁 PIN 无法解密（密钥文件缺失、损坏或配置来自其他设备），已清除"
+                                    );
+                                    cfg.unlock_pin.clear();
+                                }
+                            }
+                        } else {
+                            log::warn!("配置文件中的解锁 PIN 保护格式非法，已清除");
+                            cfg.unlock_pin.clear();
+                        }
+                        cfg.unlock_pin_protected.clear();
+                    }
                     if !cfg.trust_tokens_protected.is_empty() {
                         if is_protected(&cfg.trust_tokens_protected) {
                             match unprotect_secret(&cfg.trust_tokens_protected, &key_path) {
@@ -554,6 +586,11 @@ impl AppConfig {
             String::new()
         } else {
             protect_secret(&self.totp_secret, &key_path)?
+        };
+        disk.unlock_pin_protected = if self.unlock_pin.is_empty() {
+            String::new()
+        } else {
+            protect_secret(&self.unlock_pin, &key_path)?
         };
         disk.trust_tokens_protected = if self.trust_tokens.is_empty() {
             String::new()
@@ -681,6 +718,30 @@ impl AppConfig {
             .collect();
         if normalized_black != self.ip_blacklist {
             self.ip_blacklist = normalized_black;
+            changed = true;
+        }
+        // ID 白名单：去除空白项并裁剪首尾空白，非法控制字符条目直接丢弃
+        let normalized_ids: Vec<String> =
+            restdesk_protocol::normalize_id_whitelist(&self.id_whitelist)
+                .into_iter()
+                .filter(|entry| {
+                    !entry
+                        .chars()
+                        .any(|c| c <= '\u{1f}' || ('\u{7f}'..='\u{9f}').contains(&c))
+                })
+                .collect();
+        if normalized_ids != self.id_whitelist {
+            self.id_whitelist = normalized_ids;
+            changed = true;
+        }
+        // 解锁 PIN：修剪首尾空白；非空时至少 4 个字符、最多 64 个字符，否则清除
+        let pin = self.unlock_pin.trim().to_string();
+        if pin != self.unlock_pin || (!pin.is_empty() && !(4..=64).contains(&pin.chars().count())) {
+            self.unlock_pin = if (4..=64).contains(&pin.chars().count()) {
+                pin
+            } else {
+                String::new()
+            };
             changed = true;
         }
         // 被控端长期签名身份：首次启动生成 32 字节随机种子并加密落盘，之后保持不变以支持主控端身份固定
@@ -1031,6 +1092,7 @@ mod tests {
         let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fixed_password":"","fps":15,"quality":70}"#;
         let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
         assert!(cfg.discovery_enabled);
+        assert!(cfg.enable_trusted_devices);
 
         let path = temp_path("discovery-toggle");
         let mut off = cfg.clone();
@@ -1058,15 +1120,20 @@ mod tests {
             .set(restdesk_protocol::PermissionKind::Clipboard, false);
         cfg.ip_whitelist = vec!["192.168.1.0/24".into()];
         cfg.ip_blacklist = vec!["192.168.1.99".into()];
+        cfg.id_whitelist = vec!["123456789".into(), "987654*".into()];
         cfg.audio_input = " 麦克风 (测试设备) ".into();
         cfg.auto_record_outgoing = true;
+        cfg.enable_trusted_devices = false;
+        cfg.unlock_pin = "246810".into();
         cfg.auto_record_incoming = true;
         cfg.recording_dir = r"D:\Recordings\RustDeskLocal".into();
         cfg.save(&path).unwrap();
         // 落盘文件不得出现明文永久密码
         let disk = fs::read_to_string(&path).unwrap();
         assert!(!disk.contains("abcd1234"), "配置文件不应包含明文密码");
+        assert!(!disk.contains("246810"), "配置文件不应包含明文解锁 PIN");
         assert!(disk.contains("fixed_password_protected"));
+        assert!(disk.contains("unlock_pin_protected"));
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded, cfg);
         let _ = fs::remove_file(&path);

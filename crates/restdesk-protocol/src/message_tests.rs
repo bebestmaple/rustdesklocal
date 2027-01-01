@@ -423,6 +423,8 @@ fn 认证失败原因中文说明齐全且枚举往返一致() {
         AuthFail::EncryptionMismatch,
         AuthFail::Internal,
         AuthFail::NotAllowed,
+        AuthFail::IdNotAllowed,
+        AuthFail::TooManyAttempts,
         AuthFail::ApprovalDenied,
         AuthFail::ApprovalTimeout,
         AuthFail::TotpRequired,

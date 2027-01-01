@@ -128,6 +128,35 @@ fn ip规则文本支持多种分隔并拒绝非法项() {
 }
 
 #[test]
+fn id白名单文本支持多种分隔与通配符并拒绝控制字符() {
+    let ids = parse_id_whitelist_text(" 123456789\n987654*\n123*, 123456?, abc ").unwrap();
+    assert_eq!(ids, vec!["123456789", "987654*", "123*", "123456?", "abc"]);
+    assert!(parse_id_whitelist_text("   \n\t ").unwrap().is_empty());
+    // 中英文逗号、分号都可作为分隔符
+    assert_eq!(
+        parse_id_whitelist_text("a,b；c;d").unwrap(),
+        vec!["a", "b", "c", "d"]
+    );
+    assert!(parse_id_whitelist_text("abc\u{0007}def").is_err());
+    assert!(parse_id_whitelist_text("abc\u{007f}").is_err());
+}
+
+#[test]
+fn 解锁pin长度限制与空值关闭() {
+    assert_eq!(normalize_unlock_pin("  2468  ").unwrap(), "2468");
+    assert_eq!(normalize_unlock_pin("   ").unwrap(), "");
+    assert!(normalize_unlock_pin("123").is_err());
+    assert!(normalize_unlock_pin(&"x".repeat(65)).is_err());
+    assert_eq!(
+        normalize_unlock_pin(&"x".repeat(64)).unwrap(),
+        "x".repeat(64)
+    );
+    // 验证按字符计数而不是按字节计数（4 个中文字符合法）
+    assert_eq!(normalize_unlock_pin("密码锁屏").unwrap(), "密码锁屏");
+    assert!(normalize_unlock_pin("一二三").is_err());
+}
+
+#[test]
 fn 会话标签标题参照rustdesk追加主机名() {
     use super::tabs::tab_label;
     assert_eq!(tab_label("123456789", "DESKTOP-A"), "123456789@DESKTOP-A");

@@ -3,6 +3,14 @@ use super::*;
 impl RustDeskLocalApp {
     /// “设置”页：端口、帧率、质量、密码、加密、系统集成与防火墙命令。
     pub(super) fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        // 参照 RustDesk：已安装后台服务且设置了 PIN 码时，进入设置页需先解锁
+        if self.service_installed
+            && !self.cfg.unlock_pin.trim().is_empty()
+            && !self.settings_unlocked
+        {
+            self.ui_settings_pin_gate(ui);
+            return;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("设置");
             ui.add_space(6.0);
@@ -470,7 +478,19 @@ impl RustDeskLocalApp {
 
                         ui.label("受信任设备");
                         ui.vertical(|ui| {
-                            if self.cfg.trusted_clients.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_enable_trusted_devices,
+                                    "启用受信任设备",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "允许通过双重认证的设备勾选“记住此设备”后跳过后续 2FA；关闭后已有受信任设备会被清除，每次连接都需要输入验证码。",
+                                );
+                            });
+                            if !self.settings_enable_trusted_devices {
+                                ui.label(theme::muted("已关闭：每次连接都需要输入动态验证码"));
+                            } else if self.cfg.trusted_clients.is_empty() {
                                 ui.label(theme::muted("无"));
                             } else {
                                 let now = Self::now_secs();
@@ -490,10 +510,12 @@ impl RustDeskLocalApp {
                                     });
                                 }
                             }
-                            theme::help_icon(
-                                ui,
-                                "通过双重认证并勾选“记住此设备”的主控端，30 天内连接无需再次输入验证码。",
-                            );
+                            if self.settings_enable_trusted_devices {
+                                theme::help_icon(
+                                    ui,
+                                    "通过双重认证并勾选“记住此设备”的主控端，30 天内连接无需再次输入验证码。",
+                                );
+                            }
                         });
                         ui.end_row();
 
@@ -547,6 +569,41 @@ impl RustDeskLocalApp {
                                     .desired_rows(2)
                                     .desired_width(360.0),
                             );
+                        });
+                        ui.end_row();
+
+                        ui.label("ID 白名单");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.settings_id_whitelist)
+                                        .hint_text("每行一条，留空表示不限制；支持通配符 * 和 ?，如 123456789 或 192.168.*")
+                                        .desired_rows(2)
+                                        .desired_width(360.0),
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "只允许白名单里的主控端设备码访问本机。设备码由连接方上报，可减少暴露面，但不能替代密码或双重认证。",
+                                );
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.label("设置解锁 PIN");
+                        ui.vertical(|ui| {
+                            let mut pin_enabled = !self.cfg.unlock_pin.trim().is_empty();
+                            if ui
+                                .checkbox(&mut pin_enabled, "使用 PIN 码解锁设置")
+                                .changed()
+                            {
+                                self.pin_dialog_input = self.cfg.unlock_pin.clone();
+                                self.pin_dialog_confirm = self.cfg.unlock_pin.clone();
+                                self.pin_dialog_error = None;
+                                self.pin_dialog_open = true;
+                            }
+                            ui.label(theme::muted(
+                                "安装后台服务后生效：进入设置页需先输入 PIN 码；留空保存可关闭。",
+                            ));
                         });
                         ui.end_row();
                     });
@@ -775,5 +832,132 @@ impl RustDeskLocalApp {
                 });
             }
         });
+        self.ui_pin_dialog(ui.ctx());
+    }
+
+    /// 设置页 PIN 码锁定界面：输入正确 PIN 后本次运行期间解锁。
+    fn ui_settings_pin_gate(&mut self, ui: &mut egui::Ui) {
+        ui.heading("设置");
+        ui.add_space(8.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("解锁安全设置").strong().size(15.0));
+            ui.add_space(4.0);
+            ui.label(theme::muted(
+                "已设置解锁 PIN。输入 PIN 码后可修改设置，本次运行期间有效。",
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_unlock_pin_input)
+                        .password(true)
+                        .hint_text("PIN 码")
+                        .desired_width(180.0),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let clicked = ui.button("解锁").clicked();
+                if clicked || enter {
+                    if self.settings_unlock_pin_input.trim() == self.cfg.unlock_pin.trim() {
+                        self.settings_unlocked = true;
+                        self.settings_unlock_pin_input.clear();
+                        self.settings_unlock_pin_error = None;
+                    } else {
+                        self.settings_unlock_pin_error = Some("PIN 码错误".to_string());
+                    }
+                }
+            });
+            if let Some(err) = &self.settings_unlock_pin_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).color(colors::DANGER));
+            }
+        });
+    }
+
+    /// 绘制设置/清除解锁 PIN 的对话框（参照 RustDesk `changeUnlockPinDialog`）。
+    fn ui_pin_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pin_dialog_open {
+            return;
+        }
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("设置 PIN 码")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("设置解锁设置页的 PIN 码，至少 4 个字符；留空保存可关闭。");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("PIN 码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.pin_dialog_input)
+                            .password(true)
+                            .desired_width(220.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("确认 PIN 码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.pin_dialog_confirm)
+                            .password(true)
+                            .desired_width(196.0),
+                    );
+                });
+                if let Some(err) = &self.pin_dialog_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(colors::DANGER));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui.add(theme::primary_button("确定")).clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pin_dialog_open = false;
+            self.pin_dialog_error = None;
+        } else if submit {
+            self.submit_pin_dialog();
+        }
+    }
+
+    fn submit_pin_dialog(&mut self) {
+        let pin = self.pin_dialog_input.trim().to_string();
+        let confirm = self.pin_dialog_confirm.trim().to_string();
+        if pin != confirm {
+            self.pin_dialog_error = Some("两次输入的 PIN 码不一致".to_string());
+            return;
+        }
+        let valid = match normalize_unlock_pin(&pin) {
+            Ok(v) => v,
+            Err(e) => {
+                self.pin_dialog_error = Some(e);
+                return;
+            }
+        };
+        let previous = self.cfg.unlock_pin.clone();
+        self.cfg.unlock_pin = valid;
+        if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+            self.cfg.unlock_pin = previous;
+            self.pin_dialog_error = Some(format!("保存 PIN 失败：{e}"));
+            return;
+        }
+        self.settings_unlocked = true;
+        self.settings_unlock_pin_input.clear();
+        self.settings_unlock_pin_error = None;
+        self.pin_dialog_open = false;
+        self.pin_dialog_error = None;
+        self.settings_message = Some((
+            if self.cfg.unlock_pin.is_empty() {
+                "已关闭解锁 PIN".to_string()
+            } else {
+                "已设置解锁 PIN（安装后台服务后生效）".to_string()
+            },
+            false,
+        ));
     }
 }
