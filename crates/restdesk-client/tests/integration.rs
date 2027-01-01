@@ -5202,8 +5202,7 @@ fn 多_windows_会话下发列表并可按选择切换() {
     // 选择其它会话：请求服务切换并结束当前连接
     let backend = TestBackend::new(64, 48).with_windows_sessions(sessions, 1);
     let (mut host, state, addr) = start_test_host(&backend, "880093");
-    let mut session =
-        ClientSession::connect(ConnectOptions::new(addr, "880093", "主控端")).unwrap();
+    let session = ClientSession::connect(ConnectOptions::new(addr, "880093", "主控端")).unwrap();
     session.send_selected_sid(2).unwrap();
     assert!(
         wait_for(&session, Duration::from_secs(3), |ev| matches!(
@@ -5214,6 +5213,79 @@ fn 多_windows_会话下发列表并可按选择切换() {
         "切换会话后应断开当前连接"
     );
     assert_eq!(backend.switched_windows_sessions(), vec![2]);
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
+fn 传入桌面会话按设置移除并在结束后恢复桌面壁纸() {
+    let backend = TestBackend::new(64, 48).with_remove_wallpaper();
+    let (mut host, state, addr) = start_test_host(&backend, "880101");
+    // 默认关闭：桌面会话不应触碰壁纸
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880101", "主控端")).unwrap();
+    sleep(Duration::from_millis(150));
+    assert!(
+        backend.wallpaper_calls().is_empty(),
+        "未开启设置时不应移除壁纸"
+    );
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+
+    // 开启设置：桌面会话授权后移除壁纸，会话结束后恢复
+    let backend = TestBackend::new(64, 48).with_remove_wallpaper();
+    let (mut host, state, addr) = start_test_host(&backend, "880102");
+    state.set_remove_wallpaper_incoming(true);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880102", "主控端")).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            backend.wallpaper_calls() == vec![true]
+        }),
+        "桌面会话建立后应移除壁纸，实际记录 {:?}",
+        backend.wallpaper_calls()
+    );
+    session.close();
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            backend.wallpaper_calls() == vec![true, false] && !state.is_busy()
+        }),
+        "会话结束后应恢复壁纸并释放占用，实际记录 {:?}",
+        backend.wallpaper_calls()
+    );
+    host.stop();
+}
+
+#[test]
+fn 服务模式仅主窗口打开时允许连接() {
+    // 服务模式 + 主窗口未打开：开启限制时拒绝连接
+    let backend = TestBackend::new(64, 48).with_service_window(true, false);
+    let (mut host, state, addr) = start_test_host(&backend, "880103");
+    state.set_only_allow_conn_window_open(true);
+    assert_eq!(
+        expect_connect_error(addr, "880103"),
+        ConnectError::Auth(AuthFail::NotAllowed)
+    );
+    host.stop();
+
+    // 服务模式 + 主窗口打开：允许连接
+    let backend = TestBackend::new(64, 48).with_service_window(true, true);
+    let (mut host, state, addr) = start_test_host(&backend, "880104");
+    state.set_only_allow_conn_window_open(true);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880104", "主控端")).unwrap();
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+
+    // 本地直连模式（非服务进程）：即使窗口检测失败也不受该限制影响
+    let backend = TestBackend::new(64, 48).with_service_window(false, false);
+    let (mut host, state, addr) = start_test_host(&backend, "880105");
+    state.set_only_allow_conn_window_open(true);
+    let mut session =
+        ClientSession::connect(ConnectOptions::new(addr, "880105", "主控端")).unwrap();
+    session.close();
     assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
     host.stop();
 }

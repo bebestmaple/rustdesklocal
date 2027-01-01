@@ -237,6 +237,19 @@ impl RemoteBatches {
     }
 }
 
+/// 传入桌面会话结束时恢复被移除的桌面壁纸（参照 RustDesk `WallPaperRemover::drop`）。
+struct WallpaperRestoreGuard {
+    backend: Arc<dyn HostBackend>,
+}
+
+impl Drop for WallpaperRestoreGuard {
+    fn drop(&mut self) {
+        if let Err(e) = self.backend.restore_wallpaper() {
+            log::warn!("恢复桌面壁纸失败: {e}");
+        }
+    }
+}
+
 /// 处理一条新接入的 TCP 连接（在独立线程中执行）。
 pub fn handle_connection(
     mut conn: Conn,
@@ -256,6 +269,17 @@ pub fn handle_connection(
     // ---- 1.5 IP 白名单/黑名单过滤（参照 RustDesk 的 IP whitelist/blacklist） ----
     if !state.is_ip_allowed(ip) {
         log::warn!("拒绝被 IP 规则拦截的连接: {peer}");
+        reject(&mut conn, AuthFail::NotAllowed);
+        return;
+    }
+
+    // ---- 1.6 仅当主窗口打开时允许连接（参照 RustDesk `allow-only-conn-window-open`） ----
+    // RustDesk 仅在后台服务模式检查当前用户会话中主界面进程是否存在；本地直连模式不限制。
+    if state.only_allow_conn_window_open()
+        && backend.is_service_process()
+        && !backend.main_window_open()
+    {
+        log::warn!("仅当 RustDeskLocal 主窗口打开时允许连接，当前主窗口未打开，拒绝 {peer}");
         reject(&mut conn, AuthFail::NotAllowed);
         return;
     }
@@ -482,6 +506,27 @@ pub fn handle_connection(
     let terminal_requested_persistent = req.terminal_persistent;
     let client_info = session_guard.client();
     let permissions_handle = client_info.permissions_handle();
+    // 参照 RustDesk `on_remote_authorized`：桌面远控会话授权后、且开启
+    // `allow-remove-wallpaper` 时移除桌面壁纸，会话结束时恢复。摄像头/文件/终端/端口转发不处理。
+    let _wallpaper_guard = if !(view_camera || file_transfer || terminal || port_forward)
+        && state.remove_wallpaper_incoming()
+        && backend.supports_remove_wallpaper()
+    {
+        match backend.remove_wallpaper() {
+            Ok(()) => {
+                log::info!("传入桌面会话已移除桌面壁纸");
+                Some(WallpaperRestoreGuard {
+                    backend: Arc::clone(&backend),
+                })
+            }
+            Err(e) => {
+                log::warn!("移除桌面壁纸失败: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut port_forward_login_target: Option<String> = None;
     if port_forward {
         // 参照 RustDesk Port Forward 独立连接：仅需端口转发权限，登录时绑定唯一远端目标，
@@ -1425,8 +1470,26 @@ pub fn handle_connection(
     let mut lock_after_session_end = false;
     // 主控端分块发送的大剪贴板文本/富文本重组状态
     let mut clipboard_chunks = ClipboardChunkReassembler::new();
+    // 自动关闭不活跃会话（参照 RustDesk `allow-auto-disconnect` / `auto-disconnect-timeout`）：
+    // 仅远程桌面会话启用；主控端键鼠输入、聊天、会话选项或切换显示器会刷新活动时间。
+    let auto_disconnect_enabled =
+        !(file_transfer || terminal || port_forward || view_camera) && state.auto_disconnect();
+    let auto_disconnect_timeout =
+        Duration::from_secs(state.auto_disconnect_timeout_minutes().saturating_mul(60));
+    let mut last_remote_activity = Instant::now();
 
     loop {
+        if auto_disconnect_enabled && last_remote_activity.elapsed() >= auto_disconnect_timeout {
+            let reason = "由于长时间无操作, 连接被自动断开";
+            if let Ok(bytes) = encode_msg(&ByeMsg {
+                reason: reason.to_string(),
+            }) {
+                let _ = write_locked(&writer, FrameKind::Bye, &bytes);
+            }
+            bye_reason = reason.to_string();
+            log::info!("会话因长时间无操作自动断开 {peer}");
+            break;
+        }
         match conn.read_frame() {
             Ok((kind, payload)) => match kind {
                 // 参照 RustDesk：File Transfer 独立会话只允许文件传输相关帧，忽略输入/剪贴板/语音/隐私屏等
@@ -1479,6 +1542,7 @@ pub fn handle_connection(
                 }
                 FrameKind::Input => match decode_msg::<InputEvent>(&payload) {
                     Ok(ev) => {
+                        last_remote_activity = Instant::now();
                         // 参照 RustDesk show_my_cursor：即使没有键鼠权限，也继续更新白板覆盖层
                         if let Some(wb) = whiteboard.as_ref() {
                             let origin_x = current_display.origin_x;
@@ -1592,6 +1656,7 @@ pub fn handle_connection(
                     if let Ok(msg) = decode_msg::<ChatMsg>(&payload) {
                         match ChatMsg::sanitize(&msg.text) {
                             Ok(text) => {
+                                last_remote_activity = Instant::now();
                                 log::info!("收到主控端聊天消息（{} 字符）", text.chars().count());
                                 state.record_chat_from_controller(text);
                             }
@@ -1721,6 +1786,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::SessionOption => {
+                    last_remote_activity = Instant::now();
                     if let Ok(msg) = decode_msg::<SessionOptionMsg>(&payload) {
                         if let Some(enabled) = msg.lock_after_session_end {
                             lock_after_session_end = enabled;
@@ -1895,6 +1961,7 @@ pub fn handle_connection(
                     }
                 }
                 FrameKind::Display => {
+                    last_remote_activity = Instant::now();
                     if view_camera {
                         if let Ok(req) = decode_msg::<DisplayMsg>(&payload) {
                             // 先取出列表副本，避免 if let 临时锁守卫在分支内再次加锁导致自锁

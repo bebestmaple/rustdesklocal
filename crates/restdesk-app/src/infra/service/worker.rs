@@ -261,6 +261,26 @@ impl HostBackend for ServiceBackend {
         SystemBackend.set_block_input(enabled)
     }
 
+    fn supports_remove_wallpaper(&self) -> bool {
+        SystemBackend.supports_remove_wallpaper()
+    }
+
+    fn remove_wallpaper(&self) -> Result<(), String> {
+        SystemBackend.remove_wallpaper()
+    }
+
+    fn restore_wallpaper(&self) -> Result<(), String> {
+        SystemBackend.restore_wallpaper()
+    }
+
+    fn is_service_process(&self) -> bool {
+        true
+    }
+
+    fn main_window_open(&self) -> bool {
+        restdesk_platform::is_main_window_open()
+    }
+
     /// 参照 RustDesk `is_self_service_running()` + `idd_impl`：仅后台服务模式上报支持
     /// 虚拟显示器（Windows 10 2004 及以上），本地直连模式不显示该入口。
     fn supports_virtual_display(&self) -> bool {

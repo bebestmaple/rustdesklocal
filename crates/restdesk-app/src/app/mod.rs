@@ -282,6 +282,14 @@ pub struct RustDeskLocalApp {
     audio_input_devices: Vec<String>,
     /// 设置页：传入会话（本机被控）自动录制到被控端本机录像目录
     settings_auto_record_incoming: bool,
+    /// 设置页：传入会话期间移除桌面壁纸（对应 RustDesk `allow-remove-wallpaper`）
+    settings_remove_wallpaper_incoming: bool,
+    /// 设置页：自动关闭不活跃的会话（对应 RustDesk `allow-auto-disconnect`）
+    settings_auto_disconnect: bool,
+    /// 设置页：自动断开不活跃会话的超时分钟数（对应 RustDesk `auto-disconnect-timeout`）
+    settings_auto_disconnect_timeout: u64,
+    /// 设置页：仅当主窗口打开时允许连接（对应 RustDesk `allow-only-conn-window-open`）
+    settings_only_allow_conn_window_open: bool,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -407,6 +415,14 @@ impl RustDeskLocalApp {
             audio_input_devices: restdesk_platform::list_audio_input_devices(),
             settings_auto_record_outgoing: cfg.auto_record_outgoing,
             settings_auto_record_incoming: cfg.auto_record_incoming,
+            settings_remove_wallpaper_incoming: cfg.remove_wallpaper_incoming,
+            settings_auto_disconnect: cfg.auto_disconnect,
+            settings_auto_disconnect_timeout: if cfg.auto_disconnect_timeout_minutes == 0 {
+                10
+            } else {
+                cfg.auto_disconnect_timeout_minutes
+            },
+            settings_only_allow_conn_window_open: cfg.only_allow_conn_window_open,
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),

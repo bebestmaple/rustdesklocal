@@ -8,6 +8,8 @@
 
 // 发布版使用 GUI 子系统：不创建控制台窗口（调试版保留控制台便于诊断）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// 脱敏诊断配置摘要的 `json!` 字段较多，放宽宏递归上限
+#![recursion_limit = "256"]
 
 mod app;
 mod config;

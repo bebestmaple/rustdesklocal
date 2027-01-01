@@ -28,7 +28,9 @@ pub mod terminal;
 pub mod terminal_helper;
 pub mod video_codec;
 pub mod virtual_display;
+pub mod wallpaper;
 pub mod whiteboard;
+pub mod window;
 
 #[cfg(windows)]
 mod windows;
@@ -82,10 +84,15 @@ pub use screen::{
 pub use terminal::{
     TerminalManager, acquire_terminal_service, finish_terminal_service, release_terminal_service,
 };
+pub use wallpaper::{
+    is_desktop_wallpaper_removed, remove_desktop_wallpaper, restore_desktop_wallpaper,
+    support_remove_wallpaper,
+};
 pub use whiteboard::{
     WhiteboardCursor, WhiteboardEvent, WhiteboardHandle, WhiteboardSink, argb_to_rgba,
     create_whiteboard,
 };
+pub use window::is_main_window_open;
 
 /// 平台能力错误。
 #[derive(Debug)]

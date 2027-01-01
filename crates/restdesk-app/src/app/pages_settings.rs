@@ -148,6 +148,49 @@ impl RustDeskLocalApp {
                             });
                             ui.checkbox(&mut self.settings_keep_awake_outgoing, "传出会话期间保持屏幕常亮");
                             ui.checkbox(&mut self.settings_keep_awake_incoming, "传入会话期间保持屏幕常亮");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_remove_wallpaper_incoming,
+                                    "传入会话时移除桌面壁纸",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "参照 RustDesk：桌面远控会话建立后将被控端壁纸暂时清空为纯色，减少传输画面变化；会话结束后自动恢复原壁纸。仅对之后打开的会话生效。",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_auto_disconnect,
+                                    "自动关闭不活跃的会话",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "参照 RustDesk：远程桌面会话在设定时间内没有键鼠输入、聊天或会话操作时自动断开。",
+                                );
+                            });
+                            if self.settings_auto_disconnect {
+                                ui.horizontal(|ui| {
+                                    ui.label("超时（分钟）");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.settings_auto_disconnect_timeout)
+                                            .range(1..=10080)
+                                            .speed(1),
+                                    );
+                                    theme::help_icon(ui, "默认 10 分钟；键鼠输入、聊天、切换显示等操作会重新计时。");
+                                });
+                            }
+                            if self.service_installed {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.settings_only_allow_conn_window_open,
+                                        "仅当主窗口打开时允许连接",
+                                    );
+                                    theme::help_icon(
+                                        ui,
+                                        "参照 RustDesk：仅在后台服务模式下生效；主界面未运行时拒绝传入连接。",
+                                    );
+                                });
+                            }
                         });
                         ui.end_row();
                     });

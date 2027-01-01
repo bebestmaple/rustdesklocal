@@ -39,6 +39,18 @@ pub const AUTH_LOCK_DURATION: Duration = Duration::from_secs(60);
 /// 超过该时间没有新的失败，失败计数自动清零。
 pub const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(120);
 
+/// 默认自动断开不活跃会话的超时分钟数（参照 RustDesk `auto-disconnect-timeout` 缺省 10）。
+pub const DEFAULT_AUTO_DISCONNECT_TIMEOUT_MINUTES: u64 = 10;
+
+/// 规范化自动断开超时分钟数：0 按默认 10 分钟处理（参照 RustDesk）。
+pub fn normalize_auto_disconnect_timeout(minutes: u64) -> u64 {
+    if minutes == 0 {
+        DEFAULT_AUTO_DISCONNECT_TIMEOUT_MINUTES
+    } else {
+        minutes
+    }
+}
+
 /// 当前 Unix 秒时间戳（用于受信任设备过期判断）。
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -118,6 +130,31 @@ pub trait HostBackend: Send + Sync {
     fn set_block_input(&self, enabled: bool) -> Result<(), String> {
         let _ = enabled;
         Err("当前平台不支持阻止用户输入".to_string())
+    }
+
+    /// 是否支持传入会话期间移除桌面壁纸（参照 RustDesk `allow-remove-wallpaper`）。
+    fn supports_remove_wallpaper(&self) -> bool {
+        false
+    }
+
+    /// 移除当前桌面壁纸（传入会话授权后调用，参照 RustDesk `WallPaperRemover::new`）。
+    fn remove_wallpaper(&self) -> Result<(), String> {
+        Err("当前平台不支持移除桌面壁纸".to_string())
+    }
+
+    /// 恢复被移除的桌面壁纸（桌面会话结束时调用，参照 RustDesk `WallPaperRemover::drop`）。
+    fn restore_wallpaper(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 当前是否运行在后台服务模式（`allow-only-conn-window-open` 仅在服务模式生效）。
+    fn is_service_process(&self) -> bool {
+        false
+    }
+
+    /// 同一桌面会话中是否检测到主界面窗口（参照 RustDesk `check_process`）。
+    fn main_window_open(&self) -> bool {
+        true
     }
 
     /// 是否支持远程切换虚拟显示器（参照 RustDesk `platform_additions.idd_impl`：
@@ -295,6 +332,23 @@ impl HostBackend for SystemBackend {
         restdesk_platform::system::block_input(enabled)
     }
 
+    fn supports_remove_wallpaper(&self) -> bool {
+        restdesk_platform::support_remove_wallpaper()
+    }
+
+    fn remove_wallpaper(&self) -> Result<(), String> {
+        restdesk_platform::remove_desktop_wallpaper().map_err(|e| e.to_string())
+    }
+
+    fn restore_wallpaper(&self) -> Result<(), String> {
+        restdesk_platform::restore_desktop_wallpaper();
+        Ok(())
+    }
+
+    fn main_window_open(&self) -> bool {
+        restdesk_platform::is_main_window_open()
+    }
+
     fn supports_audio(&self) -> bool {
         true
     }
@@ -366,6 +420,14 @@ pub struct HostConfig {
     pub audio_input: String,
     /// 是否自动录制传入会话到被控端本机录像目录（对应 RustDesk 的 `allow-auto-record-incoming`）
     pub auto_record_incoming: bool,
+    /// 传入会话期间移除桌面壁纸（对应 RustDesk 的 `allow-remove-wallpaper`）
+    pub remove_wallpaper_incoming: bool,
+    /// 自动关闭不活跃的会话（对应 RustDesk 的 `allow-auto-disconnect`）
+    pub auto_disconnect: bool,
+    /// 自动断开不活跃会话的超时分钟数（对应 RustDesk 的 `auto-disconnect-timeout`，0 按 10 分钟处理）
+    pub auto_disconnect_timeout_minutes: u64,
+    /// 仅当主窗口打开时允许连接（对应 RustDesk 的 `allow-only-conn-window-open`，仅服务模式生效）
+    pub only_allow_conn_window_open: bool,
     /// 是否启用 RDP 会话共享（对应 RustDesk 的 `share_rdp`，仅在后台服务模式且存在多个登录会话时生效）
     pub share_rdp: bool,
     /// 传入会话自动录像保存目录（空时使用用户 `Videos\RustDeskLocal`）
@@ -413,6 +475,10 @@ impl HostConfig {
             adaptive_bitrate: true,
             audio_input: String::new(),
             auto_record_incoming: false,
+            remove_wallpaper_incoming: false,
+            auto_disconnect: false,
+            auto_disconnect_timeout_minutes: DEFAULT_AUTO_DISCONNECT_TIMEOUT_MINUTES,
+            only_allow_conn_window_open: false,
             share_rdp: true,
             recording_dir: default_recording_dir(),
             password: String::new(),
@@ -781,6 +847,14 @@ pub struct HostState {
     audio_input: RwLock<String>,
     /// 是否自动录制传入会话到本机（打开新会话时读取，对应 RustDesk 服务端录制）
     auto_record_incoming: AtomicBool,
+    /// 传入会话期间移除桌面壁纸（对应 RustDesk `allow-remove-wallpaper`）
+    remove_wallpaper_incoming: AtomicBool,
+    /// 自动关闭不活跃的会话（对应 RustDesk `allow-auto-disconnect`）
+    auto_disconnect: AtomicBool,
+    /// 自动断开不活跃会话的超时分钟数（对应 RustDesk `auto-disconnect-timeout`）
+    auto_disconnect_timeout_minutes: AtomicU64,
+    /// 仅当主窗口打开时允许连接（对应 RustDesk `allow-only-conn-window-open`）
+    only_allow_conn_window_open: AtomicBool,
     /// 是否启用 RDP 会话共享（对应 RustDesk `share_rdp`）
     share_rdp: AtomicBool,
     /// 传入会话录像保存目录
@@ -848,6 +922,12 @@ impl HostState {
             adaptive_bitrate: AtomicBool::new(true),
             audio_input: RwLock::new(String::new()),
             auto_record_incoming: AtomicBool::new(false),
+            remove_wallpaper_incoming: AtomicBool::new(false),
+            auto_disconnect: AtomicBool::new(false),
+            auto_disconnect_timeout_minutes: AtomicU64::new(
+                DEFAULT_AUTO_DISCONNECT_TIMEOUT_MINUTES,
+            ),
+            only_allow_conn_window_open: AtomicBool::new(false),
             share_rdp: AtomicBool::new(true),
             recording_dir: RwLock::new(default_recording_dir()),
             active: Mutex::new(None),
@@ -1454,6 +1534,51 @@ impl HostState {
         self.auto_record_incoming.store(enabled, Ordering::Relaxed);
     }
 
+    /// 传入会话期间是否移除桌面壁纸（对之后打开的会话生效）。
+    pub fn remove_wallpaper_incoming(&self) -> bool {
+        self.remove_wallpaper_incoming.load(Ordering::Relaxed)
+    }
+
+    /// 设置传入会话期间是否移除桌面壁纸。
+    pub fn set_remove_wallpaper_incoming(&self, enabled: bool) {
+        self.remove_wallpaper_incoming
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// 是否自动关闭不活跃的会话（参照 RustDesk `allow-auto-disconnect`）。
+    pub fn auto_disconnect(&self) -> bool {
+        self.auto_disconnect.load(Ordering::Relaxed)
+    }
+
+    /// 设置是否自动关闭不活跃的会话。
+    pub fn set_auto_disconnect(&self, enabled: bool) {
+        self.auto_disconnect.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 自动断开不活跃会话的超时分钟数（已按 RustDesk 规则把 0 规范为 10）。
+    pub fn auto_disconnect_timeout_minutes(&self) -> u64 {
+        normalize_auto_disconnect_timeout(
+            self.auto_disconnect_timeout_minutes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 设置自动断开不活跃会话的超时分钟数。
+    pub fn set_auto_disconnect_timeout_minutes(&self, minutes: u64) {
+        self.auto_disconnect_timeout_minutes
+            .store(minutes, Ordering::Relaxed);
+    }
+
+    /// 是否仅当主窗口打开时允许连接（参照 RustDesk `allow-only-conn-window-open`）。
+    pub fn only_allow_conn_window_open(&self) -> bool {
+        self.only_allow_conn_window_open.load(Ordering::Relaxed)
+    }
+
+    /// 设置是否仅当主窗口打开时允许连接。
+    pub fn set_only_allow_conn_window_open(&self, enabled: bool) {
+        self.only_allow_conn_window_open
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// 是否启用 RDP 会话共享（参照 RustDesk `share_rdp`）。
     pub fn share_rdp(&self) -> bool {
         self.share_rdp.load(Ordering::Relaxed)
@@ -1662,6 +1787,10 @@ impl HostService {
         state.set_adaptive_bitrate(config.adaptive_bitrate);
         state.set_audio_input(&config.audio_input);
         state.set_auto_record_incoming(config.auto_record_incoming);
+        state.set_remove_wallpaper_incoming(config.remove_wallpaper_incoming);
+        state.set_auto_disconnect(config.auto_disconnect);
+        state.set_auto_disconnect_timeout_minutes(config.auto_disconnect_timeout_minutes);
+        state.set_only_allow_conn_window_open(config.only_allow_conn_window_open);
         state.set_share_rdp(config.share_rdp);
         state.set_recording_dir(&config.recording_dir);
         state.set_encryption(config.encryption);
@@ -2385,18 +2514,40 @@ mod tests {
     fn 被控端启动时应用传入会话自动录制设置并可热更新() {
         let cfg = HostConfig::new("123456789", "PC", 0);
         assert!(!cfg.auto_record_incoming, "默认不自动录制传入会话");
+        assert!(!cfg.remove_wallpaper_incoming, "默认不隐藏传入会话桌面壁纸");
+        assert!(!cfg.auto_disconnect, "默认不自动关闭不活跃会话");
+        assert_eq!(cfg.auto_disconnect_timeout_minutes, 10);
+        assert!(!cfg.only_allow_conn_window_open);
+        assert_eq!(normalize_auto_disconnect_timeout(0), 10);
+        assert_eq!(normalize_auto_disconnect_timeout(25), 25);
         assert_eq!(cfg.recording_dir, default_recording_dir());
         let mut cfg = cfg;
         cfg.auto_record_incoming = true;
+        cfg.remove_wallpaper_incoming = true;
+        cfg.auto_disconnect = true;
+        cfg.auto_disconnect_timeout_minutes = 30;
+        cfg.only_allow_conn_window_open = true;
         cfg.recording_dir = PathBuf::from(r"C:\Temp\RustDeskLocal-rec");
         let svc = HostService::start(cfg, Arc::new(OptionsRecordingBackend::default())).unwrap();
         assert!(svc.state().auto_record_incoming());
+        assert!(svc.state().remove_wallpaper_incoming());
+        assert!(svc.state().auto_disconnect());
+        assert_eq!(svc.state().auto_disconnect_timeout_minutes(), 30);
+        assert!(svc.state().only_allow_conn_window_open());
         assert_eq!(
             svc.state().recording_dir(),
             PathBuf::from(r"C:\Temp\RustDeskLocal-rec")
         );
         svc.state().set_auto_record_incoming(false);
         assert!(!svc.state().auto_record_incoming());
+        svc.state().set_remove_wallpaper_incoming(false);
+        assert!(!svc.state().remove_wallpaper_incoming());
+        svc.state().set_auto_disconnect(false);
+        assert!(!svc.state().auto_disconnect());
+        svc.state().set_only_allow_conn_window_open(false);
+        assert!(!svc.state().only_allow_conn_window_open());
+        svc.state().set_auto_disconnect_timeout_minutes(0);
+        assert_eq!(svc.state().auto_disconnect_timeout_minutes(), 10);
         // 空目录回退到默认录像目录
         svc.state().set_recording_dir(Path::new(""));
         assert_eq!(svc.state().recording_dir(), default_recording_dir());

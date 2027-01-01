@@ -64,6 +64,14 @@ pub struct TestBackend {
     current_windows_sid: Arc<AtomicUsize>,
     /// 测试观测：主控端请求切换到的 Windows 会话 ID 记录
     switched_windows_sessions: Arc<Mutex<Vec<u32>>>,
+    /// 测试替身：是否支持传入会话移除桌面壁纸
+    remove_wallpaper_supported: Arc<AtomicBool>,
+    /// 测试观测：壁纸移除/恢复调用记录（true=移除，false=恢复）
+    wallpaper_calls: Arc<Mutex<Vec<bool>>>,
+    /// 测试替身：是否模拟后台服务进程
+    service_process: Arc<AtomicBool>,
+    /// 测试替身：同会话主窗口是否打开
+    main_window_open: Arc<AtomicBool>,
 }
 
 impl TestBackend {
@@ -120,7 +128,32 @@ impl TestBackend {
             windows_sessions: Arc::new(Mutex::new(Vec::new())),
             current_windows_sid: Arc::new(AtomicUsize::new(0)),
             switched_windows_sessions: Arc::new(Mutex::new(Vec::new())),
+            remove_wallpaper_supported: Arc::new(AtomicBool::new(false)),
+            wallpaper_calls: Arc::new(Mutex::new(Vec::new())),
+            service_process: Arc::new(AtomicBool::new(false)),
+            main_window_open: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// 配置模拟“后台服务进程”以及同会话主窗口是否打开（用于 `allow-only-conn-window-open` 测试）。
+    pub fn with_service_window(mut self, service_process: bool, main_window_open: bool) -> Self {
+        self.service_process = Arc::new(AtomicBool::new(service_process));
+        self.main_window_open = Arc::new(AtomicBool::new(main_window_open));
+        self
+    }
+
+    /// 启用模拟“传入会话移除桌面壁纸”支持。
+    pub fn with_remove_wallpaper(mut self) -> Self {
+        self.remove_wallpaper_supported = Arc::new(AtomicBool::new(true));
+        self
+    }
+
+    /// 测试观测：壁纸移除/恢复调用记录（true=移除，false=恢复）。
+    pub fn wallpaper_calls(&self) -> Vec<bool> {
+        self.wallpaper_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// 配置模拟的 Windows 登录会话列表与当前会话（用于 RDP 会话共享测试）。
@@ -734,6 +767,34 @@ impl HostBackend for TestBackend {
             .unwrap_or_else(|e| e.into_inner())
             .push(action);
         Ok(())
+    }
+
+    fn supports_remove_wallpaper(&self) -> bool {
+        self.remove_wallpaper_supported.load(Ordering::Relaxed)
+    }
+
+    fn remove_wallpaper(&self) -> Result<(), String> {
+        self.wallpaper_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(true);
+        Ok(())
+    }
+
+    fn restore_wallpaper(&self) -> Result<(), String> {
+        self.wallpaper_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(false);
+        Ok(())
+    }
+
+    fn is_service_process(&self) -> bool {
+        self.service_process.load(Ordering::Relaxed)
+    }
+
+    fn main_window_open(&self) -> bool {
+        self.main_window_open.load(Ordering::Relaxed)
     }
 
     fn supports_audio(&self) -> bool {

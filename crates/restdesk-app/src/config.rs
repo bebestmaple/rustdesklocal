@@ -126,6 +126,11 @@ fn default_true() -> bool {
     true
 }
 
+/// 自动断开不活跃会话的默认超时分钟数（参照 RustDesk `auto-disconnect-timeout`）。
+fn default_auto_disconnect_timeout() -> u64 {
+    10
+}
+
 /// 运行时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -182,6 +187,18 @@ pub struct AppConfig {
     /// 传入会话（本机被控）自动录制到被控端本机录像目录（参照 RustDesk 的自动录制传入会话）
     #[serde(default)]
     pub auto_record_incoming: bool,
+    /// 传入会话（本机被控）期间移除桌面壁纸，结束后恢复（参照 RustDesk 的 `allow-remove-wallpaper`）
+    #[serde(default)]
+    pub remove_wallpaper_incoming: bool,
+    /// 自动关闭不活跃的会话（参照 RustDesk 的 `allow-auto-disconnect`）
+    #[serde(default)]
+    pub auto_disconnect: bool,
+    /// 自动断开不活跃会话的超时分钟数（参照 RustDesk 的 `auto-disconnect-timeout`，默认 10）
+    #[serde(default = "default_auto_disconnect_timeout")]
+    pub auto_disconnect_timeout_minutes: u64,
+    /// 仅当主窗口打开时允许连接（参照 RustDesk 的 `allow-only-conn-window-open`，仅后台服务模式生效）
+    #[serde(default)]
+    pub only_allow_conn_window_open: bool,
     /// 启用 RDP 会话共享（参照 RustDesk `share_rdp`：Windows 后台服务模式下允许多个登录会话，
     /// 主控端连接后可选择要共享的会话；默认开启）
     #[serde(default = "default_true")]
@@ -288,6 +305,10 @@ impl Default for AppConfig {
             audio_input: String::new(),
             auto_record_outgoing: false,
             auto_record_incoming: false,
+            remove_wallpaper_incoming: false,
+            auto_disconnect: false,
+            auto_disconnect_timeout_minutes: 10,
+            only_allow_conn_window_open: false,
             share_rdp: true,
             recording_dir: String::new(),
             service_recording_dir: String::new(),
@@ -1243,6 +1264,10 @@ mod tests {
         assert!(cfg.audio_input.is_empty());
         assert!(!cfg.auto_record_outgoing);
         assert!(!cfg.auto_record_incoming);
+        assert!(!cfg.remove_wallpaper_incoming);
+        assert!(!cfg.auto_disconnect);
+        assert_eq!(cfg.auto_disconnect_timeout_minutes, 10);
+        assert!(!cfg.only_allow_conn_window_open);
         assert!(cfg.recording_dir.is_empty());
         assert!(cfg.service_recording_dir.is_empty());
     }

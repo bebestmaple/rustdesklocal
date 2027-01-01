@@ -64,6 +64,10 @@ pub fn host_config_from_app(
     hc.adaptive_bitrate = cfg.adaptive_bitrate;
     hc.audio_input = cfg.audio_input.clone();
     hc.auto_record_incoming = cfg.auto_record_incoming;
+    hc.remove_wallpaper_incoming = cfg.remove_wallpaper_incoming;
+    hc.auto_disconnect = cfg.auto_disconnect;
+    hc.auto_disconnect_timeout_minutes = cfg.auto_disconnect_timeout_minutes;
+    hc.only_allow_conn_window_open = cfg.only_allow_conn_window_open;
     hc.share_rdp = cfg.share_rdp;
     hc.recording_dir = recording_dir;
     hc.encryption = cfg.encryption_mode;
@@ -89,6 +93,10 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_adaptive_bitrate(cfg.adaptive_bitrate);
     st.set_audio_input(&cfg.audio_input);
     st.set_auto_record_incoming(cfg.auto_record_incoming);
+    st.set_remove_wallpaper_incoming(cfg.remove_wallpaper_incoming);
+    st.set_auto_disconnect(cfg.auto_disconnect);
+    st.set_auto_disconnect_timeout_minutes(cfg.auto_disconnect_timeout_minutes);
+    st.set_only_allow_conn_window_open(cfg.only_allow_conn_window_open);
     st.set_share_rdp(cfg.share_rdp);
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
@@ -232,16 +240,28 @@ mod tests {
         assert!(hc.adaptive_bitrate, "默认配置应开启自适应码率");
         assert!(hc.audio_input.is_empty(), "默认应采集系统声音环回");
         assert!(!hc.auto_record_incoming, "默认不自动录制传入会话");
+        assert!(!hc.remove_wallpaper_incoming, "默认不移除传入会话桌面壁纸");
+        assert!(!hc.auto_disconnect, "默认不自动关闭不活跃会话");
+        assert_eq!(hc.auto_disconnect_timeout_minutes, 10);
+        assert!(!hc.only_allow_conn_window_open);
         assert_eq!(hc.recording_dir, PathBuf::from("REC"));
         cfg.dxgi_capture = false;
         cfg.adaptive_bitrate = false;
         cfg.audio_input = "测试麦克风".into();
         cfg.auto_record_incoming = true;
+        cfg.remove_wallpaper_incoming = true;
+        cfg.auto_disconnect = true;
+        cfg.auto_disconnect_timeout_minutes = 25;
+        cfg.only_allow_conn_window_open = true;
         let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"), PathBuf::from("REC"));
         assert!(!hc_off.dxgi_capture);
         assert!(!hc_off.adaptive_bitrate);
         assert_eq!(hc_off.audio_input, "测试麦克风");
         assert!(hc_off.auto_record_incoming);
+        assert!(hc_off.remove_wallpaper_incoming);
+        assert!(hc_off.auto_disconnect);
+        assert_eq!(hc_off.auto_disconnect_timeout_minutes, 25);
+        assert!(hc_off.only_allow_conn_window_open);
         assert_eq!(hc_off.recording_dir, PathBuf::from("REC"));
 
         // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
@@ -253,16 +273,29 @@ mod tests {
         assert!(!svc.state().adaptive_bitrate());
         assert_eq!(svc.state().audio_input(), "测试麦克风");
         assert!(svc.state().auto_record_incoming());
+        assert!(svc.state().remove_wallpaper_incoming());
+        assert!(svc.state().auto_disconnect());
+        assert_eq!(svc.state().auto_disconnect_timeout_minutes(), 25);
+        assert!(svc.state().only_allow_conn_window_open());
         assert_eq!(svc.state().recording_dir(), PathBuf::from("REC"));
         cfg.dxgi_capture = true;
         cfg.adaptive_bitrate = true;
         cfg.audio_input.clear();
         cfg.auto_record_incoming = false;
+        cfg.remove_wallpaper_incoming = false;
+        cfg.auto_disconnect = false;
+        cfg.auto_disconnect_timeout_minutes = 0;
+        cfg.only_allow_conn_window_open = false;
         apply_live_settings(&svc.state(), &cfg);
         assert!(svc.state().dxgi_capture());
         assert!(svc.state().adaptive_bitrate());
         assert!(svc.state().audio_input().is_empty());
         assert!(!svc.state().auto_record_incoming());
+        assert!(!svc.state().remove_wallpaper_incoming());
+        assert!(!svc.state().auto_disconnect());
+        // 参照 RustDesk：超时为 0 时回退默认 10 分钟
+        assert_eq!(svc.state().auto_disconnect_timeout_minutes(), 10);
+        assert!(!svc.state().only_allow_conn_window_open());
     }
 
     #[test]

@@ -561,6 +561,14 @@ impl RustDeskLocalApp {
         new_cfg.audio_input = self.settings_audio_input.clone();
         new_cfg.auto_record_outgoing = self.settings_auto_record_outgoing;
         new_cfg.auto_record_incoming = self.settings_auto_record_incoming;
+        new_cfg.remove_wallpaper_incoming = self.settings_remove_wallpaper_incoming;
+        new_cfg.auto_disconnect = self.settings_auto_disconnect;
+        new_cfg.auto_disconnect_timeout_minutes = if self.settings_auto_disconnect_timeout == 0 {
+            10
+        } else {
+            self.settings_auto_disconnect_timeout
+        };
+        new_cfg.only_allow_conn_window_open = self.settings_only_allow_conn_window_open;
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
