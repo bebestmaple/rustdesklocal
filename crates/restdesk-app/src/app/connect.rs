@@ -1,6 +1,191 @@
 use super::*;
 
+/// 重连后根据被控端下发的 Windows 会话列表决定如何处理目标会话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowsReconnectAction {
+    /// 目标会话已是当前 worker 所在会话，直接发送选择消息继续推流
+    AutoSelect,
+    /// 仍连在旧会话 worker 上，需要再次请求切换并等待重连
+    SwitchAgain,
+    /// 无需处理（单会话或目标会话已不存在）
+    Continue,
+}
+
+/// 参照 RustDesk 重连时保留 `selected_windows_session_id` 的行为决定重连后的动作。
+pub(super) fn windows_reconnect_action(
+    info: &restdesk_protocol::SessionInfo,
+    target_sid: u32,
+) -> WindowsReconnectAction {
+    match info.windows_sessions.as_ref() {
+        Some(ws) if ws.current_sid == target_sid => WindowsReconnectAction::AutoSelect,
+        Some(ws) if ws.sessions.iter().any(|s| s.sid == target_sid) => {
+            WindowsReconnectAction::SwitchAgain
+        }
+        _ => WindowsReconnectAction::Continue,
+    }
+}
+
 impl RustDeskLocalApp {
+    /// 选择非当前 Windows 会话后等待旧会话断开，再按原连接参数自动重连并选择目标会话。
+    pub(super) fn poll_windows_reconnect(&mut self, ctx: &egui::Context) {
+        let Some(mut pending) = self.windows_reconnect.take() else {
+            return;
+        };
+        match &mut pending.state {
+            WindowsReconnectState::WaitingDisconnect {
+                tab_id,
+                disconnected_at,
+                deadline,
+            } => {
+                let tab_exists = self.sessions.iter().any(|t| t.id == *tab_id);
+                if !tab_exists && disconnected_at.is_none() {
+                    // 用户在等待期间手动关闭了该会话标签，取消自动重连
+                    log::info!("Windows 会话自动重连已取消：原会话标签已关闭");
+                    return;
+                }
+                if !tab_exists {
+                    // 原会话已断开并关闭，等待被控端后台服务完成 worker 切换
+                    if disconnected_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(800)) {
+                        self.start_windows_reconnect(pending);
+                    } else {
+                        self.windows_reconnect = Some(pending);
+                    }
+                } else if Instant::now() >= *deadline {
+                    self.push_toast(
+                        "等待被控端切换 Windows 会话超时，请检查被控端服务后重试",
+                        true,
+                    );
+                } else {
+                    self.windows_reconnect = Some(pending);
+                }
+                return;
+            }
+            WindowsReconnectState::WaitingDelay { ready_at } => {
+                if Instant::now() >= *ready_at {
+                    self.start_windows_reconnect(pending);
+                } else {
+                    self.windows_reconnect = Some(pending);
+                }
+                return;
+            }
+            WindowsReconnectState::Connecting { rx } => match rx.try_recv() {
+                Ok(Ok(session)) => {
+                    let info = session.info().clone();
+                    let id = self.allocate_session_id();
+                    let mut view = SessionView::new(
+                        session,
+                        ctx,
+                        self.cfg.keyboard_mode,
+                        self.cfg.privacy_lock_input,
+                        self.cfg.recording_directory(),
+                        self.cfg.displays_as_individual_windows,
+                        self.cfg.keyboard_shortcuts.clone(),
+                        Vec::new(),
+                        None,
+                        id,
+                    );
+                    if self.cfg.auto_record_outgoing {
+                        view.auto_start_recording();
+                    }
+                    let action = windows_reconnect_action(&info, pending.target_sid);
+                    log::info!(
+                        "Windows 会话切换重连成功（第 {} 次尝试），目标会话 {}，处理动作 {:?}",
+                        pending.attempts,
+                        pending.target_sid,
+                        action
+                    );
+                    self.add_session_tab(ctx, id, view, Some(pending.options.clone()));
+                    match action {
+                        WindowsReconnectAction::AutoSelect => {
+                            if let Some(tab) = self.sessions.iter().find(|t| t.id == id) {
+                                if let Err(e) = tab.view.send_selected_sid(pending.target_sid) {
+                                    self.push_toast(format!("选择会话失败：{e}"), true);
+                                } else {
+                                    self.push_toast("已重新连接到所选 Windows 会话", false);
+                                }
+                            }
+                        }
+                        WindowsReconnectAction::SwitchAgain => {
+                            if pending.attempts >= 5 {
+                                self.push_toast(
+                                    "多次重试仍未能切换到所选 Windows 会话，请稍后手动重新连接",
+                                    true,
+                                );
+                                return;
+                            }
+                            if let Some(tab) = self.sessions.iter().find(|t| t.id == id) {
+                                if let Err(e) = tab.view.send_selected_sid(pending.target_sid) {
+                                    self.push_toast(format!("选择会话失败：{e}"), true);
+                                    return;
+                                }
+                            }
+                            pending.attempts += 1;
+                            pending.state = WindowsReconnectState::WaitingDisconnect {
+                                tab_id: id,
+                                disconnected_at: None,
+                                deadline: Instant::now() + Duration::from_secs(5),
+                            };
+                            self.windows_reconnect = Some(pending);
+                            self.push_toast("正在切换到所选 Windows 会话…", false);
+                        }
+                        WindowsReconnectAction::Continue => {}
+                    }
+                }
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "Windows 会话切换后自动重连失败（第 {} 次尝试）: {}",
+                        pending.attempts,
+                        e.zh_message()
+                    );
+                    if pending.attempts < 5 {
+                        pending.attempts += 1;
+                        pending.state = WindowsReconnectState::WaitingDelay {
+                            ready_at: Instant::now() + Duration::from_millis(1500),
+                        };
+                        self.windows_reconnect = Some(pending);
+                    } else {
+                        self.push_toast(
+                            format!("自动重连所选 Windows 会话失败：{}", e.zh_message()),
+                            true,
+                        );
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.windows_reconnect = Some(pending);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.push_toast("Windows 会话自动重连线程异常退出", true);
+                }
+            },
+        }
+    }
+
+    /// 启动 Windows 会话切换后的自动重连后台线程。
+    fn start_windows_reconnect(&mut self, mut pending: WindowsSessionReconnect) {
+        let opts = pending.options.clone();
+        let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
+        let spawned = std::thread::Builder::new()
+            .name("restdesk-windows-reconnect".to_string())
+            .spawn(move || {
+                let result = ClientSession::connect(opts);
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                log::info!(
+                    "正在自动重连并切换到 Windows 会话 {}（第 {} 次尝试）",
+                    pending.target_sid,
+                    pending.attempts
+                );
+                pending.state = WindowsReconnectState::Connecting { rx };
+                self.windows_reconnect = Some(pending);
+            }
+            Err(e) => {
+                self.push_toast(format!("无法创建自动重连线程：{e}"), true);
+            }
+        }
+    }
+
     /// 检查切换控制端反向回连线程的结果。
     pub(super) fn poll_switch_connect(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.switch_connecting else {
@@ -59,7 +244,7 @@ impl RustDeskLocalApp {
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
-                self.add_session_tab(ctx, id, view);
+                self.add_session_tab(ctx, id, view, None);
                 self.push_toast("已切换控制端", false);
             }
             Ok(Err(e)) => {
@@ -185,6 +370,7 @@ impl RustDeskLocalApp {
                 if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                     log::warn!("保存最近连接失败: {e}");
                 }
+                let reconnect_options = pending.reconnect_options.clone();
                 self.connecting = None;
                 self.connect_dialog = None;
                 let id = self.allocate_session_id();
@@ -215,7 +401,7 @@ impl RustDeskLocalApp {
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
-                self.add_session_tab(ctx, id, view);
+                self.add_session_tab(ctx, id, view, Some(reconnect_options));
                 if let Some(ws) = info.windows_sessions.as_ref()
                     && ws.sessions.len() > 1
                 {
@@ -390,39 +576,40 @@ impl RustDeskLocalApp {
             None
         };
         let addr_text = addr.to_string();
+        let mut opts = ConnectOptions::new(addr, password, client_name);
+        opts.encryption = encryption;
+        opts.totp_code = totp_code;
+        opts.client_device_id = client_device_id;
+        opts.trust_tokens = trust_tokens;
+        opts.remember_device = remember_device;
+        opts.pinned_host_identities = pinned_host_identities;
+        // 桌面端默认启用视频编解码协商；自动偏好顺序 H.265 > H.264 > AV1 > VP9 > VP8，
+        // 偏好与硬件编解码开关来自设置页，双方无共同格式时回退 JPEG
+        opts.video_codecs_enabled = true;
+        opts.hardware_codec_enabled = hardware_codec;
+        opts.video_codec_preference = video_codec_preference;
+        opts.conn_type = if view_camera {
+            restdesk_protocol::ConnType::ViewCamera
+        } else if file_transfer {
+            restdesk_protocol::ConnType::FileTransfer
+        } else if terminal {
+            restdesk_protocol::ConnType::Terminal
+        } else if rdp_flag {
+            restdesk_protocol::ConnType::Rdp
+        } else if port_forward_flag {
+            restdesk_protocol::ConnType::PortForward
+        } else {
+            restdesk_protocol::ConnType::Desktop
+        };
+        opts.port_forward_host = port_forward_host;
+        opts.port_forward_port = port_forward_port;
+        opts.terminal_service_id = terminal_service_id;
+        opts.terminal_persistent = terminal_persistent;
+        let reconnect_options = opts.clone();
         let (tx, rx) = mpsc::channel::<Result<ClientSession, ConnectError>>();
         let spawned = std::thread::Builder::new()
             .name("restdesk-app-connect".to_string())
             .spawn(move || {
-                let mut opts = ConnectOptions::new(addr, password, client_name);
-                opts.encryption = encryption;
-                opts.totp_code = totp_code;
-                opts.client_device_id = client_device_id;
-                opts.trust_tokens = trust_tokens;
-                opts.remember_device = remember_device;
-                opts.pinned_host_identities = pinned_host_identities;
-                // 桌面端默认启用视频编解码协商；自动偏好顺序 H.265 > H.264 > AV1 > VP9 > VP8，
-                // 偏好与硬件编解码开关来自设置页，双方无共同格式时回退 JPEG
-                opts.video_codecs_enabled = true;
-                opts.hardware_codec_enabled = hardware_codec;
-                opts.video_codec_preference = video_codec_preference;
-                opts.conn_type = if view_camera {
-                    restdesk_protocol::ConnType::ViewCamera
-                } else if file_transfer {
-                    restdesk_protocol::ConnType::FileTransfer
-                } else if terminal {
-                    restdesk_protocol::ConnType::Terminal
-                } else if rdp_flag {
-                    restdesk_protocol::ConnType::Rdp
-                } else if port_forward_flag {
-                    restdesk_protocol::ConnType::PortForward
-                } else {
-                    restdesk_protocol::ConnType::Desktop
-                };
-                opts.port_forward_host = port_forward_host;
-                opts.port_forward_port = port_forward_port;
-                opts.terminal_service_id = terminal_service_id;
-                opts.terminal_persistent = terminal_persistent;
                 let result = ClientSession::connect(opts);
                 let _ = tx.send(result);
             });
@@ -434,6 +621,7 @@ impl RustDeskLocalApp {
                     addr: addr_text,
                     rdp: rdp_info,
                     port_forward_auth,
+                    reconnect_options,
                 });
                 dialog.busy = true;
                 dialog.error = None;
@@ -534,11 +722,33 @@ impl RustDeskLocalApp {
                 }
             });
         if let Some(sid) = chosen {
+            let reconnect_options = self
+                .sessions
+                .iter()
+                .find(|t| t.id == dialog.tab_id)
+                .and_then(|t| t.reconnect.clone());
             if let Some(tab) = self.sessions.iter().find(|t| t.id == dialog.tab_id) {
                 if let Err(e) = tab.view.send_selected_sid(sid) {
                     self.push_toast(format!("选择会话失败：{e}"), true);
                 } else if sid != dialog.current_sid {
-                    self.push_toast("已请求被控端切换到所选会话，请稍后重新连接", false);
+                    if let Some(options) = reconnect_options {
+                        self.windows_reconnect = Some(WindowsSessionReconnect {
+                            options,
+                            target_sid: sid,
+                            attempts: 1,
+                            state: WindowsReconnectState::WaitingDisconnect {
+                                tab_id: dialog.tab_id,
+                                disconnected_at: None,
+                                deadline: Instant::now() + Duration::from_secs(5),
+                            },
+                        });
+                        self.push_toast(
+                            "已请求被控端切换到所选 Windows 会话，正在等待切换并自动重连…",
+                            false,
+                        );
+                    } else {
+                        self.push_toast("已请求被控端切换到所选会话，请稍后重新连接", false);
+                    }
                 }
             }
             return;

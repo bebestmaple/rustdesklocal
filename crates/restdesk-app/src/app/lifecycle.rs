@@ -213,6 +213,27 @@ impl RustDeskLocalApp {
             }
         }
         for (id, reason) in ended_sessions {
+            // 选择非当前 Windows 会话后，原会话会因服务切换 worker 而断开：
+            // 此时不弹“会话已结束”，改为记录断开时间并进入自动重连流程
+            let switching_windows_session = matches!(
+                self.windows_reconnect.as_ref(),
+                Some(WindowsSessionReconnect {
+                    state: WindowsReconnectState::WaitingDisconnect { tab_id, .. },
+                    ..
+                }) if *tab_id == id
+            );
+            if switching_windows_session {
+                log::info!("Windows 会话切换：原会话已断开（{reason}），准备自动重连");
+                self.close_session(ctx, id);
+                if let Some(reconnect) = self.windows_reconnect.as_mut()
+                    && let WindowsReconnectState::WaitingDisconnect {
+                        disconnected_at, ..
+                    } = &mut reconnect.state
+                {
+                    *disconnected_at = Some(Instant::now());
+                }
+                continue;
+            }
             self.close_session(ctx, id);
             self.push_toast(format!("远程会话已结束：{reason}"), true);
         }
@@ -220,6 +241,7 @@ impl RustDeskLocalApp {
         for id in switch_back_ids {
             self.request_switch_sides_for(ctx, id, true);
         }
+        self.poll_windows_reconnect(ctx);
         self.sync_discovery();
         // 刷新统一状态快照：本地模式直接构建，服务模式经 IPC 拉取；
         // 快照中的聊天记录与受信任设备事件在这里被消费

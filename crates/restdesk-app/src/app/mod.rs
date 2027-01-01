@@ -145,6 +145,8 @@ struct PendingConnect {
     rdp: Option<RdpConnectInfo>,
     /// 端口转发会话用于创建跨目标映射独立登录的参数模板
     port_forward_auth: Option<crate::session::port_forward::PortForwardAuthTemplate>,
+    /// 本次连接的完整参数副本（成功后挂在会话标签上用于 Windows 会话切换自动重连）
+    reconnect_options: ConnectOptions,
 }
 
 /// 切换控制端后反向回连的后台线程接收端。
@@ -171,6 +173,31 @@ struct WindowsSessionDialog {
     sessions: Vec<restdesk_protocol::WindowsSession>,
     /// 被控端当前进程所在会话
     current_sid: u32,
+}
+
+/// 选择非当前 Windows 会话后的自动重连阶段（参照 RustDesk 重连时沿用同一会话
+/// `selected_windows_session_id`，切换完成后自动回到所选会话，无需用户手动再连）。
+enum WindowsReconnectState {
+    /// 等待原会话因服务切换 worker 而断开
+    WaitingDisconnect {
+        tab_id: u64,
+        disconnected_at: Option<Instant>,
+        deadline: Instant,
+    },
+    /// 断开后等待服务切换完成再发起重连
+    WaitingDelay { ready_at: Instant },
+    /// 后台重连线程进行中
+    Connecting {
+        rx: Receiver<Result<ClientSession, ConnectError>>,
+    },
+}
+
+/// 自动重连上下文：保留首次连接参数与目标会话编号（仅内存保存，关闭会话即释放）。
+struct WindowsSessionReconnect {
+    options: ConnectOptions,
+    target_sid: u32,
+    attempts: u8,
+    state: WindowsReconnectState,
 }
 
 /// 底部短暂提示。
@@ -223,6 +250,8 @@ pub struct RustDeskLocalApp {
     connect_dialog: Option<ConnectDialog>,
     /// 多 Windows 登录会话选择对话框（参照 RustDesk “Multiple Windows sessions found”）
     windows_session_dialog: Option<WindowsSessionDialog>,
+    /// 选择非当前 Windows 会话后的自动重连状态
+    windows_reconnect: Option<WindowsSessionReconnect>,
     /// 独立的 RDP 设置对话框（设备卡片右键菜单打开）
     rdp_settings_dialog: Option<RdpSettingsDialog>,
     connecting: Option<PendingConnect>,
@@ -431,6 +460,7 @@ impl RustDeskLocalApp {
             next_session_id: 1,
             connect_dialog: None,
             windows_session_dialog: None,
+            windows_reconnect: None,
             rdp_settings_dialog: None,
             connecting: None,
             switch_connecting: None,

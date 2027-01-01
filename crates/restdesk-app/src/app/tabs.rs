@@ -12,6 +12,8 @@ pub(super) struct SessionTab {
     pub id: u64,
     /// 该标签对应的远程会话视图
     pub view: SessionView,
+    /// 建立本会话时的连接参数（仅内存保存，用于 Windows 会话切换后的自动重连）
+    pub reconnect: Option<ConnectOptions>,
 }
 
 /// 标签栏交互动作（绘制结束后统一执行，避免与标签状态借用冲突）。
@@ -138,9 +140,19 @@ impl RustDeskLocalApp {
     }
 
     /// 添加一个已连接的远程会话标签并切换到它。
-    pub(super) fn add_session_tab(&mut self, ctx: &egui::Context, id: u64, view: SessionView) {
+    pub(super) fn add_session_tab(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        view: SessionView,
+        reconnect: Option<ConnectOptions>,
+    ) {
         self.deactivate_active_session(ctx);
-        self.sessions.push(SessionTab { id, view });
+        self.sessions.push(SessionTab {
+            id,
+            view,
+            reconnect,
+        });
         self.active_session = Some(id);
         ctx.request_repaint();
     }

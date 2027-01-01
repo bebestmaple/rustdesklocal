@@ -331,3 +331,53 @@ fn 服务模式快照待回连任务经桌面回连参数完成免密切换与�
     let _ = std::fs::remove_dir_all(&recv_a);
     let _ = std::fs::remove_dir_all(&recv_b);
 }
+
+#[test]
+fn windows会话切换重连动作判定() {
+    use super::connect::{WindowsReconnectAction, windows_reconnect_action};
+    use restdesk_protocol::{ConnType, SessionInfo, WindowsSession, WindowsSessions};
+
+    let info_with = |current_sid: u32, sids: &[u32]| SessionInfo {
+        windows_sessions: Some(WindowsSessions {
+            sessions: sids
+                .iter()
+                .map(|sid| WindowsSession {
+                    sid: *sid,
+                    name: format!("会话 {sid}"),
+                })
+                .collect(),
+            current_sid,
+        }),
+        device_id: "123456789".to_string(),
+        hostname: "HOST".to_string(),
+        screen_width: 1920,
+        screen_height: 1080,
+        fps: 30,
+        quality: 80,
+        display_index: 0,
+        displays: Vec::new(),
+        conn_type: ConnType::Desktop,
+    };
+
+    // 重连到新 worker 所在目标会话：自动发送 SelectedSid 继续推流
+    assert_eq!(
+        windows_reconnect_action(&info_with(2, &[1, 2]), 2),
+        WindowsReconnectAction::AutoSelect
+    );
+    // 仍连在旧 worker 上且目标会话仍存在：再次请求切换并等待重连
+    assert_eq!(
+        windows_reconnect_action(&info_with(1, &[1, 2]), 2),
+        WindowsReconnectAction::SwitchAgain
+    );
+    // 目标会话已不存在或单会话：不再重试，保留当前连接
+    assert_eq!(
+        windows_reconnect_action(&info_with(1, &[1]), 2),
+        WindowsReconnectAction::Continue
+    );
+    let mut no_sessions = info_with(1, &[1]);
+    no_sessions.windows_sessions = None;
+    assert_eq!(
+        windows_reconnect_action(&no_sessions, 2),
+        WindowsReconnectAction::Continue
+    );
+}
