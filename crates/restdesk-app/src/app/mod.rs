@@ -291,6 +291,8 @@ pub struct RustDeskLocalApp {
     settings_auto_disconnect_timeout: u64,
     /// 设置页：仅当主窗口打开时允许连接（对应 RustDesk `allow-only-conn-window-open`）
     settings_only_allow_conn_window_open: bool,
+    /// 设置页：关闭多个远程标签前确认（对应 RustDesk `enable-confirm-closing-tabs`）
+    settings_confirm_closing_tabs: bool,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -308,6 +310,8 @@ pub struct RustDeskLocalApp {
     settings_totp_secret: String,
     /// 设置页：一次性密码长度（6/8/10）
     settings_one_time_len: u8,
+    /// 设置页：一次性密码是否仅使用数字（对应 RustDesk `allow-numeric-one-time-password`）
+    settings_allow_numeric_otp: bool,
     /// 设置页：密码验证方式
     settings_verification: VerificationMethod,
     /// 设置页：连接审批方式
@@ -348,6 +352,12 @@ pub struct RustDeskLocalApp {
     tray: Option<Tray>,
     /// 是否已由用户选择“退出 RustDeskLocal”（区分关闭到托盘）
     quitting: bool,
+    /// 自动更新重启、提权重启等程序发起的退出无需“关闭多个标签确认”
+    skip_close_confirm: bool,
+    /// 关闭窗口确认断开多个远程标签的对话框
+    close_tabs_confirm_open: bool,
+    /// 对话框中“关闭多个标签前确认”复选框值
+    close_tabs_confirm_keep: bool,
     /// 启动隐藏到托盘是否已执行
     startup_hidden: bool,
     /// 当前是否已向系统申请会话期间保持常亮
@@ -415,6 +425,7 @@ impl RustDeskLocalApp {
             settings_enable_trusted_devices: cfg.enable_trusted_devices,
             settings_totp_secret: cfg.totp_secret.clone(),
             settings_one_time_len: cfg.one_time_password_len,
+            settings_allow_numeric_otp: cfg.allow_numeric_one_time_password,
             settings_verification: cfg.verification_method,
             settings_approval: cfg.approval_mode,
             settings_permissions: cfg.host_permissions,
@@ -440,6 +451,7 @@ impl RustDeskLocalApp {
                 cfg.auto_disconnect_timeout_minutes
             },
             settings_only_allow_conn_window_open: cfg.only_allow_conn_window_open,
+            settings_confirm_closing_tabs: cfg.confirm_closing_tabs,
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),
@@ -460,6 +472,9 @@ impl RustDeskLocalApp {
             diagnostics_message: None,
             tray,
             quitting: false,
+            skip_close_confirm: false,
+            close_tabs_confirm_open: false,
+            close_tabs_confirm_keep: true,
             startup_hidden: false,
             keep_awake_active: false,
             settings_auto_update: cfg.auto_update_check,
@@ -654,6 +669,7 @@ impl eframe::App for RustDeskLocalApp {
         self.show_connect_dialog(&ctx);
         self.show_rdp_settings_dialog(&ctx);
         self.show_windows_session_dialog(&ctx);
+        self.show_close_tabs_confirm_dialog(&ctx);
         self.show_toast(&ctx);
         // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件
         ctx.request_repaint_after(std::time::Duration::from_millis(300));

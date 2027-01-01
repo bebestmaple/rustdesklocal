@@ -26,6 +26,11 @@ enum TabBarAction {
     NewConnection,
 }
 
+/// 关闭窗口退出应用前是否需要确认断开多个远程标签（参照 RustDesk `enable-confirm-closing-tabs`）。
+pub(super) fn should_confirm_closing_tabs(open_tabs: usize, enabled: bool) -> bool {
+    enabled && open_tabs > 1
+}
+
 /// 生成会话标签标题：参照 RustDesk，以对端标识为主，主机名不重复时以 `@hostname` 追加。
 pub(super) fn tab_label(device_id: &str, host_name: &str) -> String {
     let id = device_id.trim();

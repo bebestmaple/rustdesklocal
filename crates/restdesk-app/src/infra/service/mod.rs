@@ -76,6 +76,7 @@ pub fn host_config_from_app(
     hc.identity_secret_hex = cfg.host_identity_secret.clone();
     hc.trusted_clients = cfg.trusted_clients.clone();
     hc.one_time_password_len = cfg.one_time_password_len;
+    hc.allow_numeric_one_time_password = cfg.allow_numeric_one_time_password;
     hc.verification = cfg.verification_method;
     hc.approval_mode = cfg.approval_mode;
     hc.permissions = cfg.host_permissions;
@@ -103,6 +104,9 @@ pub fn apply_live_settings(st: &HostState, cfg: &AppConfig) {
     st.set_encryption(cfg.encryption_mode);
     st.set_totp_secret(&cfg.totp_secret);
     st.set_trusted_clients(cfg.trusted_clients.clone());
+    if st.allow_numeric_one_time_password() != cfg.allow_numeric_one_time_password {
+        st.set_allow_numeric_one_time_password(cfg.allow_numeric_one_time_password);
+    }
     if st.one_time_password_len() != cfg.one_time_password_len {
         st.set_one_time_password_len(cfg.one_time_password_len);
     }
@@ -248,6 +252,8 @@ mod tests {
         assert!(!hc.auto_disconnect, "默认不自动关闭不活跃会话");
         assert_eq!(hc.auto_disconnect_timeout_minutes, 10);
         assert!(!hc.only_allow_conn_window_open);
+        assert!(hc.enable_trusted_devices);
+        assert!(!hc.allow_numeric_one_time_password);
         assert_eq!(hc.recording_dir, PathBuf::from("REC"));
         cfg.dxgi_capture = false;
         cfg.adaptive_bitrate = false;
@@ -259,6 +265,7 @@ mod tests {
         cfg.only_allow_conn_window_open = true;
         cfg.id_whitelist = vec!["111222333".into(), "987654*".into()];
         cfg.enable_trusted_devices = false;
+        cfg.allow_numeric_one_time_password = true;
         let hc_off = host_config_from_app(&cfg, "PC", PathBuf::from("TMP"), PathBuf::from("REC"));
         assert!(!hc_off.dxgi_capture);
         assert!(!hc_off.adaptive_bitrate);
@@ -270,6 +277,7 @@ mod tests {
         assert!(hc_off.only_allow_conn_window_open);
         assert_eq!(hc_off.id_whitelist, vec!["111222333", "987654*"]);
         assert!(!hc_off.enable_trusted_devices);
+        assert!(hc_off.allow_numeric_one_time_password);
         assert_eq!(hc_off.recording_dir, PathBuf::from("REC"));
 
         // 用临时端口启动真实被控端验证热更新（不创建任何采集源）
@@ -287,6 +295,13 @@ mod tests {
         assert!(svc.state().only_allow_conn_window_open());
         assert_eq!(svc.state().id_whitelist(), vec!["111222333", "987654*"]);
         assert!(!svc.state().enable_trusted_devices());
+        assert!(svc.state().allow_numeric_one_time_password());
+        assert!(
+            svc.state()
+                .one_time_password()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        );
         assert_eq!(svc.state().recording_dir(), PathBuf::from("REC"));
         cfg.dxgi_capture = true;
         cfg.adaptive_bitrate = true;
@@ -298,6 +313,7 @@ mod tests {
         cfg.only_allow_conn_window_open = false;
         cfg.id_whitelist.clear();
         cfg.enable_trusted_devices = true;
+        cfg.allow_numeric_one_time_password = false;
         apply_live_settings(&svc.state(), &cfg);
         assert!(svc.state().dxgi_capture());
         assert!(svc.state().adaptive_bitrate());
@@ -310,6 +326,10 @@ mod tests {
         assert!(!svc.state().only_allow_conn_window_open());
         assert!(svc.state().id_whitelist().is_empty());
         assert!(svc.state().enable_trusted_devices());
+        assert!(!svc.state().allow_numeric_one_time_password());
+        assert!(svc.state().one_time_password().bytes().all(|b| {
+            (b.is_ascii_lowercase() || b.is_ascii_digit()) && ![b'0', b'1', b'l', b'o'].contains(&b)
+        }));
     }
 
     #[test]

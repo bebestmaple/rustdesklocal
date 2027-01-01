@@ -352,12 +352,74 @@ impl RustDeskLocalApp {
         // 托盘菜单“退出 RustDeskLocal”：直接走正常关闭流程，不再拦截至托盘
         if system_integration::tray_quit_requested() {
             self.quitting = true;
-            return;
         }
-        if self.cfg.minimize_to_tray && self.tray.is_some() && !self.quitting {
+        let can_hide_to_tray = self.cfg.minimize_to_tray && self.tray.is_some() && !self.quitting;
+        if can_hide_to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             log::info!("主窗口已最小化到系统托盘，被控服务继续运行");
+            return;
+        }
+        // 真正退出应用且打开了多个远程标签时，参照 RustDesk 询问是否断开全部设备；
+        // 程序发起的自动更新/提权重启不弹确认。
+        if !self.skip_close_confirm
+            && super::tabs::should_confirm_closing_tabs(
+                self.sessions.len(),
+                self.cfg.confirm_closing_tabs,
+            )
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.close_tabs_confirm_open {
+                self.close_tabs_confirm_keep = self.cfg.confirm_closing_tabs;
+                self.close_tabs_confirm_open = true;
+            }
+        }
+    }
+
+    /// 绘制“确认关闭多个远程会话标签”对话框（参照 RustDesk `closeConfirmDialog`）。
+    pub(super) fn show_close_tabs_confirm_dialog(&mut self, ctx: &egui::Context) {
+        if !self.close_tabs_confirm_open {
+            return;
+        }
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("断开所有设备？")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "当前有 {} 个远程会话标签，退出应用将断开全部设备。",
+                    self.sessions.len()
+                ));
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.close_tabs_confirm_keep, "关闭多个标签前确认");
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(theme::primary_button("确定")).clicked() {
+                        submit = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            self.close_tabs_confirm_open = false;
+            // 托盘“退出”先置了 quitting，取消后恢复普通关闭到托盘行为
+            self.quitting = false;
+            return;
+        }
+        if submit {
+            self.close_tabs_confirm_open = false;
+            self.cfg.confirm_closing_tabs = self.close_tabs_confirm_keep;
+            self.settings_confirm_closing_tabs = self.close_tabs_confirm_keep;
+            if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                log::warn!("保存关闭标签确认设置失败: {e}");
+            }
+            self.quitting = true;
+            self.skip_close_confirm = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -472,6 +534,7 @@ impl RustDeskLocalApp {
                     log::info!("自动更新安装完成，正在重新启动");
                     self.update_status = Some(("更新已安装，正在重新启动…".to_string(), true));
                     self.quitting = true;
+                    self.skip_close_confirm = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(e) => {
@@ -561,6 +624,7 @@ impl RustDeskLocalApp {
             new_cfg.trust_tokens_protected.clear();
         }
         new_cfg.one_time_password_len = self.settings_one_time_len;
+        new_cfg.allow_numeric_one_time_password = self.settings_allow_numeric_otp;
         new_cfg.verification_method = self.settings_verification;
         new_cfg.approval_mode = self.settings_approval;
         new_cfg.host_permissions = self.settings_permissions;
@@ -584,6 +648,7 @@ impl RustDeskLocalApp {
             self.settings_auto_disconnect_timeout
         };
         new_cfg.only_allow_conn_window_open = self.settings_only_allow_conn_window_open;
+        new_cfg.confirm_closing_tabs = self.settings_confirm_closing_tabs;
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();

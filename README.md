@@ -13,7 +13,7 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 ### 连接与安全
 
 - **局域网发现（可开关）**：UDP 广播自动发现在线设备（约 2 秒一次公告，6 秒无公告判离线），可在侧边栏「局域网设备」页勾选/取消「启用局域网自动发现」即时启停并持久化；关闭后仍可手动输入 IP 连接。支持「刷新」与手动添加单播发现目标。
-- **密码验证模式**：支持**随机一次性密码**（长度可选 6 / 8 / 10 位数字，可一键刷新；参照 RustDesk 临时密码语义，在手动刷新或重启前保持有效，不因成功登录轮换，便于端口转发多映射等建立多条独立登录会话）与**自定义永久密码**（6-64 字符，使用同目录 `config.key` 经 ChaCha20-Poly1305 加密保存，不落盘明文）；验证方式可选「仅随机密码 / 仅永久密码 / 两者均可」，挑战-响应 HMAC-SHA256，密码不在网络上明文传输。
+- **密码验证模式**：支持**随机一次性密码**（长度可选 6 / 8 / 10 位，参照 RustDesk 默认使用不含易混淆字符 0/1/l/o 的小写字母与数字；设置页可勾选「数字一次性密码」对应 `allow-numeric-one-time-password`，开启后仅使用 0-9 数字；可一键刷新；参照 RustDesk 临时密码语义，在手动刷新或重启前保持有效，不因成功登录轮换，便于端口转发多映射等建立多条独立登录会话）与**自定义永久密码**（6-64 字符，使用同目录 `config.key` 经 ChaCha20-Poly1305 加密保存，不落盘明文）；验证方式可选「仅随机密码 / 仅永久密码 / 两者均可」，挑战-响应 HMAC-SHA256，密码不在网络上明文传输。
 - **连接审批**：可选「仅密码验证 / 密码 + 本机点击同意 / 仅点击同意」。选择点击同意时，被控端本机界面会弹出待审批卡片（显示来源 IP 与主控端名称，60 秒超时），被控端操作者可接受或拒绝；拒绝、超时都会向主控端返回明确原因。
 - **会话权限控制**：可分别开关「键鼠控制 / 剪贴板 / 文件传输 / 隐私屏 / 远程音频 / 会话录制 / 查看摄像头 / 远程终端 / 端口转发 / 阻止用户输入」，既可作为新连接的默认权限，也可在已建立的会话中由被控端切换；键鼠、剪贴板、文件、隐私屏、远程音频与会话录制的切换均立即生效（参照 RustDesk 的 `PermissionInfo` 推送：会话中收回「键鼠控制」权限时被控端立即补发已按下按键与鼠标键的抬起事件，并周期清理超过 360 秒的粘键，避免远端卡键；文件传输会话中收回「文件传输」权限时主控端主动断开连接；会话中收回「会话录制」权限时主控端立即停止已开启的录制并同步按钮状态；收回「阻止用户输入」或「键鼠控制」权限时会自动恢复被控端本机输入并回执），查看摄像头会话中仅允许切换「会话录制」权限。
 - **IP 白名单 / 黑名单**：支持单个 IPv4/IPv6 地址、CIDR（如 `192.168.2.0/24`、`fd00::/8`）与 IPv4 通配符（如 `192.168.1.*`），黑名单优先，白名单留空表示不限制；被拒绝的连接在密码校验前即被拦截。
@@ -78,6 +78,7 @@ RustDeskLocal 是一个**仅供本地局域网使用**的远程桌面软件，�
 - **传入会话移除桌面壁纸 / 自动断开不活跃会话 / 仅主窗口打开时允许连接（参照 RustDesk）**：设置页「远程会话默认选项」新增「传入会话时移除桌面壁纸」（对应 llow-remove-wallpaper，桌面会话授权后清空壁纸并在会话结束时恢复）、「自动关闭不活跃的会话」与超时分钟数（对应 llow-auto-disconnect / uto-disconnect-timeout，默认关闭，超时 0 按 10 分钟回退，键鼠输入、聊天、会话选项与切换显示器刷新活动时间，仅桌面会话生效）、以及后台服务模式下的「仅当主窗口打开时允许连接」（对应 llow-only-conn-window-open，仅安装后台服务后显示，检测同一桌面会话中是否存在当前程序的其它顶层窗口，未打开时拒绝传入连接）；壁纸操作使用 Windows SystemParametersInfoW 并在读取失败时回退当前用户注册表 BackgroundHistoryPath0。
 - **双重认证（2FA）、受信任设备与 ID 白名单**：参照 RustDesk，可启用 TOTP 动态验证码校验（RFC 6238，Base32 密钥经本机密钥加密保存），主控端连接时需额外输入身份验证器中的 6 位验证码；通过验证时可勾选「记住此设备（30 天）」，被控端仅保存令牌摘要，设置页可查看与移除受信任设备，期间该主控端免验证码连接。设置页「受信任设备」提供「启用受信任设备」总开关（对应 `enable-trusted-devices`，默认开启；关闭立即清空已有受信任设备与令牌，重新开启后需重新验证并记住设备）。设置页安全设置提供「ID 白名单」（对应 `id_whitelist`，每行一条，留空不限制，支持 `*`/`?` 通配符；被控端在认证前及切换控制端免密回连时均校验，不匹配返回「本机设备码不在被控端 ID 白名单内」，并对失败次数做 1 分钟/累计限流）。
 - **设置解锁 PIN**：参照 RustDesk「使用 PIN 码解锁设置」（`unlock-pin`），已安装后台服务时可为设置页设置至少 4 个字符的 PIN 码（加密保存），每次启动进入设置页需先输入 PIN 解锁，留空保存可关闭；未安装后台服务时仅保存配置、不锁定当前本地设置。
+- **关闭多个标签前确认**：参照 RustDesk「Confirm before closing multiple tabs」（`enable-confirm-closing-tabs`，默认开启），退出应用时若打开多个远程会话标签，弹窗确认是否断开全部设备，并可在弹窗中取消勾选「关闭多个标签前确认」或于设置页关闭该选项；关闭单个标签、关闭到托盘、自动更新/提权重启不弹该确认。
 - **端口转发**：参照 RustDesk 的独立 `ConnType::PortForward` 连接与本地端口转发页面。连接对话框勾选「端口转发」并填写主会话远端目标（默认 `localhost:3389`）；登录时被控端校验 `tunnel` 权限并绑定该目标，会话仅保留端口转发权限且只接受 `PortForwardChannel` 与心跳/断开帧，不采集屏幕、不启动推流/剪贴板/音频/聊天。主控端专用界面每行填写本地端口、远端主机与远端端口添加映射（远端主机与登录目标相同则复用主会话隧道，其它目标参照 RustDesk 为每条映射建立独立 `ConnType::PortForward` 登录会话与独立本地监听），通过 `PortForwardChannel` 多路复用承载多条通道并带 64 KiB 初始 / 256 KiB 通道窗口流控与 128 KiB 帧长上限；每次打开通道都校验与所在登录会话目标一致且权限实时有效，不一致返回「端口转发目标未授权」；会话中关闭「端口转发」权限会实时拒绝新通道并保留已建立通道；被控端只允许连接私有/回环地址。映射按设备键持久化，连接中或失败的规则保留在页面并显示原因。
 - **RDP 转发**：参照 RustDesk 的独立 `ConnType::Rdp` 连接与 `port_forward::run_rdp`/`listen(port=0)` 行为。连接对话框勾选「RDP」后可填写被控端 RDP 端口（默认 3389）、用户名与可选密码；设备/收藏/最近卡片右键菜单提供「RDP」与「RDP 设置…」入口（设置按地址加密保存）。登录复用端口转发隧道并绑定被控端 `localhost:<rdp_port>`（同时兼容 `RDP:0` 元目标规范到 `localhost:3389`），被控端仅校验隧道权限与目标合法性。连接成功后主控端监听临时回环端口并自动执行 `cmdkey /delete:localhost`（有凭据时写入 `/generic:localhost` 用户与密码），再用 `mstsc /v:localhost:<本地端口>` 打开系统远程桌面；参照 RustDesk `set_rdp_window_title` 仅跟随本进程启动的 mstsc，每 500 ms 将包含 `localhost` 的窗口标题改写为设备码/主机名显示名直到其退出；专用 RDP 页面显示本地端口并提供「新建 RDP」按钮复用同一隧道再次打开窗口。RDP 端口、用户名与密码按远端地址保存，密码与其它敏感配置一样经跨平台 AEAD 加密落盘，不写明文。
 - **自动更新**：设置页可手动检查更新，也可开启启动时自动检查；从 GitHub Releases 读取签名更新元数据（`rustdesklocal-update.json` 与 `.sig`），验证 Ed25519 签名后下载新版 `RustDeskLocal.exe`，按签名元数据校验大小与 SHA256，替换当前程序后自动重启（仅 Windows）。
@@ -221,7 +222,7 @@ RustDeskLocal --help / -h                  打印帮助
 | 自检证据帧与报告 | `--selftest` 时由 `--out` 指定，默认 `selftest-output\` |
 | 脱敏诊断包 | 设置页「导出诊断包…」选择位置，或 `--export-diagnostics <输出.zip>`；可离线解压查看，不含密码、密钥、设备码、主机名与 IP 地址 |
 
-配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（`aeadv1:<nonce_hex>:<ciphertext_hex>` 密文，密钥在同目录 `config.key`）、`one_time_password_len`、`verification_method`、`approval_mode`、`host_permissions`、`id_whitelist`、`enable_trusted_devices`（默认 `true`）、`ip_whitelist`、`ip_blacklist`、`unlock_pin_protected`、`fps`、`quality`、`dxgi_capture`（默认 `true`，是否使用 DirectX 捕获屏幕）、`adaptive_bitrate`（默认 `true`，是否启用自适应码率）、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`、`port_forwards`（按设备码保存的端口转发映射 `{local_port, remote_host, remote_port}` 列表）、`rdp_settings`（按远端地址保存的 RDP 设置 `{port, username}` 与经 `rdp_passwords_protected` 加密保存的密码）。永久密码、TOTP 密钥、被控端身份私钥、受信任设备令牌、解锁 PIN 与 RDP 密码均不写明文，仅接受跨平台 `aeadv1:` 密文；非法或无法解密的密文会被清空并告警。配置缺少新增字段时使用默认值（权限默认全部允许，`dxgi_capture` 与 `adaptive_bitrate` 默认开启）；非法字段加载时自动修正。
+配置字段：`device_id`、`control_port`、`discovery_port`、`discovery_enabled`、`fixed_password_protected`（`aeadv1:<nonce_hex>:<ciphertext_hex>` 密文，密钥在同目录 `config.key`）、`one_time_password_len`、`allow_numeric_one_time_password`（默认 `false`，参照 RustDesk 默认字母数字一次性密码；设为 `true` 仅使用数字）、`verification_method`、`approval_mode`、`host_permissions`、`id_whitelist`、`enable_trusted_devices`（默认 `true`）、`confirm_closing_tabs`（默认 `true`）、`ip_whitelist`、`ip_blacklist`、`unlock_pin_protected`、`fps`、`quality`、`dxgi_capture`（默认 `true`，是否使用 DirectX 捕获屏幕）、`adaptive_bitrate`（默认 `true`，是否启用自适应码率）、`encryption_mode`、`privacy_lock_input`、`text_input_mode`、`minimize_to_tray`、`start_minimized`、`favorites`、`recent`、`port_forwards`（按设备码保存的端口转发映射 `{local_port, remote_host, remote_port}` 列表）、`rdp_settings`（按远端地址保存的 RDP 设置 `{port, username}` 与经 `rdp_passwords_protected` 加密保存的密码）。永久密码、TOTP 密钥、被控端身份私钥、受信任设备令牌、解锁 PIN 与 RDP 密码均不写明文，仅接受跨平台 `aeadv1:` 密文；非法或无法解密的密文会被清空并告警。配置缺少新增字段时使用默认值（权限默认全部允许，`dxgi_capture` 与 `adaptive_bitrate` 默认开启）；非法字段加载时自动修正。
 
 ---
 
@@ -287,7 +288,7 @@ RustDeskLocal --help / -h                  打印帮助
 ## 测试
 
 ```powershell
-# 全量单元/集成测试（协议 96 + 传输 26 + 平台 106（+6 ignored）+ 被控端 96 + 主控端 103（16 单测 + 87 集成，另 +1 ignored）+ 录制 10 + 更新验签 10 + 桌面端 134 = 581 项通过；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；远程终端单元/集成测试见上；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
+# 全量单元/集成测试（协议 96 + 传输 26 + 平台 106（+6 ignored）+ 被控端 96 + 主控端 103（16 单测 + 87 集成，另 +1 ignored）+ 录制 10 + 更新验签 10 + 桌面端 135 = 582 项通过；另含 7 项需真实设备/交互桌面的 ignored 手动冒烟测试：2 项音频、2 项 DXGI/GDI 真实抓屏、2 项放大镜真实采集/隐私遮罩排除、1 项真实光标形状采集；远程终端单元/集成测试见上；Windows 下由 `.cargo/config.toml` runner 自动复制为 `target/test-bin/<稳定名称>.exe` 执行，避免每次改动生成不同哈希名测试包触发防火墙弹窗）
 cargo test --workspace
 
 # 构建发布版

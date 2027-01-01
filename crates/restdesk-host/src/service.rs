@@ -381,17 +381,34 @@ pub fn normalize_one_time_password_len(len: u8) -> u8 {
     }
 }
 
-/// 生成指定长度的数字随机访问密码（允许前导 0）。
-pub fn random_password_with_len(len: u8) -> String {
+/// 参照 RustDesk `CHARS`：不含易混淆字符 0/1/l/o 的小写字母与数字。
+const AUTO_PASSWORD_CHARS: &[u8] = b"23456789abcdefghijkmnpqrstuvwxyz";
+/// 参照 RustDesk `NUM_CHARS`：纯数字一次性密码字符集。
+const AUTO_NUMERIC_PASSWORD_CHARS: &[u8] = b"0123456789";
+
+/// 生成指定长度的随机访问密码。
+///
+/// 参照 RustDesk：默认使用不含 0/1/l/o 的小写字母与数字；`numeric` 为 `true` 时仅使用数字。
+pub fn random_password_with_mode(len: u8, numeric: bool) -> String {
     use rand::Rng;
     let len = normalize_one_time_password_len(len) as usize;
-    let modulus = 10u64.pow(len as u32);
+    let chars = if numeric {
+        AUTO_NUMERIC_PASSWORD_CHARS
+    } else {
+        AUTO_PASSWORD_CHARS
+    };
     let mut rng = rand::thread_rng();
-    let n: u64 = rng.gen_range(0..modulus);
-    format!("{n:0len$}")
+    (0..len)
+        .map(|_| chars[rng.gen_range(0..chars.len())] as char)
+        .collect()
 }
 
-/// 生成 6 位数字随机访问密码（允许前导 0）。
+/// 生成指定长度的随机访问密码（默认字母数字模式，参照 RustDesk `get_auto_password`）。
+pub fn random_password_with_len(len: u8) -> String {
+    random_password_with_mode(len, false)
+}
+
+/// 生成 6 位随机访问密码（默认字母数字模式）。
 pub fn random_password() -> String {
     random_password_with_len(6)
 }
@@ -444,6 +461,8 @@ pub struct HostConfig {
     pub password: String,
     /// 一次性密码长度（6/8/10）
     pub one_time_password_len: u8,
+    /// 一次性密码是否仅使用数字（参照 RustDesk `allow-numeric-one-time-password`，默认关闭）
+    pub allow_numeric_one_time_password: bool,
     /// 密码验证方式
     pub verification: VerificationMethod,
     /// 连接审批方式
@@ -495,6 +514,7 @@ impl HostConfig {
             recording_dir: default_recording_dir(),
             password: String::new(),
             one_time_password_len: 6,
+            allow_numeric_one_time_password: false,
             verification: VerificationMethod::Both,
             approval_mode: ApprovalMode::Password,
             permissions: Permissions::all(),
@@ -944,6 +964,8 @@ pub struct HostState {
     permanent_password: RwLock<String>,
     /// 一次性密码长度（6/8/10）
     one_time_len: AtomicU8,
+    /// 一次性密码是否仅使用数字（参照 RustDesk `allow-numeric-one-time-password`）
+    allow_numeric_one_time_password: AtomicBool,
     /// 访问密码验证方式
     verification: RwLock<VerificationMethod>,
     /// 连接审批方式
@@ -1033,6 +1055,7 @@ impl HostState {
             one_time_password: RwLock::new(pwd),
             permanent_password: RwLock::new(String::new()),
             one_time_len: AtomicU8::new(6),
+            allow_numeric_one_time_password: AtomicBool::new(false),
             verification: RwLock::new(VerificationMethod::Both),
             approval_mode: RwLock::new(ApprovalMode::Password),
             default_permissions: RwLock::new(Permissions::all()),
@@ -1372,6 +1395,18 @@ impl HostState {
         self.refresh_password()
     }
 
+    /// 一次性密码是否仅使用数字（参照 RustDesk `allow-numeric-one-time-password`）。
+    pub fn allow_numeric_one_time_password(&self) -> bool {
+        self.allow_numeric_one_time_password.load(Ordering::Relaxed)
+    }
+
+    /// 设置一次性密码字符集模式并按新模式轮换密码。
+    pub fn set_allow_numeric_one_time_password(&self, allow: bool) -> String {
+        self.allow_numeric_one_time_password
+            .store(allow, Ordering::Relaxed);
+        self.refresh_password()
+    }
+
     /// 设置永久密码（去首尾空白后长度需在 6..=64 之间；空串表示清除），成功返回 `true`。
     pub fn set_permanent_password(&self, pwd: &str) -> bool {
         let p = pwd.trim();
@@ -1397,16 +1432,18 @@ impl HostState {
         self.set_permanent_password(pwd)
     }
 
-    /// 生成并应用新的一次性密码（按配置长度），返回新密码。
+    /// 生成并应用新的一次性密码（按配置长度与字符集模式），返回新密码。
     pub fn refresh_password(&self) -> String {
         let old = self.one_time_password();
-        let mut p = random_password_with_len(self.one_time_password_len());
+        let len = self.one_time_password_len();
+        let numeric = self.allow_numeric_one_time_password();
+        let mut p = random_password_with_mode(len, numeric);
         // 随机结果与旧密码相同会导致主控端用旧密码仍能连上，重试确保真正轮换
         for _ in 0..8 {
             if p != old {
                 break;
             }
-            p = random_password_with_len(self.one_time_password_len());
+            p = random_password_with_mode(len, numeric);
         }
         *self
             .one_time_password
@@ -1996,7 +2033,8 @@ impl HostService {
         state.set_totp_secret(&config.totp_secret);
         state.set_enable_trusted_devices(config.enable_trusted_devices);
         state.set_trusted_clients(config.trusted_clients.clone());
-        // 一次性密码按配置长度生成；永久密码来自兼容字段 `password`
+        // 一次性密码按配置字符集与长度生成；永久密码来自兼容字段 `password`
+        state.set_allow_numeric_one_time_password(config.allow_numeric_one_time_password);
         state.set_one_time_password_len(config.one_time_password_len);
         state.set_permanent_password(&config.password);
         state.set_verification(config.verification);
@@ -2106,11 +2144,17 @@ mod tests {
     }
 
     #[test]
-    fn 随机密码满足六位数字格式() {
+    fn 随机密码默认使用字母数字且数字模式仅含数字() {
         for _ in 0..50 {
             let p = random_password();
             assert_eq!(p.len(), 6, "密码 {p} 长度不对");
-            assert!(p.bytes().all(|b| b.is_ascii_digit()), "密码 {p} 含非数字");
+            assert!(
+                p.bytes().all(|b| AUTO_PASSWORD_CHARS.contains(&b)),
+                "密码 {p} 不在 RustDesk 默认字符集内"
+            );
+            let n = random_password_with_mode(8, true);
+            assert_eq!(n.len(), 8);
+            assert!(n.bytes().all(|b| b.is_ascii_digit()), "密码 {n} 含非数字");
         }
     }
 
@@ -2399,13 +2443,22 @@ mod tests {
         let new_pwd = state.refresh_password();
         assert_eq!(new_pwd.len(), 6);
         assert_eq!(state.one_time_password(), new_pwd);
-        // 一次性密码长度 6/8/10 与非法值回退
+        // 一次性密码长度 6/8/10 与非法值回退（默认字母数字模式）
         for len in [6u8, 8, 10] {
             let p = state.set_one_time_password_len(len);
             assert_eq!(p.len(), len as usize);
-            assert!(p.bytes().all(|b| b.is_ascii_digit()));
+            assert!(p.bytes().all(|b| AUTO_PASSWORD_CHARS.contains(&b)));
             assert_eq!(state.one_time_password_len(), len);
         }
+        // 参照 RustDesk allow-numeric-one-time-password：开启后仅生成数字，关闭后恢复字母数字
+        assert!(!state.allow_numeric_one_time_password());
+        let numeric = state.set_allow_numeric_one_time_password(true);
+        assert!(state.allow_numeric_one_time_password());
+        assert_eq!(numeric.len(), 10);
+        assert!(numeric.bytes().all(|b| b.is_ascii_digit()));
+        let letters = state.set_allow_numeric_one_time_password(false);
+        assert!(!state.allow_numeric_one_time_password());
+        assert!(letters.bytes().all(|b| AUTO_PASSWORD_CHARS.contains(&b)));
         assert_eq!(state.set_one_time_password_len(7).len(), 6);
         assert_eq!(state.one_time_password_len(), 6);
 
@@ -2664,6 +2717,7 @@ mod tests {
         // 默认不设置永久密码，一次性密码由被控端启动时随机生成
         assert!(cfg.password.is_empty());
         assert_eq!(cfg.one_time_password_len, 6);
+        assert!(!cfg.allow_numeric_one_time_password);
         assert_eq!(cfg.approval_mode, ApprovalMode::Password);
         assert_eq!(cfg.permissions, Permissions::all());
         assert_eq!(

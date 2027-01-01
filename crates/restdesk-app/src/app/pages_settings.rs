@@ -21,7 +21,7 @@ impl RustDeskLocalApp {
                     ui.label(RichText::new("服务与画质").strong().size(15.0));
                     theme::help_icon(
                         ui,
-                        "一次性密码为 6/8/10 位数字，使用后自动轮换；永久密码为 6-64 个字符，使用本机密钥加密保存。优先加密：双方支持时启用 ChaCha20-Poly1305；一方强制、另一方关闭时拒绝连接。控制端口需重启后生效。",
+                        "一次性密码长度为 6/8/10 位，默认使用不含易混淆字符的小写字母与数字，可勾选「数字一次性密码」仅使用数字；使用后自动轮换；永久密码为 6-64 个字符，使用本机密钥加密保存。优先加密：双方支持时启用 ChaCha20-Poly1305；一方强制、另一方关闭时拒绝连接。控制端口需重启后生效。",
                     );
                 });
                 ui.add_space(6.0);
@@ -410,14 +410,26 @@ impl RustDeskLocalApp {
                     .spacing([18.0, 10.0])
                     .show(ui, |ui| {
                         ui.label("一次性密码长度");
-                        ui.horizontal(|ui| {
-                            for len in [6u8, 8, 10] {
-                                ui.radio_value(
-                                    &mut self.settings_one_time_len,
-                                    len,
-                                    format!("{len} 位"),
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                for len in [6u8, 8, 10] {
+                                    ui.radio_value(
+                                        &mut self.settings_one_time_len,
+                                        len,
+                                        format!("{len} 位"),
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_allow_numeric_otp,
+                                    "数字一次性密码",
                                 );
-                            }
+                                theme::help_icon(
+                                    ui,
+                                    "参照 RustDesk：勾选后一次性密码仅使用 0-9 数字；默认使用不含易混淆字符 0/1/l/o 的小写字母与数字。",
+                                );
+                            });
                         });
                         ui.end_row();
 
@@ -712,6 +724,16 @@ impl RustDeskLocalApp {
                 });
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.settings_minimize_tray, "关闭主窗口时最小化到系统托盘");
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.settings_confirm_closing_tabs,
+                        "关闭多个标签前确认",
+                    );
+                    theme::help_icon(
+                        ui,
+                        "打开多个远程会话标签时，退出应用前确认是否断开全部设备；关闭单个标签不受影响。",
+                    );
+                });
                 ui.checkbox(&mut self.settings_start_minimized, "启动后隐藏到系统托盘");
                 ui.checkbox(&mut self.settings_autostart, "开机自动启动");
             });
@@ -774,6 +796,7 @@ impl RustDeskLocalApp {
                         match system_integration::restart_elevated() {
                             Ok(()) => {
                                 self.quitting = true;
+                                self.skip_close_confirm = true;
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                             Err(e) => {

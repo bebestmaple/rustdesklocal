@@ -151,6 +151,9 @@ pub struct AppConfig {
     pub fixed_password_protected: String,
     /// 一次性密码长度（6/8/10，参照 RustDesk）
     pub one_time_password_len: u8,
+    /// 一次性密码是否仅使用数字（参照 RustDesk `allow-numeric-one-time-password`，默认关闭，
+    /// 关闭时使用不含 0/1/l/o 的小写字母与数字）
+    pub allow_numeric_one_time_password: bool,
     /// 访问密码验证方式（仅一次性 / 仅永久 / 两者）
     pub verification_method: VerificationMethod,
     /// 连接审批方式（密码 / 点击同意 / 密码+点击同意）
@@ -201,6 +204,9 @@ pub struct AppConfig {
     /// 仅当主窗口打开时允许连接（参照 RustDesk 的 `allow-only-conn-window-open`，仅后台服务模式生效）
     #[serde(default)]
     pub only_allow_conn_window_open: bool,
+    /// 关闭多个远程标签前确认（参照 RustDesk 的 `enable-confirm-closing-tabs`，默认开启）
+    #[serde(default = "default_true")]
+    pub confirm_closing_tabs: bool,
     /// 启用 RDP 会话共享（参照 RustDesk `share_rdp`：Windows 后台服务模式下允许多个登录会话，
     /// 主控端连接后可选择要共享的会话；默认开启）
     #[serde(default = "default_true")]
@@ -302,6 +308,7 @@ impl Default for AppConfig {
             fixed_password: String::new(),
             fixed_password_protected: String::new(),
             one_time_password_len: 6,
+            allow_numeric_one_time_password: false,
             verification_method: VerificationMethod::Both,
             approval_mode: ApprovalMode::Password,
             host_permissions: Permissions::all(),
@@ -321,6 +328,7 @@ impl Default for AppConfig {
             auto_disconnect: false,
             auto_disconnect_timeout_minutes: 10,
             only_allow_conn_window_open: false,
+            confirm_closing_tabs: true,
             share_rdp: true,
             recording_dir: String::new(),
             service_recording_dir: String::new(),
@@ -1322,6 +1330,7 @@ mod tests {
         assert!(cfg.recent.is_empty());
         // 新增的审批/权限/IP 规则字段使用安全默认值
         assert_eq!(cfg.one_time_password_len, 6);
+        assert!(!cfg.allow_numeric_one_time_password);
         assert_eq!(cfg.verification_method, VerificationMethod::Both);
         assert_eq!(cfg.approval_mode, ApprovalMode::Password);
         assert_eq!(cfg.host_permissions, Permissions::all());
@@ -1335,6 +1344,7 @@ mod tests {
         assert!(!cfg.auto_disconnect);
         assert_eq!(cfg.auto_disconnect_timeout_minutes, 10);
         assert!(!cfg.only_allow_conn_window_open);
+        assert!(cfg.confirm_closing_tabs);
         assert!(cfg.recording_dir.is_empty());
         assert!(cfg.service_recording_dir.is_empty());
     }

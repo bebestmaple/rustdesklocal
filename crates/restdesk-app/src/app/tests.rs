@@ -142,6 +142,15 @@ fn id白名单文本支持多种分隔与通配符并拒绝控制字符() {
 }
 
 #[test]
+fn 关闭多个标签确认规则参照rustdesk() {
+    use super::tabs::should_confirm_closing_tabs;
+    assert!(!should_confirm_closing_tabs(0, true));
+    assert!(!should_confirm_closing_tabs(1, true));
+    assert!(should_confirm_closing_tabs(2, true));
+    assert!(!should_confirm_closing_tabs(2, false));
+}
+
+#[test]
 fn 解锁pin长度限制与空值关闭() {
     assert_eq!(normalize_unlock_pin("  2468  ").unwrap(), "2468");
     assert_eq!(normalize_unlock_pin("   ").unwrap(), "");
