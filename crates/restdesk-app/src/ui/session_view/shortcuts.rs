@@ -245,7 +245,20 @@ impl SessionView {
                     self.set_notice("已切换为自适应显示");
                 }
             }
-            ShortcutAction::ViewModeOriginal | ShortcutAction::ViewModeAdaptive => {}
+            ShortcutAction::ViewModeCustom if !self.hide_toolbar.display_settings => {
+                if let SessionAction::ViewStyle(style) =
+                    self.set_view_style(RemoteViewStyle::Custom)
+                {
+                    self.pending_persist_action = Some(SessionAction::ViewStyle(style));
+                    self.set_notice(format!(
+                        "已切换为自定义比例显示（{}%）",
+                        self.custom_scale_percent
+                    ));
+                }
+            }
+            ShortcutAction::ViewModeOriginal
+            | ShortcutAction::ViewModeAdaptive
+            | ShortcutAction::ViewModeCustom => {}
         }
     }
 

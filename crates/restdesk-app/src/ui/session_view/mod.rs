@@ -81,6 +81,8 @@ pub enum SessionAction {
     ScrollStyle(crate::config::RemoteScrollStyle),
     /// 会话内修改边缘滚动触发厚度（像素，由主应用按对端持久化）
     EdgeScrollThickness(u16),
+    /// 会话内修改自定义显示比例百分比，并切换到自定义比例样式（由主应用按对端持久化）
+    CustomScalePercent(u16),
     /// 快捷键关闭当前会话标签（独立窗口会话则关闭该独立窗口）
     CloseTab,
     /// 快捷键切换到下一个主窗口标签页
@@ -112,17 +114,69 @@ pub fn preset_index(fps: u8, quality: u8, scale: u8) -> usize {
 /// RustDesk 滚动条厚度常量 `kScrollbarThickness`。
 pub const REMOTE_SCROLLBAR_THICKNESS: f32 = 12.0;
 
+/// 自定义显示比例范围与滑块映射常量（参照 RustDesk `consts.dart`）。
+/// 100% 位于滑块轨道 1/3 处：前 1/3 映射 5%..=100%，后 2/3 映射 100%..=1000%。
+pub const CUSTOM_SCALE_MIN_PERCENT: u16 = 5;
+pub const CUSTOM_SCALE_PIVOT_PERCENT: u16 = 100;
+pub const CUSTOM_SCALE_MAX_PERCENT: u16 = 1000;
+pub const CUSTOM_SCALE_PIVOT_POS: f32 = 1.0 / 3.0;
+pub const CUSTOM_SCALE_DETENT_EPSILON: f32 = 0.006;
+
+/// 把自定义显示比例限制在 5..=1000。
+pub fn clamp_custom_scale_percent(percent: i32) -> u16 {
+    percent.clamp(
+        CUSTOM_SCALE_MIN_PERCENT as i32,
+        CUSTOM_SCALE_MAX_PERCENT as i32,
+    ) as u16
+}
+
+/// 滑块位置（0..=1）映射为自定义显示比例，靠近 1/3 轨道时吸附到 100%。
+pub fn custom_scale_pos_to_percent(pos: f32) -> u16 {
+    let raw = if pos.is_finite() {
+        pos.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let min = CUSTOM_SCALE_MIN_PERCENT as f32;
+    let pivot = CUSTOM_SCALE_PIVOT_PERCENT as f32;
+    if (raw - CUSTOM_SCALE_PIVOT_POS).abs() <= CUSTOM_SCALE_DETENT_EPSILON {
+        return CUSTOM_SCALE_PIVOT_PERCENT;
+    }
+    let max = CUSTOM_SCALE_MAX_PERCENT as f32;
+    let percent = if raw <= CUSTOM_SCALE_PIVOT_POS {
+        min + (raw / CUSTOM_SCALE_PIVOT_POS) * (pivot - min)
+    } else {
+        pivot + ((raw - CUSTOM_SCALE_PIVOT_POS) / (1.0 - CUSTOM_SCALE_PIVOT_POS)) * (max - pivot)
+    };
+    clamp_custom_scale_percent(percent.round() as i32)
+}
+
+/// 自定义显示比例映射为滑块位置（0..=1），100% 位于 1/3 处。
+pub fn custom_scale_percent_to_pos(percent: u16) -> f32 {
+    let p = clamp_custom_scale_percent(percent as i32) as f32;
+    let min = CUSTOM_SCALE_MIN_PERCENT as f32;
+    let pivot = CUSTOM_SCALE_PIVOT_PERCENT as f32;
+    let max = CUSTOM_SCALE_MAX_PERCENT as f32;
+    if p <= pivot {
+        (p - min) / (pivot - min) * CUSTOM_SCALE_PIVOT_POS
+    } else {
+        CUSTOM_SCALE_PIVOT_POS + (p - pivot) / (max - pivot) * (1.0 - CUSTOM_SCALE_PIVOT_POS)
+    }
+}
+
 /// 计算远程画面在画布中的显示矩形与可滚动范围。
 ///
 /// - 自适应样式按比例缩放并居中；
 /// - 原始样式按远端像素与本机物理像素 1:1 显示（逻辑尺寸除以 `pixels_per_point`）；
-/// - 原始样式溢出且滚动方式为滚动条或边缘滚动时，从左上角按 `scroll` 偏移裁切显示；
+/// - 自定义比例样式按百分比缩放（物理像素 = 远端像素 × 百分比 / 100）；
+/// - 原始/自定义样式溢出且滚动方式为滚动条或边缘滚动时，从左上角按 `scroll` 偏移裁切显示；
 /// - 自动模式或未溢出时居中显示。
 pub fn layout_remote_image(
     canvas: Rect,
     frame_w: u32,
     frame_h: u32,
     view_style: RemoteViewStyle,
+    custom_scale_percent: u16,
     scroll_style: RemoteScrollStyle,
     pixels_per_point: f32,
     scroll: egui::Vec2,
@@ -134,13 +188,19 @@ pub fn layout_remote_image(
             let scale = (canvas.width() / fw).min(canvas.height() / fh);
             egui::vec2(fw * scale, fh * scale)
         }
-        RemoteViewStyle::Original => {
+        RemoteViewStyle::Original | RemoteViewStyle::Custom => {
             let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
                 pixels_per_point.max(0.25)
             } else {
                 1.0
             };
-            egui::vec2(fw / ppp, fh / ppp)
+            let scale = match view_style {
+                RemoteViewStyle::Custom => {
+                    clamp_custom_scale_percent(custom_scale_percent as i32) as f32 / 100.0
+                }
+                _ => 1.0,
+            };
+            egui::vec2(fw * scale / ppp, fh * scale / ppp)
         }
     };
     let max_scroll = egui::vec2(
@@ -1127,6 +1187,8 @@ pub struct SessionView {
     scale: u8,
     /// 当前显示样式（参照 RustDesk `view-style`）
     view_style: RemoteViewStyle,
+    /// 自定义显示比例百分比（5..=1000，参照 RustDesk `custom_scale_percent`）
+    custom_scale_percent: u16,
     /// 当前滚动方式（参照 RustDesk `scroll-style`）
     scroll_style: RemoteScrollStyle,
     /// 边缘滚动触发厚度（像素，参照 RustDesk `edge-scroll-edge-thickness`）
@@ -1439,6 +1501,7 @@ impl SessionView {
             quality,
             scale: 100,
             view_style: RemoteViewStyle::Adaptive,
+            custom_scale_percent: 100,
             scroll_style: RemoteScrollStyle::Auto,
             edge_scroll_edge_thickness: crate::config::DEFAULT_EDGE_SCROLL_THICKNESS,
             scroll_offsets: HashMap::new(),
@@ -1545,10 +1608,12 @@ impl SessionView {
     pub fn apply_display_config(
         &mut self,
         view_style: RemoteViewStyle,
+        custom_scale_percent: u16,
         scroll_style: RemoteScrollStyle,
         edge_scroll_edge_thickness: u16,
     ) {
         self.view_style = view_style;
+        self.custom_scale_percent = clamp_custom_scale_percent(custom_scale_percent as i32);
         self.scroll_style = scroll_style;
         self.edge_scroll_edge_thickness = edge_scroll_edge_thickness.clamp(
             crate::config::EDGE_SCROLL_THICKNESS_MIN,
@@ -1575,6 +1640,18 @@ impl SessionView {
         self.scroll_style = style;
         self.reset_remote_scroll();
         SessionAction::ScrollStyle(style)
+    }
+
+    /// 修改自定义显示比例；参照 RustDesk `_applyScale`，修改时若当前不是自定义比例则同时切换过去。
+    pub(super) fn set_custom_scale_percent(&mut self, percent: u16) -> SessionAction {
+        let percent = clamp_custom_scale_percent(percent as i32);
+        if percent == self.custom_scale_percent && self.view_style == RemoteViewStyle::Custom {
+            return SessionAction::None;
+        }
+        self.custom_scale_percent = percent;
+        self.view_style = RemoteViewStyle::Custom;
+        self.reset_remote_scroll();
+        SessionAction::CustomScalePercent(percent)
     }
 
     /// 修改边缘滚动触发厚度（像素）并返回需要按对端持久化的动作。

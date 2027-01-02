@@ -805,6 +805,13 @@ impl RustDeskLocalApp {
                     state.edge_scroll_edge_thickness = Some(thickness);
                 });
             }
+            SessionAction::CustomScalePercent(percent) => {
+                let percent = crate::ui::session_view::clamp_custom_scale_percent(percent as i32);
+                self.update_peer_display_state(id, |state| {
+                    state.view_style = Some(crate::config::RemoteViewStyle::Custom);
+                    state.custom_scale_percent = Some(percent);
+                });
+            }
             SessionAction::CloseTab => self.close_session(ctx, id),
             SessionAction::SwitchTabNext => self.switch_tab_by(ctx, id, true),
             SessionAction::SwitchTabPrev => self.switch_tab_by(ctx, id, false),

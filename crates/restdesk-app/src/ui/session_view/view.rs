@@ -3,7 +3,7 @@ use super::*;
 impl SessionView {
     /// 更新指定会话窗口的滚动偏移并计算画面显示矩形与滚动条布局。
     ///
-    /// 仅在原始比例且画面溢出画布时生效：滚动条模式处理轨道/滑块拖动与点击，
+    /// 仅在原始比例或自定义比例且画面溢出画布时生效：滚动条模式处理轨道/滑块拖动与点击，
     /// 边缘滚动模式在指针进入内区激活后按靠近边缘的深度持续滚动。
     pub(super) fn update_remote_scroll_and_layout(
         &mut self,
@@ -25,6 +25,7 @@ impl SessionView {
             frame_w,
             frame_h,
             self.view_style,
+            self.custom_scale_percent,
             self.scroll_style,
             ppp,
             egui::Vec2::ZERO,
@@ -35,7 +36,11 @@ impl SessionView {
         }
         let mut scroll = stored_scroll;
         let mut bar_layouts = None;
-        if self.view_style == RemoteViewStyle::Original && overflow {
+        if matches!(
+            self.view_style,
+            RemoteViewStyle::Original | RemoteViewStyle::Custom
+        ) && overflow
+        {
             match self.scroll_style {
                 RemoteScrollStyle::Bar => {
                     if let Some((v_track, v_thumb, h_track, h_thumb)) =
@@ -128,6 +133,7 @@ impl SessionView {
             frame_w,
             frame_h,
             self.view_style,
+            self.custom_scale_percent,
             self.scroll_style,
             ppp,
             scroll,
@@ -740,7 +746,49 @@ impl SessionView {
                                     display_action = Some(self.set_view_style(style));
                                 }
                             }
-                            if self.view_style == RemoteViewStyle::Original {
+                            // 参照 RustDesk 工具条：自定义比例样式下展开 - / 滑块 / + 比例调节，
+                            // 拖动或点击时若当前不是自定义比例则同时切换过去
+                            if self.view_style == RemoteViewStyle::Custom {
+                                ui.separator();
+                                ui.set_min_width(260.0);
+                                ui.horizontal(|ui| {
+                                    let mut percent = self.custom_scale_percent;
+                                    let mut changed = false;
+                                    if ui
+                                        .small_button("－")
+                                        .on_hover_text("缩小")
+                                        .clicked()
+                                    {
+                                        percent = clamp_custom_scale_percent(percent as i32 - 1);
+                                        changed = true;
+                                    }
+                                    let mut pos = custom_scale_percent_to_pos(percent);
+                                    let res = ui.add(
+                                        egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false),
+                                    );
+                                    if res.changed() {
+                                        percent = custom_scale_pos_to_percent(pos);
+                                        changed = true;
+                                    }
+                                    ui.label(format!("{percent}%"));
+                                    if ui
+                                        .small_button("＋")
+                                        .on_hover_text("放大")
+                                        .clicked()
+                                    {
+                                        percent = clamp_custom_scale_percent(percent as i32 + 1);
+                                        changed = true;
+                                    }
+                                    if changed {
+                                        display_action =
+                                            Some(self.set_custom_scale_percent(percent));
+                                    }
+                                });
+                            }
+                            if matches!(
+                                self.view_style,
+                                RemoteViewStyle::Original | RemoteViewStyle::Custom
+                            ) {
                                 ui.separator();
                                 ui.label(theme::muted("滚动方式"));
                                 for style in RemoteScrollStyle::ALL {

@@ -107,6 +107,7 @@ impl RustDeskLocalApp {
         let state = self.cfg.peer_display_state(&peer_key);
         view.apply_display_config(
             state.view_style.unwrap_or(self.cfg.view_style),
+            state.custom_scale_percent.unwrap_or(100),
             state.scroll_style.unwrap_or(self.cfg.scroll_style),
             state
                 .edge_scroll_edge_thickness

@@ -89,6 +89,8 @@ pub enum ShortcutAction {
     ViewModeOriginal,
     /// 切换为自适应显示（对应 RustDesk `view_mode_adaptive`）
     ViewModeAdaptive,
+    /// 切换为自定义比例显示（对应 RustDesk `view_mode_custom`）
+    ViewModeCustom,
     /// 禁用/启用剪贴板同步（对应 RustDesk `toggle_disable_clipboard`）
     ToggleDisableClipboard,
     /// 切换 4:4:4 真彩色（对应 RustDesk `toggle_true_color`）
@@ -148,6 +150,7 @@ impl ShortcutAction {
             Self::PinToolbar => "pin_toolbar",
             Self::ViewModeOriginal => "view_mode_original",
             Self::ViewModeAdaptive => "view_mode_adaptive",
+            Self::ViewModeCustom => "view_mode_custom",
             Self::ToggleDisableClipboard => "toggle_disable_clipboard",
             Self::ToggleTrueColor => "toggle_true_color",
             Self::PlugOutAllVirtualDisplays => "plug_out_all_virtual_displays",
@@ -201,6 +204,7 @@ impl ShortcutAction {
             Self::PinToolbar => "固定/取消固定工具栏",
             Self::ViewModeOriginal => "原始比例显示",
             Self::ViewModeAdaptive => "自适应显示",
+            Self::ViewModeCustom => "自定义比例显示",
             Self::ToggleDisableClipboard => "禁用剪贴板",
             Self::ToggleTrueColor => "真彩色 (4:4:4)",
             Self::PlugOutAllVirtualDisplays => "拔出全部虚拟显示器",
@@ -254,6 +258,7 @@ impl ShortcutAction {
             "pin_toolbar" => Self::PinToolbar,
             "view_mode_original" => Self::ViewModeOriginal,
             "view_mode_adaptive" => Self::ViewModeAdaptive,
+            "view_mode_custom" => Self::ViewModeCustom,
             "toggle_disable_clipboard" => Self::ToggleDisableClipboard,
             "toggle_true_color" => Self::ToggleTrueColor,
             "plug_out_all_virtual_displays" => Self::PlugOutAllVirtualDisplays,
@@ -298,6 +303,7 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
         &[
             ShortcutAction::ViewModeOriginal,
             ShortcutAction::ViewModeAdaptive,
+            ShortcutAction::ViewModeCustom,
             ShortcutAction::PlugOutAllVirtualDisplays,
             ShortcutAction::ToggleShowRemoteCursor,
             ShortcutAction::ToggleZoomCursor,
@@ -984,6 +990,7 @@ mod tests {
             ShortcutAction::PinToolbar,
             ShortcutAction::ViewModeOriginal,
             ShortcutAction::ViewModeAdaptive,
+            ShortcutAction::ViewModeCustom,
             ShortcutAction::ToggleDisableClipboard,
             ShortcutAction::ToggleTrueColor,
             ShortcutAction::PlugOutAllVirtualDisplays,

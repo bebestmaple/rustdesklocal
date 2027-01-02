@@ -193,7 +193,7 @@ pub struct PeerToolbarState {
     pub fraction_milli: Option<u16>,
 }
 
-/// 远程画面显示样式（参照 RustDesk `view-style` 的 `adaptive` / `original`）。
+/// 远程画面显示样式（参照 RustDesk `view-style` 的 `adaptive` / `original` / `custom`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RemoteViewStyle {
@@ -202,15 +202,21 @@ pub enum RemoteViewStyle {
     /// 自适应：整幅画面等比缩放并居中显示在画布内
     #[default]
     Adaptive,
+    /// 自定义比例：按会话自定义缩放百分比显示（参照 RustDesk `custom_scale_percent`）
+    Custom,
 }
 
 impl RemoteViewStyle {
-    pub const ALL: [Self; 2] = [Self::Adaptive, Self::Original];
+    /// 工具条可选的显示样式（含会话级自定义比例）。
+    pub const ALL: [Self; 3] = [Self::Adaptive, Self::Original, Self::Custom];
+    /// 设置页作为新会话默认值提供的显示样式（参照 RustDesk 默认设置仅 original/adaptive）。
+    pub const DEFAULT_OPTIONS: [Self; 2] = [Self::Adaptive, Self::Original];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Adaptive => "自适应",
             Self::Original => "原始比例",
+            Self::Custom => "自定义比例",
         }
     }
 }
@@ -263,6 +269,9 @@ pub struct PeerDisplayState {
     /// 边缘滚动触发厚度（像素）；缺省时回退到全局默认厚度
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_scroll_edge_thickness: Option<u16>,
+    /// 自定义显示比例百分比（5..=1000，参照 RustDesk `ui_flutter.custom_scale_percent`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_scale_percent: Option<u16>,
 }
 
 /// 运行时配置。
@@ -888,6 +897,24 @@ impl AppConfig {
             self.quality = quality;
             changed = true;
         }
+        // 新会话默认显示样式只提供自适应/原始比例（自定义比例仅在会话工具条按对端选择）
+        if self.view_style == RemoteViewStyle::Custom {
+            self.view_style = RemoteViewStyle::Adaptive;
+            changed = true;
+        }
+        // 按对端保存的自定义比例范围 5..=1000，越界值修正回默认 100
+        for state in self.peer_display_states.values_mut() {
+            if let Some(percent) = state.custom_scale_percent {
+                let clamped = percent.clamp(
+                    crate::ui::session_view::CUSTOM_SCALE_MIN_PERCENT,
+                    crate::ui::session_view::CUSTOM_SCALE_MAX_PERCENT,
+                );
+                if clamped != percent {
+                    state.custom_scale_percent = Some(clamped);
+                    changed = true;
+                }
+            }
+        }
         // 音频输入设备名称来自系统枚举，保留原样（不裁剪空格），仅拒绝明显异常的超长值
         if self.audio_input.chars().count() > 256 {
             self.audio_input.clear();
@@ -1383,6 +1410,7 @@ mod tests {
                 view_style: Some(RemoteViewStyle::Original),
                 scroll_style: Some(RemoteScrollStyle::Bar),
                 edge_scroll_edge_thickness: Some(150),
+                custom_scale_percent: None,
             },
         );
         custom.set_peer_display_state(
@@ -1391,6 +1419,16 @@ mod tests {
                 view_style: Some(RemoteViewStyle::Adaptive),
                 scroll_style: None,
                 edge_scroll_edge_thickness: None,
+                custom_scale_percent: None,
+            },
+        );
+        custom.set_peer_display_state(
+            "peer-c",
+            PeerDisplayState {
+                view_style: Some(RemoteViewStyle::Custom),
+                scroll_style: Some(RemoteScrollStyle::Edge),
+                edge_scroll_edge_thickness: None,
+                custom_scale_percent: Some(250),
             },
         );
         custom.save(&path).unwrap();
@@ -1411,6 +1449,14 @@ mod tests {
             Some(RemoteViewStyle::Adaptive)
         );
         assert_eq!(loaded.peer_display_state("peer-b").scroll_style, None);
+        assert_eq!(
+            loaded.peer_display_state("peer-c").view_style,
+            Some(RemoteViewStyle::Custom)
+        );
+        assert_eq!(
+            loaded.peer_display_state("peer-c").custom_scale_percent,
+            Some(250)
+        );
         assert_eq!(
             loaded.peer_display_state("peer-unknown"),
             PeerDisplayState::default()
@@ -1434,6 +1480,40 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&RemoteViewStyle::Adaptive).unwrap(),
             "\"adaptive\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteViewStyle::Custom).unwrap(),
+            "\"custom\""
+        );
+        assert_eq!(
+            RemoteViewStyle::DEFAULT_OPTIONS,
+            [RemoteViewStyle::Adaptive, RemoteViewStyle::Original]
+        );
+        let mut bad = AppConfig::default();
+        bad.view_style = RemoteViewStyle::Custom;
+        bad.set_peer_display_state(
+            "peer-x",
+            PeerDisplayState {
+                custom_scale_percent: Some(2),
+                ..PeerDisplayState::default()
+            },
+        );
+        bad.set_peer_display_state(
+            "peer-y",
+            PeerDisplayState {
+                custom_scale_percent: Some(5000),
+                ..PeerDisplayState::default()
+            },
+        );
+        assert!(bad.sanitize("seed"));
+        assert_eq!(bad.view_style, RemoteViewStyle::Adaptive);
+        assert_eq!(
+            bad.peer_display_state("peer-x").custom_scale_percent,
+            Some(5)
+        );
+        assert_eq!(
+            bad.peer_display_state("peer-y").custom_scale_percent,
+            Some(1000)
         );
         assert_eq!(
             serde_json::to_string(&RemoteScrollStyle::Auto).unwrap(),

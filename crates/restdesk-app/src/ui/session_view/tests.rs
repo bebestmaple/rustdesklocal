@@ -13,6 +13,7 @@ fn fit_rect(canvas: Rect, frame_w: u32, frame_h: u32) -> Rect {
         frame_w,
         frame_h,
         RemoteViewStyle::Adaptive,
+        100,
         RemoteScrollStyle::Auto,
         1.0,
         egui::Vec2::ZERO,
@@ -42,6 +43,7 @@ fn 显示样式布局与滚动范围() {
         1920,
         1080,
         RemoteViewStyle::Adaptive,
+        100,
         RemoteScrollStyle::Bar,
         2.0,
         egui::vec2(999.0, 999.0),
@@ -56,6 +58,7 @@ fn 显示样式布局与滚动范围() {
         2000,
         1400,
         RemoteViewStyle::Original,
+        100,
         RemoteScrollStyle::Bar,
         2.0,
         egui::vec2(100.0, 50.0),
@@ -72,6 +75,7 @@ fn 显示样式布局与滚动范围() {
         2000,
         1400,
         RemoteViewStyle::Original,
+        100,
         RemoteScrollStyle::Auto,
         2.0,
         egui::vec2(100.0, 50.0),
@@ -85,12 +89,92 @@ fn 显示样式布局与滚动范围() {
         400,
         300,
         RemoteViewStyle::Original,
+        100,
         RemoteScrollStyle::Bar,
         1.0,
         egui::vec2(100.0, 100.0),
     );
     assert_eq!(r.center(), canvas().center());
     assert_eq!(max, egui::vec2(0.0, 0.0));
+}
+
+#[test]
+fn 自定义显示比例布局与滑块映射() {
+    // 自定义比例按百分比缩放（物理像素 = 远端像素 × 百分比 / 100），溢出时支持滚动范围
+    let (r, max) = layout_remote_image(
+        canvas(),
+        1000,
+        800,
+        RemoteViewStyle::Custom,
+        150,
+        RemoteScrollStyle::Bar,
+        1.0,
+        egui::vec2(999.0, 999.0),
+    );
+    assert!((r.width() - 1500.0).abs() < 0.01);
+    assert!((r.height() - 1200.0).abs() < 0.01);
+    assert_eq!(max, egui::vec2(700.0, 600.0));
+    assert_eq!(r.min, pos2(-700.0, -600.0));
+
+    // 100% 自定义比例在高 DPI 下与原始比例一致（除以 pixels_per_point）
+    let (r, max) = layout_remote_image(
+        canvas(),
+        1000,
+        800,
+        RemoteViewStyle::Custom,
+        100,
+        RemoteScrollStyle::Bar,
+        2.0,
+        egui::Vec2::ZERO,
+    );
+    assert!((r.width() - 500.0).abs() < 0.01);
+    assert!((r.height() - 400.0).abs() < 0.01);
+    assert_eq!(max, egui::vec2(0.0, 0.0));
+    assert_eq!(r.center(), canvas().center());
+
+    // 50% 缩小后小于画布，居中显示
+    let (r, max) = layout_remote_image(
+        canvas(),
+        400,
+        300,
+        RemoteViewStyle::Custom,
+        50,
+        RemoteScrollStyle::Auto,
+        1.0,
+        egui::Vec2::ZERO,
+    );
+    assert!((r.width() - 200.0).abs() < 0.01);
+    assert!((r.height() - 150.0).abs() < 0.01);
+    assert_eq!(max, egui::vec2(0.0, 0.0));
+
+    // 滑块映射：100% 位于轨道 1/3，前后分段线性映射 5..=100..=1000
+    assert_eq!(custom_scale_percent_to_pos(5), 0.0);
+    assert!((custom_scale_percent_to_pos(100) - 1.0 / 3.0).abs() < 1e-6);
+    assert!((custom_scale_percent_to_pos(1000) - 1.0).abs() < 1e-6);
+    assert_eq!(custom_scale_pos_to_percent(0.0), 5);
+    assert_eq!(custom_scale_pos_to_percent(1.0), 1000);
+    assert_eq!(custom_scale_pos_to_percent(CUSTOM_SCALE_PIVOT_POS), 100);
+    assert_eq!(
+        custom_scale_pos_to_percent(CUSTOM_SCALE_PIVOT_POS + 0.005),
+        100
+    );
+    assert_eq!(
+        custom_scale_pos_to_percent(CUSTOM_SCALE_PIVOT_POS - 0.005),
+        100
+    );
+    assert_eq!(custom_scale_pos_to_percent(-2.0), 5);
+    assert_eq!(custom_scale_pos_to_percent(2.0), 1000);
+    assert_eq!(custom_scale_pos_to_percent(f32::NAN), 5);
+    assert_eq!(clamp_custom_scale_percent(-10), 5);
+    assert_eq!(clamp_custom_scale_percent(2000), 1000);
+    for percent in [5u16, 20, 50, 100, 150, 250, 500, 800, 1000] {
+        let pos = custom_scale_percent_to_pos(percent);
+        let back = custom_scale_pos_to_percent(pos);
+        assert!(
+            back.abs_diff(percent) <= 1,
+            "percent={percent} pos={pos} back={back}"
+        );
+    }
 }
 
 #[test]

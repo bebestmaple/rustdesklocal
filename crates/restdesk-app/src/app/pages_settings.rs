@@ -247,7 +247,9 @@ impl RustDeskLocalApp {
                                     .selected_text(self.settings_view_style.name())
                                     .width(110.0)
                                     .show_ui(ui, |ui| {
-                                        for style in crate::config::RemoteViewStyle::ALL {
+                                        for style in
+                                            crate::config::RemoteViewStyle::DEFAULT_OPTIONS
+                                        {
                                             ui.selectable_value(
                                                 &mut self.settings_view_style,
                                                 style,
