@@ -256,6 +256,21 @@ fn 关闭会话标签后活动标签优先右侧其次左侧() {
 }
 
 #[test]
+fn 快捷键循环切换标签页且单标签或独立会话不动作() {
+    use super::tabs::cyclic_tab_target;
+    let ids = [11, 22, 33];
+
+    assert_eq!(cyclic_tab_target(&ids, 11, true), Some(22));
+    assert_eq!(cyclic_tab_target(&ids, 33, true), Some(11));
+    assert_eq!(cyclic_tab_target(&ids, 11, false), Some(33));
+    assert_eq!(cyclic_tab_target(&ids, 22, false), Some(11));
+    // 仅一个标签不切换，当前标签不在主窗口（独立窗口会话）不切换
+    assert_eq!(cyclic_tab_target(&[7], 7, true), None);
+    assert_eq!(cyclic_tab_target(&ids, 99, true), None);
+    assert_eq!(cyclic_tab_target(&[], 1, false), None);
+}
+
+#[test]
 fn 服务模式快照待回连任务经桌面回连参数完成免密切换与切回() {
     use super::host_link::build_switch_connect_options;
     use crate::infra::service::ipc::PendingSwitchView;

@@ -1117,7 +1117,21 @@ impl SessionView {
                         }
                     }
                     ui.separator();
-                    ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
+                    let clipboard_allowed = self.clipboard_allowed;
+                    let mut clipboard_sync = self.clipboard_sync;
+                    let clipboard_resp = ui
+                        .add_enabled_ui(clipboard_allowed, |ui| {
+                            ui.checkbox(&mut clipboard_sync, "剪贴板同步")
+                        })
+                        .inner;
+                    let clipboard_resp = if clipboard_allowed {
+                        clipboard_resp.on_hover_text("允许在主控端与被控端之间同步文本、图片与文件剪贴板")
+                    } else {
+                        clipboard_resp.on_disabled_hover_text("被控端未授予剪贴板同步权限")
+                    };
+                    if clipboard_resp.changed() {
+                        self.set_clipboard_sync(clipboard_sync);
+                    }
                     let file_copy_paste_enabled = !self.read_only && self.file_transfer_allowed;
                     let mut file_copy_paste = self.file_copy_paste;
                     let file_copy_paste_resp = ui

@@ -406,8 +406,6 @@ pub struct AppConfig {
     /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
-    /// 远程会话默认开启 Unicode/输入法文本直传
-    pub text_input_mode: bool,
     /// 传出会话（本机控制其它电脑）期间保持本机屏幕常亮（参照 RustDesk）
     #[serde(default = "default_true")]
     pub keep_awake_outgoing: bool,
@@ -528,7 +526,6 @@ impl Default for AppConfig {
             scroll_style: RemoteScrollStyle::Auto,
             edge_scroll_edge_thickness: DEFAULT_EDGE_SCROLL_THICKNESS,
             keyboard_mode: KeyboardMode::Translate,
-            text_input_mode: true,
             keep_awake_outgoing: true,
             keep_awake_incoming: true,
             totp_secret: String::new(),
@@ -1733,7 +1730,6 @@ mod tests {
         assert!(!cfg.privacy_lock_input);
         assert!(!cfg.displays_as_individual_windows);
         assert!(!cfg.allow_monitor_switch_main_toolbar);
-        assert!(cfg.text_input_mode);
         assert!(cfg.minimize_to_tray);
         assert!(!cfg.start_minimized);
         assert!(cfg.favorites.is_empty());

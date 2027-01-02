@@ -17,6 +17,24 @@ impl SessionView {
         self.file_copy_paste && self.file_transfer_allowed && !self.read_only
     }
 
+    /// 切换文本/图片剪贴板双向同步（对应 RustDesk `disable-clipboard` 开关）。
+    ///
+    /// 被控端未授予剪贴板权限或非桌面会话时静默忽略，与 RustDesk 工具条隐藏该项一致。
+    pub(super) fn set_clipboard_sync(&mut self, enabled: bool) {
+        if !self.clipboard_allowed || self.clipboard_sync == enabled {
+            return;
+        }
+        self.clipboard_sync = enabled;
+        if !enabled {
+            // 关闭后丢弃待转发内容并记录当前序列号，避免重新开启时补发旧剪贴板
+            self.pending_clipboard_broadcasts.clear();
+            self.last_clip_seq = self.local_clipboard.sequence_number();
+            self.set_notice("已禁用剪贴板同步");
+        } else {
+            self.set_notice("已开启剪贴板同步");
+        }
+    }
+
     /// 切换剪贴板文件复制粘贴（参照 RustDesk `enable-file-copy-paste` 工具条开关）。
     pub(super) fn set_file_copy_paste(&mut self, enabled: bool) {
         if self.file_copy_paste == enabled {

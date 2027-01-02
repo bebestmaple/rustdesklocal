@@ -89,6 +89,24 @@ pub enum ShortcutAction {
     ViewModeOriginal,
     /// 切换为自适应显示（对应 RustDesk `view_mode_adaptive`）
     ViewModeAdaptive,
+    /// 禁用/启用剪贴板同步（对应 RustDesk `toggle_disable_clipboard`）
+    ToggleDisableClipboard,
+    /// 切换 4:4:4 真彩色（对应 RustDesk `toggle_true_color`）
+    ToggleTrueColor,
+    /// 拔出全部虚拟显示器（对应 RustDesk `plug_out_all_virtual_displays`）
+    PlugOutAllVirtualDisplays,
+    CodecAuto,
+    CodecVp8,
+    CodecVp9,
+    CodecAv1,
+    CodecH264,
+    CodecH265,
+    /// 关闭当前会话标签页（对应 RustDesk `close_tab`）
+    CloseTab,
+    /// 切换到下一个会话标签页（对应 RustDesk `switch_tab_next`）
+    SwitchTabNext,
+    /// 切换到上一个会话标签页（对应 RustDesk `switch_tab_prev`）
+    SwitchTabPrev,
 }
 
 impl ShortcutAction {
@@ -130,6 +148,18 @@ impl ShortcutAction {
             Self::PinToolbar => "pin_toolbar",
             Self::ViewModeOriginal => "view_mode_original",
             Self::ViewModeAdaptive => "view_mode_adaptive",
+            Self::ToggleDisableClipboard => "toggle_disable_clipboard",
+            Self::ToggleTrueColor => "toggle_true_color",
+            Self::PlugOutAllVirtualDisplays => "plug_out_all_virtual_displays",
+            Self::CodecAuto => "codec_auto",
+            Self::CodecVp8 => "codec_vp8",
+            Self::CodecVp9 => "codec_vp9",
+            Self::CodecAv1 => "codec_av1",
+            Self::CodecH264 => "codec_h264",
+            Self::CodecH265 => "codec_h265",
+            Self::CloseTab => "close_tab",
+            Self::SwitchTabNext => "switch_tab_next",
+            Self::SwitchTabPrev => "switch_tab_prev",
         }
     }
 
@@ -171,6 +201,18 @@ impl ShortcutAction {
             Self::PinToolbar => "固定/取消固定工具栏",
             Self::ViewModeOriginal => "原始比例显示",
             Self::ViewModeAdaptive => "自适应显示",
+            Self::ToggleDisableClipboard => "禁用剪贴板",
+            Self::ToggleTrueColor => "真彩色 (4:4:4)",
+            Self::PlugOutAllVirtualDisplays => "拔出全部虚拟显示器",
+            Self::CodecAuto => "自动（编解码）",
+            Self::CodecVp8 => "VP8",
+            Self::CodecVp9 => "VP9",
+            Self::CodecAv1 => "AV1",
+            Self::CodecH264 => "H.264",
+            Self::CodecH265 => "H.265",
+            Self::CloseTab => "关闭标签页",
+            Self::SwitchTabNext => "切换到下一个标签页",
+            Self::SwitchTabPrev => "切换到上一个标签页",
         }
     }
 
@@ -212,6 +254,18 @@ impl ShortcutAction {
             "pin_toolbar" => Self::PinToolbar,
             "view_mode_original" => Self::ViewModeOriginal,
             "view_mode_adaptive" => Self::ViewModeAdaptive,
+            "toggle_disable_clipboard" => Self::ToggleDisableClipboard,
+            "toggle_true_color" => Self::ToggleTrueColor,
+            "plug_out_all_virtual_displays" => Self::PlugOutAllVirtualDisplays,
+            "codec_auto" => Self::CodecAuto,
+            "codec_vp8" => Self::CodecVp8,
+            "codec_vp9" => Self::CodecVp9,
+            "codec_av1" => Self::CodecAv1,
+            "codec_h264" => Self::CodecH264,
+            "codec_h265" => Self::CodecH265,
+            "close_tab" => Self::CloseTab,
+            "switch_tab_next" => Self::SwitchTabNext,
+            "switch_tab_prev" => Self::SwitchTabPrev,
             _ => return None,
         })
     }
@@ -244,6 +298,7 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
         &[
             ShortcutAction::ViewModeOriginal,
             ShortcutAction::ViewModeAdaptive,
+            ShortcutAction::PlugOutAllVirtualDisplays,
             ShortcutAction::ToggleShowRemoteCursor,
             ShortcutAction::ToggleZoomCursor,
             ShortcutAction::ToggleFollowRemoteCursor,
@@ -251,7 +306,9 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
             ShortcutAction::ToggleQualityMonitor,
             ShortcutAction::ToggleMute,
             ShortcutAction::ToggleEnableFileCopyPaste,
+            ShortcutAction::ToggleDisableClipboard,
             ShortcutAction::ToggleLockAfterSessionEnd,
+            ShortcutAction::ToggleTrueColor,
         ],
     ),
     (
@@ -260,6 +317,17 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
             ShortcutAction::ImageQualityBest,
             ShortcutAction::ImageQualityBalanced,
             ShortcutAction::ImageQualityLow,
+        ],
+    ),
+    (
+        "编解码",
+        &[
+            ShortcutAction::CodecAuto,
+            ShortcutAction::CodecVp8,
+            ShortcutAction::CodecVp9,
+            ShortcutAction::CodecAv1,
+            ShortcutAction::CodecH264,
+            ShortcutAction::CodecH265,
         ],
     ),
     (
@@ -284,6 +352,9 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
             ShortcutAction::ToggleFullscreen,
             ShortcutAction::ToggleToolbar,
             ShortcutAction::PinToolbar,
+            ShortcutAction::CloseTab,
+            ShortcutAction::SwitchTabNext,
+            ShortcutAction::SwitchTabPrev,
         ],
     ),
 ];
@@ -911,6 +982,20 @@ mod tests {
             ShortcutAction::ToggleVoiceCall,
             ShortcutAction::ToggleToolbar,
             ShortcutAction::PinToolbar,
+            ShortcutAction::ViewModeOriginal,
+            ShortcutAction::ViewModeAdaptive,
+            ShortcutAction::ToggleDisableClipboard,
+            ShortcutAction::ToggleTrueColor,
+            ShortcutAction::PlugOutAllVirtualDisplays,
+            ShortcutAction::CodecAuto,
+            ShortcutAction::CodecVp8,
+            ShortcutAction::CodecVp9,
+            ShortcutAction::CodecAv1,
+            ShortcutAction::CodecH264,
+            ShortcutAction::CodecH265,
+            ShortcutAction::CloseTab,
+            ShortcutAction::SwitchTabNext,
+            ShortcutAction::SwitchTabPrev,
         ] {
             assert!(seen.contains(action.id()), "分组缺少动作 {}", action.id());
         }

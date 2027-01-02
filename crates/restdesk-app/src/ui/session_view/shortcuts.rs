@@ -115,6 +115,52 @@ impl SessionView {
             ShortcutAction::ToggleLockAfterSessionEnd => {
                 self.toggle_lock_after_session_end();
             }
+            ShortcutAction::ToggleDisableClipboard => {
+                self.set_clipboard_sync(!self.clipboard_sync);
+            }
+            ShortcutAction::ToggleTrueColor if !self.hide_toolbar.display_settings => {
+                let next = self.set_i444_enabled(!self.prefer_i444);
+                if next != SessionAction::None {
+                    self.pending_persist_action = Some(next);
+                }
+            }
+            ShortcutAction::PlugOutAllVirtualDisplays => {
+                // 参照 RustDesk：仅桌面会话、被控端支持虚拟显示器、当前存在虚拟显示器且未开启隐私屏时动作
+                if self.can_manage_virtual_display()
+                    && self.virtual_display_count > 0
+                    && !self.privacy_requested
+                    && !self.privacy_input_locked
+                {
+                    self.toggle_virtual_display(-1, false);
+                }
+            }
+            ShortcutAction::CodecAuto if !self.hide_toolbar.display_settings => {
+                self.apply_codec_shortcut(VideoCodecPreference::Auto)
+            }
+            ShortcutAction::CodecVp8 if !self.hide_toolbar.display_settings => {
+                self.apply_codec_shortcut(VideoCodecPreference::Vp8)
+            }
+            ShortcutAction::CodecVp9 if !self.hide_toolbar.display_settings => {
+                self.apply_codec_shortcut(VideoCodecPreference::Vp9)
+            }
+            ShortcutAction::CodecAv1 if !self.hide_toolbar.display_settings => {
+                self.apply_codec_shortcut(VideoCodecPreference::Av1)
+            }
+            ShortcutAction::CodecH264 if !self.hide_toolbar.display_settings => {
+                self.apply_codec_shortcut(VideoCodecPreference::H264)
+            }
+            ShortcutAction::CodecH265 if !self.hide_toolbar.display_settings => {
+                self.apply_codec_shortcut(VideoCodecPreference::Hevc)
+            }
+            ShortcutAction::CloseTab => {
+                self.pending_persist_action = Some(SessionAction::CloseTab);
+            }
+            ShortcutAction::SwitchTabNext => {
+                self.pending_persist_action = Some(SessionAction::SwitchTabNext);
+            }
+            ShortcutAction::SwitchTabPrev => {
+                self.pending_persist_action = Some(SessionAction::SwitchTabPrev);
+            }
             ShortcutAction::ImageQualityBest if !self.hide_toolbar.display_settings => {
                 self.set_quality_preset(2)
             }
@@ -138,7 +184,14 @@ impl SessionView {
             | ShortcutAction::ImageQualityLow
             | ShortcutAction::KeyboardModeMap
             | ShortcutAction::KeyboardModeTranslate
-            | ShortcutAction::KeyboardModeLegacy => {}
+            | ShortcutAction::KeyboardModeLegacy
+            | ShortcutAction::ToggleTrueColor
+            | ShortcutAction::CodecAuto
+            | ShortcutAction::CodecVp8
+            | ShortcutAction::CodecVp9
+            | ShortcutAction::CodecAv1
+            | ShortcutAction::CodecH264
+            | ShortcutAction::CodecH265 => {}
             ShortcutAction::ToggleViewOnly => {
                 self.set_read_only(!self.read_only);
             }
@@ -193,6 +246,14 @@ impl SessionView {
                 }
             }
             ShortcutAction::ViewModeOriginal | ShortcutAction::ViewModeAdaptive => {}
+        }
+    }
+
+    /// 快捷键切换视频编码器；成功后沿 `pending_persist_action` 交由主应用持久化。
+    fn apply_codec_shortcut(&mut self, preference: VideoCodecPreference) {
+        let next = self.set_video_codec_preference(preference);
+        if next != SessionAction::None {
+            self.pending_persist_action = Some(next);
         }
     }
 

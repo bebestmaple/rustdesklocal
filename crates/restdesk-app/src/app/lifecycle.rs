@@ -696,7 +696,6 @@ impl RustDeskLocalApp {
         new_cfg.encryption_mode = self.settings_encryption;
         new_cfg.privacy_lock_input = self.settings_privacy_lock;
         new_cfg.keyboard_mode = self.settings_keyboard_mode;
-        new_cfg.text_input_mode = self.settings_keyboard_mode == KeyboardMode::Translate;
         new_cfg.keep_awake_outgoing = self.settings_keep_awake_outgoing;
         new_cfg.keep_awake_incoming = self.settings_keep_awake_incoming;
         new_cfg.auto_update_check = self.settings_auto_update;

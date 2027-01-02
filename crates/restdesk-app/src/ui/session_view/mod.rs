@@ -81,6 +81,12 @@ pub enum SessionAction {
     ScrollStyle(crate::config::RemoteScrollStyle),
     /// 会话内修改边缘滚动触发厚度（像素，由主应用按对端持久化）
     EdgeScrollThickness(u16),
+    /// 快捷键关闭当前会话标签（独立窗口会话则关闭该独立窗口）
+    CloseTab,
+    /// 快捷键切换到下一个主窗口标签页
+    SwitchTabNext,
+    /// 快捷键切换到上一个主窗口标签页
+    SwitchTabPrev,
 }
 
 /// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
@@ -984,8 +990,10 @@ pub struct SessionView {
     texture_size: (u32, u32),
     error: Option<String>,
     stats: SessionStats,
-    /// 剪贴板双向同步开关
+    /// 剪贴板双向同步开关（用户首选项；实际同步还需被控端授予剪贴板权限）
     clipboard_sync: bool,
+    /// 被控端是否允许桌面会话剪贴板同步（对应 RustDesk 工具条 `perms.clipboard` 显示门槛）
+    clipboard_allowed: bool,
     /// 是否允许通过剪贴板复制/粘贴文件（参照 RustDesk `enable-file-copy-paste`，默认开启）
     file_copy_paste: bool,
     /// 被控端是否授予文件传输权限（剪贴板文件复制粘贴需同时具备该权限）
@@ -1322,7 +1330,8 @@ impl SessionView {
         let current_display = info.display_index;
         let session_permissions = session.permissions();
         let desktop_session = !view_camera && !file_transfer && !terminal && !port_forward;
-        let clipboard_sync = desktop_session && session_permissions.clipboard;
+        let clipboard_allowed = desktop_session && session_permissions.clipboard;
+        let clipboard_sync = clipboard_allowed;
         let file_transfer_allowed = desktop_session && session_permissions.file_transfer;
         // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头、文件传输与终端会话不启用
         let audio_allowed = !view_camera
@@ -1365,6 +1374,7 @@ impl SessionView {
             error: None,
             stats: SessionStats::new(Instant::now()),
             clipboard_sync,
+            clipboard_allowed,
             file_copy_paste: true,
             file_transfer_allowed,
             local_clipboard,
@@ -2184,7 +2194,17 @@ impl SessionView {
                         && !self.file_transfer
                         && !self.terminal
                         && !self.port_forward;
-                    self.clipboard_sync = desktop_session && perms.clipboard;
+                    let was_clipboard_allowed = self.clipboard_allowed;
+                    self.clipboard_allowed = desktop_session && perms.clipboard;
+                    if !self.clipboard_allowed {
+                        // 被控端收回剪贴板权限：强制关闭同步，但保留用户的本地开关偏好
+                        self.clipboard_sync = false;
+                    } else if !was_clipboard_allowed {
+                        self.clipboard_sync = true;
+                    }
+                    if was_clipboard_allowed && !self.clipboard_allowed {
+                        self.set_notice("被控端已收回剪贴板权限");
+                    }
                     let was_file_transfer_allowed = self.file_transfer_allowed;
                     self.file_transfer_allowed = desktop_session && perms.file_transfer;
                     if was_file_transfer_allowed && !self.file_transfer_allowed {

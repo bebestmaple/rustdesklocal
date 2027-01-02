@@ -88,6 +88,24 @@ pub(super) fn active_after_close(ids: &[u64], active: Option<u64>, closing: u64)
     }
 }
 
+/// 快捷键循环切换标签页的目标 id（参照 RustDesk `switchTabBy`）。
+///
+/// 仅在主窗口标签页之间循环：当前会话不是主窗口活动标签（例如独立窗口会话）
+/// 或主窗口不足两个标签页时返回 `None`。
+pub(super) fn cyclic_tab_target(ids: &[u64], current: u64, forward: bool) -> Option<u64> {
+    if ids.len() <= 1 {
+        return None;
+    }
+    let pos = ids.iter().position(|&id| id == current)?;
+    let len = ids.len();
+    let next = if forward {
+        (pos + 1) % len
+    } else {
+        (pos + len - 1) % len
+    };
+    Some(ids[next])
+}
+
 /// 绘制单个标签块：返回（点击标签文字，点击关闭按钮，右键菜单切换工具栏显隐）。
 fn draw_tab_chip(
     ui: &mut egui::Ui,
@@ -279,6 +297,19 @@ impl RustDeskLocalApp {
             self.active_session = next_active;
         }
         ctx.request_repaint();
+    }
+
+    /// 快捷键切换主窗口标签页：参照 RustDesk 在当前窗口标签间循环，单标签或无匹配时不动作。
+    pub(super) fn switch_tab_by(&mut self, ctx: &egui::Context, current: u64, forward: bool) {
+        let ids: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter(|t| !t.detached_window)
+            .map(|t| t.id)
+            .collect();
+        if let Some(next) = cyclic_tab_target(&ids, current, forward) {
+            self.activate_session(ctx, Some(next));
+        }
     }
 
     /// 绘制顶部会话标签栏（主页 + 各远程会话标签 + 新建连接按钮）。

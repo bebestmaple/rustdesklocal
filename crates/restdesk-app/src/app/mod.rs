@@ -805,6 +805,9 @@ impl RustDeskLocalApp {
                     state.edge_scroll_edge_thickness = Some(thickness);
                 });
             }
+            SessionAction::CloseTab => self.close_session(ctx, id),
+            SessionAction::SwitchTabNext => self.switch_tab_by(ctx, id, true),
+            SessionAction::SwitchTabPrev => self.switch_tab_by(ctx, id, false),
         }
     }
 }
