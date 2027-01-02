@@ -671,6 +671,13 @@ impl RustDeskLocalApp {
             crate::config::TerminalClipboardWritePermission::Denied
         };
         new_cfg.allow_monitor_switch_main_toolbar = self.settings_allow_monitor_switch_main_toolbar;
+        new_cfg.allow_multi_edge_toolbar_dock = self.settings_allow_multi_edge_toolbar_dock;
+        new_cfg.allow_monitor_switch_min_toolbar = self.settings_allow_monitor_switch_main_toolbar
+            && self.settings_allow_monitor_switch_min_toolbar;
+        new_cfg.collapse_toolbar = self.settings_collapse_toolbar;
+        if !new_cfg.allow_multi_edge_toolbar_dock {
+            new_cfg.remote_menubar_edge = crate::config::ToolbarEdge::Top;
+        }
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
@@ -714,6 +721,17 @@ impl RustDeskLocalApp {
                 .set_terminal_clipboard_write_policy(new_cfg.terminal_clipboard_write);
             tab.view
                 .set_allow_monitor_switch_main_toolbar(new_cfg.allow_monitor_switch_main_toolbar);
+            tab.view
+                .set_allow_multi_edge_toolbar_dock(new_cfg.allow_multi_edge_toolbar_dock);
+            tab.view
+                .set_allow_monitor_switch_min_toolbar(new_cfg.allow_monitor_switch_min_toolbar);
+            tab.view.apply_toolbar_config(
+                new_cfg.collapse_toolbar,
+                new_cfg.remote_menubar_pinned,
+                new_cfg.remote_menubar_edge,
+                new_cfg.remote_menubar_fraction_milli,
+                new_cfg.allow_multi_edge_toolbar_dock,
+            );
         }
 
         // 服务模式：把配置提交给 worker 重新加载，由 worker 热应用或重建监听

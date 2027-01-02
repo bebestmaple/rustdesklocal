@@ -24,6 +24,8 @@ enum TabBarAction {
     Close(u64),
     /// 新建远程连接
     NewConnection,
+    /// 切换指定会话的工具栏显隐（标签右键菜单）
+    ToggleToolbar(u64),
 }
 
 /// 关闭窗口退出应用前是否需要确认断开多个远程标签（参照 RustDesk `enable-confirm-closing-tabs`）。
@@ -82,14 +84,15 @@ pub(super) fn active_after_close(ids: &[u64], active: Option<u64>, closing: u64)
     }
 }
 
-/// 绘制单个标签块：返回（点击标签文字，点击关闭按钮）。
+/// 绘制单个标签块：返回（点击标签文字，点击关闭按钮，右键菜单切换工具栏显隐）。
 fn draw_tab_chip(
     ui: &mut egui::Ui,
     text: &str,
     selected: bool,
     closable: bool,
     hover_text: Option<&str>,
-) -> (bool, bool) {
+    toolbar_visible: bool,
+) -> (bool, bool, bool) {
     let bg = if selected {
         colors::PRIMARY
     } else {
@@ -107,7 +110,8 @@ fn draw_tab_chip(
     };
     let mut clicked = false;
     let mut closed = false;
-    Frame::NONE
+    let mut toggle_toolbar = false;
+    let chip = Frame::NONE
         .fill(bg)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(9, 4))
@@ -133,7 +137,19 @@ fn draw_tab_chip(
                 }
             });
         });
-    (clicked, closed)
+    // 参照 RustDesk 标签页右键菜单：隐藏/显示该远程会话的整个工具栏
+    chip.response.context_menu(|ui| {
+        let label = if toolbar_visible {
+            "隐藏工具栏"
+        } else {
+            "显示工具栏"
+        };
+        if ui.button(label).clicked() {
+            toggle_toolbar = true;
+            ui.close();
+        }
+    });
+    (clicked, closed, toggle_toolbar)
 }
 
 impl RustDeskLocalApp {
@@ -218,20 +234,29 @@ impl RustDeskLocalApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if draw_tab_chip(ui, "主页", active.is_none(), false, None).0 {
+                    if draw_tab_chip(ui, "主页", active.is_none(), false, None, true).0 {
                         action = Some(TabBarAction::Select(None));
                     }
                     for tab in &self.sessions {
                         let full_label = tab_label(tab.view.device_id(), tab.view.host_name());
                         let text = truncate_tab_label(&full_label, 28);
                         let selected = active == Some(tab.id);
-                        let (selected_click, closed) =
-                            draw_tab_chip(ui, &text, selected, true, Some(&full_label));
+                        let (selected_click, closed, toggle_toolbar) = draw_tab_chip(
+                            ui,
+                            &text,
+                            selected,
+                            true,
+                            Some(&full_label),
+                            tab.view.toolbar_visible(),
+                        );
                         if selected_click {
                             action = Some(TabBarAction::Select(Some(tab.id)));
                         }
                         if closed {
                             action = Some(TabBarAction::Close(tab.id));
+                        }
+                        if toggle_toolbar {
+                            action = Some(TabBarAction::ToggleToolbar(tab.id));
                         }
                     }
                     if !self.conn_mode.is_incoming_only()
@@ -271,6 +296,15 @@ impl RustDeskLocalApp {
             }
             Some(TabBarAction::NewConnection) => {
                 self.open_connect_dialog("手动输入".to_string(), String::new());
+            }
+            Some(TabBarAction::ToggleToolbar(id)) => {
+                if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == id) {
+                    if Some(id) != self.active_session {
+                        self.active_session = Some(id);
+                    }
+                    tab.view.toggle_toolbar_visible();
+                }
+                ctx.request_repaint();
             }
             None => {}
         }

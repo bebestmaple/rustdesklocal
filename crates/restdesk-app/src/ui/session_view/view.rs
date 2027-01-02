@@ -1,6 +1,288 @@
 use super::*;
 
 impl SessionView {
+    /// 依据 RustDesk 的自动折叠规则：工具栏未固定、未折叠、未拖动且指针停留在远程画面上满 5 秒时折叠。
+    fn update_toolbar_auto_hide(&mut self, ctx: &egui::Context) {
+        if !self.toolbar_visible
+            || self.collapse_toolbar
+            || self.toolbar_pinned
+            || self.toolbar_dragging
+        {
+            self.toolbar_auto_hide_deadline = None;
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let over_toolbar =
+            pointer.is_some_and(|p| self.toolbar_rect.is_some_and(|rect| rect.contains(p)));
+        let over_image = !over_toolbar
+            && pointer.is_some_and(|p| self.remote_image_rect.is_some_and(|r| r.contains(p)));
+        if !over_image {
+            self.toolbar_auto_hide_deadline = None;
+            return;
+        }
+        let now = Instant::now();
+        match self.toolbar_auto_hide_deadline {
+            None => {
+                self.toolbar_auto_hide_deadline = Some(now + toolbar::TOOLBAR_AUTO_HIDE_DELAY);
+                ctx.request_repaint_after(toolbar::TOOLBAR_AUTO_HIDE_DELAY);
+            }
+            Some(deadline) if now >= deadline => {
+                self.collapse_toolbar = true;
+                self.toolbar_auto_hide_deadline = None;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// 主工具栏/折叠工具栏显示器循环按钮上的显示标签（合并视图为 `*`）。
+    fn monitor_switch_label(&self) -> String {
+        let selected_display = if self.current_display == restdesk_protocol::ALL_DISPLAYS_INDEX {
+            self.main_display
+        } else {
+            self.current_display
+        };
+        let real_displays: Vec<u32> = self
+            .displays
+            .iter()
+            .filter(|d| d.index != restdesk_protocol::ALL_DISPLAYS_INDEX)
+            .map(|d| d.index)
+            .collect();
+        if self.current_display == restdesk_protocol::ALL_DISPLAYS_INDEX {
+            "*".to_string()
+        } else {
+            real_displays
+                .iter()
+                .position(|&index| index == selected_display)
+                .map(|i| (i + 1).to_string())
+                .unwrap_or_else(|| "?".to_string())
+        }
+    }
+
+    /// 水平停靠时的工具栏宽度；垂直停靠时使用窄列宽度。
+    fn toolbar_panel_width(screen_width: f32, horizontal: bool) -> f32 {
+        if horizontal {
+            (screen_width - 16.0).clamp(360.0, 1180.0)
+        } else {
+            (screen_width - 16.0).clamp(260.0, 420.0)
+        }
+    }
+
+    /// 计算浮动工具栏左上角/pivot 后所需的屏幕坐标。
+    fn toolbar_area_position(
+        screen: Rect,
+        edge: ToolbarEdge,
+        fraction: f32,
+        width: f32,
+        height: f32,
+    ) -> Pos2 {
+        let frac = toolbar::clamp_toolbar_fraction(fraction);
+        let travel_x = (screen.width() - width).max(0.0);
+        let travel_y = (screen.height() - height).max(0.0);
+        match edge {
+            ToolbarEdge::Top => {
+                Pos2::new(screen.left() + 8.0 + travel_x * frac, screen.top() + 6.0)
+            }
+            ToolbarEdge::Bottom => {
+                Pos2::new(screen.left() + 8.0 + travel_x * frac, screen.bottom() - 6.0)
+            }
+            ToolbarEdge::Left => {
+                Pos2::new(screen.left() + 6.0, screen.top() + 8.0 + travel_y * frac)
+            }
+            ToolbarEdge::Right => {
+                Pos2::new(screen.right() - 6.0, screen.top() + 8.0 + travel_y * frac)
+            }
+        }
+    }
+
+    /// 记录工具栏拖动起点相对长轴的抓取偏移（保持指针在工具栏上的相对位置）。
+    fn begin_toolbar_drag(&mut self, pointer: Pos2, edge: ToolbarEdge) {
+        let horizontal = edge.is_horizontal();
+        let rect = self.toolbar_rect.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::ZERO,
+                self.toolbar_last_size.max(egui::vec2(80.0, 32.0)),
+            )
+        });
+        let extent = if horizontal {
+            rect.width().max(80.0)
+        } else {
+            rect.height().max(60.0)
+        };
+        let grab = if horizontal {
+            pointer.x - rect.left()
+        } else {
+            pointer.y - rect.top()
+        };
+        self.toolbar_dragging = true;
+        self.toolbar_drag_grab = Some(grab.clamp(0.0, extent));
+    }
+
+    /// 拖动中更新停靠边缘（开启多边缘时的最近边吸附含 50 像素迟滞）与沿边比例。
+    fn update_toolbar_drag(&mut self, pointer: Pos2, screen: Rect) {
+        if !self.toolbar_dragging {
+            return;
+        }
+        let edge = toolbar::nearest_toolbar_edge(
+            pointer,
+            screen,
+            self.toolbar_edge,
+            self.allow_multi_edge_toolbar_dock,
+        );
+        self.toolbar_edge = edge;
+        let horizontal = edge.is_horizontal();
+        let width = Self::toolbar_panel_width(screen.width(), horizontal);
+        let extent = if horizontal {
+            width
+        } else {
+            self.toolbar_last_size.y.max(80.0)
+        };
+        let grab = self
+            .toolbar_drag_grab
+            .unwrap_or(extent * 0.5)
+            .clamp(0.0, extent);
+        let fraction = if horizontal {
+            toolbar::aligned_drag_fraction(pointer.x, grab, screen.width(), extent)
+        } else {
+            toolbar::aligned_drag_fraction(pointer.y, grab, screen.height(), extent)
+        };
+        self.toolbar_fraction = fraction;
+    }
+
+    /// 结束拖动，返回需由主应用持久化的停靠边缘与比例。
+    fn finish_toolbar_drag(&mut self) -> Option<SessionAction> {
+        if !self.toolbar_dragging {
+            return None;
+        }
+        self.toolbar_dragging = false;
+        self.toolbar_drag_grab = None;
+        let edge = if self.allow_multi_edge_toolbar_dock {
+            self.toolbar_edge
+        } else {
+            ToolbarEdge::Top
+        };
+        Some(SessionAction::ToolbarDock(
+            edge,
+            toolbar::fraction_to_milli(self.toolbar_fraction),
+        ))
+    }
+
+    /// 折叠状态下只显示把手（拖动、可选显示器切换、全屏与展开），对齐 RustDesk `_DraggableShowHide`。
+    fn show_collapsed_toolbar(&mut self, ctx: &egui::Context, screen: Rect) -> SessionAction {
+        let mut action = SessionAction::None;
+        let edge = if self.allow_multi_edge_toolbar_dock {
+            self.toolbar_edge
+        } else {
+            ToolbarEdge::Top
+        };
+        let horizontal = edge.is_horizontal();
+        let width = if horizontal {
+            self.toolbar_last_size.x.max(120.0)
+        } else {
+            42.0
+        };
+        let height = if horizontal {
+            34.0
+        } else {
+            self.toolbar_last_size.y.max(120.0)
+        };
+        let pos = Self::toolbar_area_position(screen, edge, self.toolbar_fraction, width, height);
+        let pivot = match edge {
+            ToolbarEdge::Top => egui::Align2::LEFT_TOP,
+            ToolbarEdge::Bottom => egui::Align2::LEFT_BOTTOM,
+            ToolbarEdge::Left => egui::Align2::LEFT_TOP,
+            ToolbarEdge::Right => egui::Align2::RIGHT_TOP,
+        };
+        let layout = if horizontal {
+            egui::Layout::left_to_right(egui::Align::Center)
+        } else {
+            egui::Layout::top_down(egui::Align::Center)
+        };
+        let area = egui::Area::new(egui::Id::unique((
+            "restdesk-session-toolbar-collapsed",
+            self.instance_id,
+        )))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .pivot(pivot)
+        .constrain_to(screen)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(colors::PANEL)
+                .inner_margin(Margin::same(4))
+                .stroke(egui::Stroke::new(1.0, colors::BORDER))
+                .corner_radius(egui::CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.with_layout(layout, |ui| {
+                        let drag = ui
+                            .add(
+                                egui::Button::new(RichText::new("⠿").size(15.0))
+                                    .frame(false)
+                                    .sense(egui::Sense::click_and_drag()),
+                            )
+                            .on_hover_text("拖动工具栏");
+                        if drag.drag_started()
+                            && let Some(pointer) = ctx.pointer_interact_pos()
+                        {
+                            self.begin_toolbar_drag(pointer, edge);
+                        }
+                        if drag.dragged()
+                            && let Some(pointer) = ctx.pointer_interact_pos()
+                        {
+                            self.update_toolbar_drag(pointer, screen);
+                        }
+                        if drag.drag_stopped()
+                            && let Some(dock) = self.finish_toolbar_drag()
+                        {
+                            action = dock;
+                        }
+
+                        let real_displays = self.real_display_count();
+                        if toolbar::should_show_min_toolbar_monitor_switch(
+                            self.allow_monitor_switch_main_toolbar,
+                            self.allow_monitor_switch_min_toolbar,
+                            real_displays,
+                        ) {
+                            let label = self.monitor_switch_label();
+                            if ui
+                                .button(format!("🖥 {label}"))
+                                .on_hover_text(format!("切换显示器 ({}/{})", label, real_displays))
+                                .clicked()
+                            {
+                                self.cycle_display(ctx, true);
+                            }
+                        }
+
+                        if ui
+                            .button("⛶")
+                            .on_hover_text(if self.fullscreen {
+                                "退出全屏"
+                            } else {
+                                "全屏"
+                            })
+                            .clicked()
+                        {
+                            self.toggle_fullscreen(ctx);
+                        }
+
+                        let expand_icon = toolbar::toolbar_collapse_icon(edge, true);
+                        if ui.button(expand_icon).on_hover_text("显示工具栏").clicked() {
+                            let next = self.set_collapsed(false);
+                            if next != SessionAction::None {
+                                action = next;
+                            }
+                        }
+                    });
+                });
+        });
+        self.toolbar_rect = Some(area.response.rect);
+        let size = area.response.rect.size();
+        if (size - self.toolbar_last_size).length_sq() > 0.25 {
+            self.toolbar_last_size = size;
+            ctx.request_repaint();
+        }
+        action
+    }
+
     /// 返回当前采集画面的虚拟桌面原点（与远端光标事件同一坐标系）。
     fn capture_virtual_origin(&self) -> (i32, i32) {
         self.displays
@@ -101,17 +383,83 @@ impl SessionView {
         let mut toggle_recording = false;
         let mut virtual_display_action: Option<(i32, bool)> = None;
 
-        // ---------- 顶部工具条 ----------
-        egui::Panel::top("restdesk-session-toolbar")
-            .frame(
+        // ---------- 浮动远程工具条（参照 RustDesk：可停靠四边、折叠把手与自动隐藏） ----------
+        self.update_toolbar_auto_hide(ui.ctx());
+        if self.toolbar_visible && self.collapse_toolbar {
+            let act = self.show_collapsed_toolbar(ui.ctx(), ui.ctx().content_rect());
+            if act != SessionAction::None {
+                action = act;
+            }
+        } else if self.toolbar_visible {
+            let ctx = ui.ctx().clone();
+            let screen = ctx.content_rect();
+            let edge = if self.allow_multi_edge_toolbar_dock {
+                self.toolbar_edge
+            } else {
+                ToolbarEdge::Top
+            };
+            self.toolbar_edge = edge;
+            let panel_width = Self::toolbar_panel_width(screen.width(), edge.is_horizontal());
+            let pos = Self::toolbar_area_position(
+                screen,
+                edge,
+                self.toolbar_fraction,
+                panel_width,
+                self.toolbar_last_size.y.max(40.0),
+            );
+            let pivot = match edge {
+                ToolbarEdge::Top => egui::Align2::LEFT_TOP,
+                ToolbarEdge::Bottom => egui::Align2::LEFT_BOTTOM,
+                ToolbarEdge::Left => egui::Align2::LEFT_TOP,
+                ToolbarEdge::Right => egui::Align2::RIGHT_TOP,
+            };
+            let area = egui::Area::new(egui::Id::unique((
+                "restdesk-session-toolbar",
+                self.instance_id,
+            )))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .constrain_to(screen)
+            .show(&ctx, |ui| {
                 Frame::NONE
                     .fill(colors::PANEL)
                     .inner_margin(Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0, colors::BORDER)),
-            )
-            .show(ui, |ui| {
-                // 第一行：连接状态、设备信息、显示器、画质、性能统计与断开/全屏
+                    .stroke(egui::Stroke::new(1.0, colors::BORDER))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_width - 28.0).max(120.0));
+                        egui::ScrollArea::vertical()
+                            .max_height((screen.height() - 36.0).max(80.0))
+                            .show(ui, |ui| {
+                // 第一行：拖动把手、连接状态、设备信息、显示器、画质、性能统计与断开/全屏
                 ui.horizontal_wrapped(|ui| {
+                    let drag_resp = ui
+                        .add(
+                            egui::Button::new(RichText::new("⠿").size(15.0))
+                                .frame(false)
+                                .sense(egui::Sense::click_and_drag()),
+                        )
+                        .on_hover_text(if self.allow_multi_edge_toolbar_dock {
+                            "拖动工具栏：可停靠到任意边缘"
+                        } else {
+                            "拖动工具栏：沿顶部边缘水平移动"
+                        });
+                    if drag_resp.drag_started()
+                        && let Some(pointer) = ctx.pointer_interact_pos()
+                    {
+                        self.begin_toolbar_drag(pointer, edge);
+                    }
+                    if drag_resp.dragged()
+                        && let Some(pointer) = ctx.pointer_interact_pos()
+                    {
+                        self.update_toolbar_drag(pointer, screen);
+                    }
+                    if drag_resp.drag_stopped()
+                        && let Some(dock) = self.finish_toolbar_drag()
+                    {
+                        action = dock;
+                    }
                     ui.label(RichText::new("● 已连接").color(colors::SUCCESS).strong());
                     ui.label(
                         RichText::new(format!(
@@ -133,6 +481,7 @@ impl SessionView {
                     ui.label(RichText::new(enc_text).color(enc_color).small());
                     ui.separator();
 
+                    if !self.hide_toolbar.display_settings {
                     // 显示器下拉框（独立窗口模式下主窗口显示自己负责的显示器，其余显示器从下拉框打开）
                     let displays = self.displays.clone();
                     let selected_display = if self.current_display
@@ -313,6 +662,7 @@ impl SessionView {
                             self.current_video_codec.name()
                         )));
                     }
+                    }
 
                     ui.separator();
                     ui.label(theme::muted(format!(
@@ -348,7 +698,31 @@ impl SessionView {
                         if ui.button(full_label).clicked() {
                             self.toggle_fullscreen(ui.ctx());
                         }
-                        if ui.button("截图").clicked() {
+                        if ui
+                            .button("📌")
+                            .on_hover_text(if self.toolbar_pinned {
+                                "取消固定工具栏"
+                            } else {
+                                "固定工具栏"
+                            })
+                            .clicked()
+                        {
+                            let next = self.toggle_toolbar_pinned();
+                            if next != SessionAction::None {
+                                action = next;
+                            }
+                        }
+                        if ui
+                            .button(toolbar::toolbar_collapse_icon(edge, false))
+                            .on_hover_text("隐藏工具栏")
+                            .clicked()
+                        {
+                            let next = self.set_collapsed(true);
+                            if next != SessionAction::None {
+                                action = next;
+                            }
+                        }
+                        if !self.hide_toolbar.screenshot && ui.button("截图").clicked() {
                             self.save_screenshot();
                         }
                         let rec_label = if self.recording {
@@ -428,7 +802,9 @@ impl SessionView {
                             }
                         });
                         ui.menu_button("操作", |ui| {
-                            if ui.button("切换控制端…").clicked() {
+                            if !self.hide_toolbar.switch_sides
+                                && ui.button("切换控制端…").clicked()
+                            {
                                 self.switch_confirm = true;
                                 ui.close();
                             }
@@ -561,44 +937,49 @@ impl SessionView {
                     if audio_resp.clicked() {
                         toggle_audio = true;
                     }
-                    let voice_label = if self.voice_calling {
-                        RichText::new("● 通话中").color(colors::SUCCESS)
-                    } else if self.voice_pending {
-                        RichText::new("等待接听…").color(colors::WARN)
-                    } else {
-                        RichText::new("语音通话")
-                    };
-                    let voice_resp = ui.add_enabled(self.audio_allowed, egui::Button::new(voice_label));
-                    let voice_resp = if self.audio_allowed {
-                        voice_resp
-                    } else {
-                        voice_resp.on_disabled_hover_text("被控端未授予远程音频权限")
-                    };
-                    if voice_resp.clicked() {
-                        toggle_voice_call = true;
+                    if !self.hide_toolbar.voice_call {
+                        let voice_label = if self.voice_calling {
+                            RichText::new("● 通话中").color(colors::SUCCESS)
+                        } else if self.voice_pending {
+                            RichText::new("等待接听…").color(colors::WARN)
+                        } else {
+                            RichText::new("语音通话")
+                        };
+                        let voice_resp =
+                            ui.add_enabled(self.audio_allowed, egui::Button::new(voice_label));
+                        let voice_resp = if self.audio_allowed {
+                            voice_resp
+                        } else {
+                            voice_resp.on_disabled_hover_text("被控端未授予远程音频权限")
+                        };
+                        if voice_resp.clicked() {
+                            toggle_voice_call = true;
+                        }
                     }
-                    let mut kb_mode = self.keyboard_mode;
-                    egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
-                        .selected_text(kb_mode.zh_name())
-                        .width(96.0)
-                        .show_ui(ui, |ui| {
-                            for mode in KeyboardMode::ALL {
-                                ui.selectable_value(&mut kb_mode, mode, mode.zh_name());
-                            }
-                        });
-                    theme::help_icon(
-                        ui,
-                        "键盘模式：1:1 传输按被控端布局映射物理键位；翻译模式直接发送本机生成的 Unicode 字符；传统模式发送虚拟键码。",
-                    );
-                    self.apply_keyboard_mode(kb_mode);
-                    if ui
-                        .selectable_label(self.meta_sticky, "Win 键")
-                        .on_hover_text(
-                            "粘滞 Win 键：开启后组合键会带上 Win 键，例如 Win+R；再次点击关闭",
-                        )
-                        .clicked()
-                    {
-                        toggle_sticky_meta = true;
+                    if !self.hide_toolbar.keyboard_settings {
+                        let mut kb_mode = self.keyboard_mode;
+                        egui::ComboBox::from_id_salt("restdesk-session-kb-mode")
+                            .selected_text(kb_mode.zh_name())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for mode in KeyboardMode::ALL {
+                                    ui.selectable_value(&mut kb_mode, mode, mode.zh_name());
+                                }
+                            });
+                        theme::help_icon(
+                            ui,
+                            "键盘模式：1:1 传输按被控端布局映射物理键位；翻译模式直接发送本机生成的 Unicode 字符；传统模式发送虚拟键码。",
+                        );
+                        self.apply_keyboard_mode(kb_mode);
+                        if ui
+                            .selectable_label(self.meta_sticky, "Win 键")
+                            .on_hover_text(
+                                "粘滞 Win 键：开启后组合键会带上 Win 键，例如 Win+R；再次点击关闭",
+                            )
+                            .clicked()
+                        {
+                            toggle_sticky_meta = true;
+                        }
                     }
                     ui.separator();
                     let mut lock_after = self.lock_after_session_end;
@@ -737,7 +1118,19 @@ impl SessionView {
                 }
 
                 self.show_transfer_rows(ui);
+                            });
+                    });
             });
+            let rect = area.response.rect;
+            self.toolbar_rect = Some(rect);
+            let size = rect.size();
+            if (size - self.toolbar_last_size).length_sq() > 0.25 {
+                self.toolbar_last_size = size;
+                ctx.request_repaint();
+            }
+        } else {
+            self.toolbar_rect = None;
+        }
 
         // 应用工具条中暂存的操作
         if let Some((enabled, lock)) = privacy_change {
@@ -840,6 +1233,11 @@ impl SessionView {
         // 独立显示器窗口（在主窗口之后绘制，各自裁剪显示对应显示器画面）
         self.show_detached_windows(ui.ctx());
 
+        if action == SessionAction::None
+            && let Some(pending) = self.pending_persist_action.take()
+        {
+            action = pending;
+        }
         action
     }
 
@@ -863,6 +1261,9 @@ impl SessionView {
 
         let tex_id = view.and_then(|_| self.texture.as_ref().map(|t| t.id()));
         let (Some(view), Some(tex_id)) = (view, tex_id) else {
+            if window_key == 0 {
+                self.remote_image_rect = None;
+            }
             if let Some(text) = waiting_text {
                 painter.text(
                     canvas_rect.center(),
@@ -876,6 +1277,9 @@ impl SessionView {
         };
 
         let img_rect = fit_rect(canvas_rect, view.view_w, view.view_h);
+        if window_key == 0 {
+            self.remote_image_rect = Some(img_rect);
+        }
         painter.image(tex_id, img_rect, view.uv, Color32::WHITE);
 
         // 远端鼠标光标叠加绘制（参照 RustDesk show_remote_cursor）：仅在远端光标可见且
@@ -884,6 +1288,7 @@ impl SessionView {
         if drew_remote_cursor
             && let Some(pointer) = response.hover_pos()
             && img_rect.contains(pointer)
+            && !self.toolbar_rect.is_some_and(|rect| rect.contains(pointer))
         {
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::None);
         }
@@ -897,8 +1302,14 @@ impl SessionView {
             return;
         }
 
-        // 点击画面后获取键盘焦点（有焦点才转发键盘事件）
-        if response.clicked() || response.is_pointer_button_down_on() {
+        // 点击画面后获取键盘焦点（有焦点才转发键盘事件）；点在浮动工具条上时不抢焦点
+        let toolbar_rect = self.toolbar_rect;
+        let pointer_on_toolbar = |pos: Pos2| toolbar_rect.is_some_and(|rect| rect.contains(pos));
+        let pointer_on_toolbar_now = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos())
+            .is_some_and(pointer_on_toolbar);
+        if !pointer_on_toolbar_now && (response.clicked() || response.is_pointer_button_down_on()) {
             response.request_focus();
         }
         let has_focus = response.has_focus();
@@ -927,7 +1338,9 @@ impl SessionView {
             .hover_pos()
             .or_else(|| response.interact_pointer_pos());
         if let Some(pos) = hover {
-            if let Some((rx, ry)) = map_pos_to_view(
+            if pointer_on_toolbar(pos) {
+                // 指针在浮动工具条上时只操作工具条，不向远端发送移动
+            } else if let Some((rx, ry)) = map_pos_to_view(
                 pos,
                 img_rect,
                 view.view_w,
@@ -965,6 +1378,10 @@ impl SessionView {
                     // 交换鼠标左右键时按物理键位在发送前映射，held_buttons 记录映射后的按键保证抬起成对
                     let mb = swap_mouse_button(mb, self.swap_left_right_mouse);
                     if pressed {
+                        if pointer_on_toolbar(pos) {
+                            // 按在浮动工具条上的点击由工具条处理，不转发到远端
+                            continue;
+                        }
                         if let Some((rx, ry)) = map_pos_to_view(
                             pos,
                             img_rect,
@@ -1008,7 +1425,7 @@ impl SessionView {
                     }
                 }
                 egui::Event::MouseWheel { unit, delta, .. } => {
-                    if response.hovered() || has_focus {
+                    if (response.hovered() || has_focus) && !pointer_on_toolbar_now {
                         let d = reverse_wheel_delta(
                             wheel_to_delta(unit, delta.y),
                             self.reverse_mouse_wheel,
@@ -1235,67 +1652,145 @@ impl SessionView {
             self.toggle_fullscreen(ui.ctx());
         }
 
-        egui::Panel::top("restdesk-session-toolbar")
-            .frame(
+        // 摄像头会话复用同一浮动远程工具栏行为（停靠、折叠把手、自动隐藏与隐藏状态）
+        self.update_toolbar_auto_hide(ui.ctx());
+        if self.toolbar_visible && self.collapse_toolbar {
+            let act = self.show_collapsed_toolbar(ui.ctx(), ui.ctx().content_rect());
+            if act != SessionAction::None {
+                action = act;
+            }
+        } else if self.toolbar_visible {
+            let ctx = ui.ctx().clone();
+            let screen = ctx.content_rect();
+            let edge = if self.allow_multi_edge_toolbar_dock {
+                self.toolbar_edge
+            } else {
+                ToolbarEdge::Top
+            };
+            self.toolbar_edge = edge;
+            let panel_width = Self::toolbar_panel_width(screen.width(), edge.is_horizontal());
+            let pos = Self::toolbar_area_position(
+                screen,
+                edge,
+                self.toolbar_fraction,
+                panel_width,
+                self.toolbar_last_size.y.max(40.0),
+            );
+            let pivot = match edge {
+                ToolbarEdge::Top => egui::Align2::LEFT_TOP,
+                ToolbarEdge::Bottom => egui::Align2::LEFT_BOTTOM,
+                ToolbarEdge::Left => egui::Align2::LEFT_TOP,
+                ToolbarEdge::Right => egui::Align2::RIGHT_TOP,
+            };
+            let area = egui::Area::new(egui::Id::unique((
+                "restdesk-session-toolbar-camera",
+                self.instance_id,
+            )))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .constrain_to(screen)
+            .show(&ctx, |ui| {
                 Frame::NONE
                     .fill(colors::PANEL)
                     .inner_margin(Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0, colors::BORDER)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("● 已连接").color(colors::SUCCESS).strong());
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  设备码 {}",
-                            self.info.hostname, self.info.device_id
-                        ))
-                        .strong(),
-                    );
-                    let enc_text = if self.session.is_encrypted() {
-                        "帧级加密"
-                    } else {
-                        "明文传输"
-                    };
-                    let enc_color = if self.session.is_encrypted() {
-                        colors::SUCCESS
-                    } else {
-                        colors::WARN
-                    };
-                    ui.label(RichText::new(enc_text).color(enc_color).small());
-                    ui.separator();
+                    .stroke(egui::Stroke::new(1.0, colors::BORDER))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_width - 28.0).max(120.0));
+                        egui::ScrollArea::vertical()
+                            .max_height((screen.height() - 36.0).max(80.0))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let drag_resp = ui
+                                        .add(
+                                            egui::Button::new(RichText::new("⠿").size(15.0))
+                                                .frame(false)
+                                                .sense(egui::Sense::click_and_drag()),
+                                        )
+                                        .on_hover_text(if self.allow_multi_edge_toolbar_dock {
+                                            "拖动工具栏：可停靠到任意边缘"
+                                        } else {
+                                            "拖动工具栏：沿顶部边缘水平移动"
+                                        });
+                                    if drag_resp.drag_started()
+                                        && let Some(pointer) = ctx.pointer_interact_pos()
+                                    {
+                                        self.begin_toolbar_drag(pointer, edge);
+                                    }
+                                    if drag_resp.dragged()
+                                        && let Some(pointer) = ctx.pointer_interact_pos()
+                                    {
+                                        self.update_toolbar_drag(pointer, screen);
+                                    }
+                                    if drag_resp.drag_stopped()
+                                        && let Some(dock) = self.finish_toolbar_drag()
+                                    {
+                                        action = dock;
+                                    }
+                                    ui.label(
+                                        RichText::new("● 已连接").color(colors::SUCCESS).strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  ·  设备码 {}",
+                                            self.info.hostname, self.info.device_id
+                                        ))
+                                        .strong(),
+                                    );
+                                    let enc_text = if self.session.is_encrypted() {
+                                        "帧级加密"
+                                    } else {
+                                        "明文传输"
+                                    };
+                                    let enc_color = if self.session.is_encrypted() {
+                                        colors::SUCCESS
+                                    } else {
+                                        colors::WARN
+                                    };
+                                    ui.label(RichText::new(enc_text).color(enc_color).small());
+                                    ui.separator();
 
-                    // 摄像头下拉框
-                    let displays = self.displays.clone();
-                    let cur_label = displays
-                        .iter()
-                        .find(|d| d.index == self.current_display)
-                        .map(camera_label)
-                        .unwrap_or_else(|| format!("摄像头 {}", self.current_display + 1));
-                    let mut sel = self.current_display;
-                    egui::ComboBox::from_id_salt("restdesk-camera-combo")
-                        .selected_text(cur_label)
-                        .width(230.0)
-                        .show_ui(ui, |ui| {
-                            for d in &displays {
-                                ui.selectable_value(&mut sel, d.index, camera_label(d));
-                            }
-                        });
-                    if sel != self.current_display {
-                        display_changed = Some(sel);
-                    }
+                                    // 摄像头下拉框
+                                    let displays = self.displays.clone();
+                                    let cur_label = displays
+                                        .iter()
+                                        .find(|d| d.index == self.current_display)
+                                        .map(camera_label)
+                                        .unwrap_or_else(|| {
+                                            format!("摄像头 {}", self.current_display + 1)
+                                        });
+                                    let mut sel = self.current_display;
+                                    egui::ComboBox::from_id_salt("restdesk-camera-combo")
+                                        .selected_text(cur_label)
+                                        .width(230.0)
+                                        .show_ui(ui, |ui| {
+                                            for d in &displays {
+                                                ui.selectable_value(
+                                                    &mut sel,
+                                                    d.index,
+                                                    camera_label(d),
+                                                );
+                                            }
+                                        });
+                                    if sel != self.current_display {
+                                        display_changed = Some(sel);
+                                    }
 
-                    ui.separator();
-                    ui.label(theme::muted(format!(
-                        "{}×{}",
-                        self.texture_size.0, self.texture_size.1
-                    )));
-                    ui.label(theme::muted(format!("{:.0} fps", self.stats.fps)));
-                    ui.label(theme::muted(format!("{:.0} kbps", self.stats.kbps)));
-                    ui.label(theme::muted(format!("延迟 {} ms", self.stats.latency_ms)));
-                    // 与桌面会话共用 show-quality-monitor 本地选项（参照 RustDesk 摄像头页 QualityMonitor）
-                    let mut show_quality_monitor = self.show_quality_monitor;
-                    if ui
+                                    ui.separator();
+                                    ui.label(theme::muted(format!(
+                                        "{}×{}",
+                                        self.texture_size.0, self.texture_size.1
+                                    )));
+                                    ui.label(theme::muted(format!("{:.0} fps", self.stats.fps)));
+                                    ui.label(theme::muted(format!("{:.0} kbps", self.stats.kbps)));
+                                    ui.label(theme::muted(format!(
+                                        "延迟 {} ms",
+                                        self.stats.latency_ms
+                                    )));
+                                    // 与桌面会话共用 show-quality-monitor 本地选项（参照 RustDesk 摄像头页 QualityMonitor）
+                                    let mut show_quality_monitor = self.show_quality_monitor;
+                                    if ui
                         .checkbox(&mut show_quality_monitor, "质量监测")
                         .on_hover_text(
                             "显示质量监测面板（实时速率、帧率、延迟、目标码率与编码格式）",
@@ -1304,49 +1799,99 @@ impl SessionView {
                     {
                         self.show_quality_monitor = show_quality_monitor;
                     }
-                    if let Some((text, until)) = &self.notice {
-                        if Instant::now() < *until {
-                            ui.label(RichText::new(text.clone()).color(colors::WARN).small());
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::danger_button("断开连接")).clicked() {
-                            self.session.close();
-                            action = SessionAction::Disconnect;
-                        }
-                        let full_label = if self.fullscreen {
-                            "退出全屏 (F11)"
-                        } else {
-                            "全屏 (F11)"
-                        };
-                        if ui.button(full_label).clicked() {
-                            self.toggle_fullscreen(ui.ctx());
-                        }
-                        if ui.button("截图").clicked() {
-                            self.save_screenshot();
-                        }
-                        let rec_label = if self.recording {
-                            RichText::new("● 录制中").color(colors::DANGER)
-                        } else {
-                            RichText::new("录制")
-                        };
-                        let rec_resp =
-                            ui.add_enabled(self.recording_allowed, egui::Button::new(rec_label));
-                        let rec_resp = if self.recording_allowed {
-                            rec_resp.on_hover_text(if self.recording {
-                                "停止会话录制"
-                            } else {
-                                "开始会话录制"
-                            })
-                        } else {
-                            rec_resp.on_disabled_hover_text("被控端未授予会话录制权限")
-                        };
-                        if rec_resp.clicked() {
-                            toggle_recording = true;
-                        }
+                                    if let Some((text, until)) = &self.notice {
+                                        if Instant::now() < *until {
+                                            ui.label(
+                                                RichText::new(text.clone())
+                                                    .color(colors::WARN)
+                                                    .small(),
+                                            );
+                                        }
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(theme::danger_button("断开连接")).clicked()
+                                            {
+                                                self.session.close();
+                                                action = SessionAction::Disconnect;
+                                            }
+                                            let full_label = if self.fullscreen {
+                                                "退出全屏 (F11)"
+                                            } else {
+                                                "全屏 (F11)"
+                                            };
+                                            if ui.button(full_label).clicked() {
+                                                self.toggle_fullscreen(ui.ctx());
+                                            }
+                                            if ui
+                                                .button("📌")
+                                                .on_hover_text(if self.toolbar_pinned {
+                                                    "取消固定工具栏"
+                                                } else {
+                                                    "固定工具栏"
+                                                })
+                                                .clicked()
+                                            {
+                                                let next = self.toggle_toolbar_pinned();
+                                                if next != SessionAction::None {
+                                                    action = next;
+                                                }
+                                            }
+                                            if ui
+                                                .button(toolbar::toolbar_collapse_icon(edge, false))
+                                                .on_hover_text("隐藏工具栏")
+                                                .clicked()
+                                            {
+                                                let next = self.set_collapsed(true);
+                                                if next != SessionAction::None {
+                                                    action = next;
+                                                }
+                                            }
+                                            if !self.hide_toolbar.screenshot
+                                                && ui.button("截图").clicked()
+                                            {
+                                                self.save_screenshot();
+                                            }
+                                            let rec_label = if self.recording {
+                                                RichText::new("● 录制中").color(colors::DANGER)
+                                            } else {
+                                                RichText::new("录制")
+                                            };
+                                            let rec_resp = ui.add_enabled(
+                                                self.recording_allowed,
+                                                egui::Button::new(rec_label),
+                                            );
+                                            let rec_resp = if self.recording_allowed {
+                                                rec_resp.on_hover_text(if self.recording {
+                                                    "停止会话录制"
+                                                } else {
+                                                    "开始会话录制"
+                                                })
+                                            } else {
+                                                rec_resp.on_disabled_hover_text(
+                                                    "被控端未授予会话录制权限",
+                                                )
+                                            };
+                                            if rec_resp.clicked() {
+                                                toggle_recording = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
                     });
-                });
             });
+            let rect = area.response.rect;
+            self.toolbar_rect = Some(rect);
+            let size = rect.size();
+            if (size - self.toolbar_last_size).length_sq() > 0.25 {
+                self.toolbar_last_size = size;
+                ctx.request_repaint();
+            }
+        } else {
+            self.toolbar_rect = None;
+        }
 
         if let Some(index) = display_changed {
             self.request_display(index);
@@ -1357,6 +1902,9 @@ impl SessionView {
 
         let tex_id = self.texture.as_ref().map(|t| t.id());
         let (fw, fh) = self.texture_size;
+        if tex_id.is_none() {
+            self.remote_image_rect = None;
+        }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(colors::CANVAS))
             .show(ui, |ui| {
@@ -1375,6 +1923,7 @@ impl SessionView {
                     return;
                 };
                 let img_rect = fit_rect(canvas_rect, fw, fh);
+                self.remote_image_rect = Some(img_rect);
                 painter.image(
                     tex_id,
                     img_rect,

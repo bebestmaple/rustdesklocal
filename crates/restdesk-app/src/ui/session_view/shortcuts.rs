@@ -38,10 +38,16 @@ impl SessionView {
                 self.send_system_action(SystemActionKind::Lock);
             }
             ShortcutAction::SwitchSides => {
-                self.switch_confirm = true;
+                if !self.hide_toolbar.switch_sides {
+                    self.switch_confirm = true;
+                }
             }
             ShortcutAction::ToggleRecording => self.toggle_recording(),
-            ShortcutAction::Screenshot => self.save_screenshot(),
+            ShortcutAction::Screenshot => {
+                if !self.hide_toolbar.screenshot {
+                    self.save_screenshot();
+                }
+            }
             ShortcutAction::SwitchDisplayNext => self.cycle_display(ctx, true),
             ShortcutAction::SwitchDisplayPrev => self.cycle_display(ctx, false),
             ShortcutAction::SwitchDisplayAll => {
@@ -109,23 +115,59 @@ impl SessionView {
             ShortcutAction::ToggleLockAfterSessionEnd => {
                 self.toggle_lock_after_session_end();
             }
-            ShortcutAction::ImageQualityBest => self.set_quality_preset(2),
-            ShortcutAction::ImageQualityBalanced => self.set_quality_preset(1),
-            ShortcutAction::ImageQualityLow => self.set_quality_preset(0),
-            ShortcutAction::KeyboardModeMap => {
+            ShortcutAction::ImageQualityBest if !self.hide_toolbar.display_settings => {
+                self.set_quality_preset(2)
+            }
+            ShortcutAction::ImageQualityBalanced if !self.hide_toolbar.display_settings => {
+                self.set_quality_preset(1)
+            }
+            ShortcutAction::ImageQualityLow if !self.hide_toolbar.display_settings => {
+                self.set_quality_preset(0)
+            }
+            ShortcutAction::KeyboardModeMap if !self.hide_toolbar.keyboard_settings => {
                 self.apply_keyboard_mode(KeyboardMode::Map);
             }
-            ShortcutAction::KeyboardModeTranslate => {
+            ShortcutAction::KeyboardModeTranslate if !self.hide_toolbar.keyboard_settings => {
                 self.apply_keyboard_mode(KeyboardMode::Translate);
             }
-            ShortcutAction::KeyboardModeLegacy => {
+            ShortcutAction::KeyboardModeLegacy if !self.hide_toolbar.keyboard_settings => {
                 self.apply_keyboard_mode(KeyboardMode::Legacy);
             }
+            ShortcutAction::ImageQualityBest
+            | ShortcutAction::ImageQualityBalanced
+            | ShortcutAction::ImageQualityLow
+            | ShortcutAction::KeyboardModeMap
+            | ShortcutAction::KeyboardModeTranslate
+            | ShortcutAction::KeyboardModeLegacy => {}
             ShortcutAction::ToggleViewOnly => {
                 self.set_read_only(!self.read_only);
             }
             ShortcutAction::ToggleChat => self.toggle_chat(),
-            ShortcutAction::ToggleVoiceCall => self.toggle_voice_call(),
+            ShortcutAction::ToggleToolbar => {
+                let visible = self.toggle_toolbar_visible();
+                self.set_notice(if visible {
+                    "已显示工具栏"
+                } else {
+                    "已隐藏工具栏，可通过标签页右键菜单或快捷键恢复"
+                });
+            }
+            ShortcutAction::PinToolbar => {
+                // 参照 RustDesk `pin_toolbar`：切换 pin 并立即保存到本地选项
+                let next = self.toggle_toolbar_pinned();
+                if let SessionAction::ToolbarPinned(pinned) = next {
+                    self.pending_persist_action = Some(next);
+                    self.set_notice(if pinned {
+                        "已固定工具栏"
+                    } else {
+                        "已取消固定工具栏"
+                    });
+                }
+            }
+            ShortcutAction::ToggleVoiceCall => {
+                if !self.hide_toolbar.voice_call {
+                    self.toggle_voice_call();
+                }
+            }
             ShortcutAction::ToggleFullscreen => {
                 if let Some(display_index) = detached_display {
                     self.toggle_detached_fullscreen(ctx, display_index);

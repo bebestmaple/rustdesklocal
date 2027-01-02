@@ -81,6 +81,10 @@ pub enum ShortcutAction {
     ToggleViewOnly,
     ToggleChat,
     ToggleVoiceCall,
+    /// 显示/隐藏整个远程工具栏（对应 RustDesk `toggle_toolbar`）
+    ToggleToolbar,
+    /// 固定/取消固定远程工具栏（对应 RustDesk `pin_toolbar`）
+    PinToolbar,
 }
 
 impl ShortcutAction {
@@ -118,6 +122,8 @@ impl ShortcutAction {
             Self::ToggleViewOnly => "toggle_view_only",
             Self::ToggleChat => "toggle_chat",
             Self::ToggleVoiceCall => "toggle_voice_call",
+            Self::ToggleToolbar => "toggle_toolbar",
+            Self::PinToolbar => "pin_toolbar",
         }
     }
 
@@ -155,6 +161,8 @@ impl ShortcutAction {
             Self::ToggleViewOnly => "只读模式",
             Self::ToggleChat => "文字聊天",
             Self::ToggleVoiceCall => "语音通话",
+            Self::ToggleToolbar => "显示/隐藏工具栏",
+            Self::PinToolbar => "固定/取消固定工具栏",
         }
     }
 
@@ -192,6 +200,8 @@ impl ShortcutAction {
             "toggle_view_only" => Self::ToggleViewOnly,
             "toggle_chat" => Self::ToggleChat,
             "toggle_voice_call" => Self::ToggleVoiceCall,
+            "toggle_toolbar" => Self::ToggleToolbar,
+            "pin_toolbar" => Self::PinToolbar,
             _ => return None,
         })
     }
@@ -256,7 +266,14 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
         "聊天",
         &[ShortcutAction::ToggleChat, ShortcutAction::ToggleVoiceCall],
     ),
-    ("其他", &[ShortcutAction::ToggleFullscreen]),
+    (
+        "其他",
+        &[
+            ShortcutAction::ToggleFullscreen,
+            ShortcutAction::ToggleToolbar,
+            ShortcutAction::PinToolbar,
+        ],
+    ),
 ];
 
 /// 查找动作 id 对应的中文名称，用于冲突提示；未知 id 回退为 id 本身。
@@ -880,6 +897,8 @@ mod tests {
             ShortcutAction::ToggleViewOnly,
             ShortcutAction::ToggleChat,
             ShortcutAction::ToggleVoiceCall,
+            ShortcutAction::ToggleToolbar,
+            ShortcutAction::PinToolbar,
         ] {
             assert!(seen.contains(action.id()), "分组缺少动作 {}", action.id());
         }

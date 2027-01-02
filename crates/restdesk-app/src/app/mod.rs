@@ -299,6 +299,12 @@ pub struct RustDeskLocalApp {
     settings_terminal_clipboard_write: bool,
     /// 设置页：主工具栏显示显示器切换按钮（对应 RustDesk `allow-monitor-switch-main-toolbar`）
     settings_allow_monitor_switch_main_toolbar: bool,
+    /// 设置页：允许工具栏停靠任意边缘（对应 RustDesk `allow-multi-edge-toolbar-dock`）
+    settings_allow_multi_edge_toolbar_dock: bool,
+    /// 设置页：折叠后的最小化工具栏显示显示器切换按钮（对应 RustDesk `allow-monitor-switch-min-toolbar`）
+    settings_allow_monitor_switch_min_toolbar: bool,
+    /// 设置页：默认折叠工具栏（对应 RustDesk `collapse_toolbar`）
+    settings_collapse_toolbar: bool,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -464,6 +470,9 @@ impl RustDeskLocalApp {
                 TerminalClipboardWritePermission::Allowed
             ),
             settings_allow_monitor_switch_main_toolbar: cfg.allow_monitor_switch_main_toolbar,
+            settings_allow_multi_edge_toolbar_dock: cfg.allow_multi_edge_toolbar_dock,
+            settings_allow_monitor_switch_min_toolbar: cfg.allow_monitor_switch_min_toolbar,
+            settings_collapse_toolbar: cfg.collapse_toolbar,
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),
@@ -667,6 +676,31 @@ impl eframe::App for RustDeskLocalApp {
                     self.cfg.i444 = enabled;
                     if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                         log::warn!("保存 4:4:4 真彩色开关失败: {e}");
+                    }
+                }
+                SessionAction::CollapseToolbar(collapsed) => {
+                    self.cfg.collapse_toolbar = collapsed;
+                    self.settings_collapse_toolbar = collapsed;
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存工具栏折叠状态失败: {e}");
+                    }
+                }
+                SessionAction::ToolbarDock(edge, fraction_milli) => {
+                    let edge = if self.cfg.allow_multi_edge_toolbar_dock {
+                        edge
+                    } else {
+                        crate::config::ToolbarEdge::Top
+                    };
+                    self.cfg.remote_menubar_edge = edge;
+                    self.cfg.remote_menubar_fraction_milli = fraction_milli.min(1000);
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存工具栏停靠位置失败: {e}");
+                    }
+                }
+                SessionAction::ToolbarPinned(pinned) => {
+                    self.cfg.remote_menubar_pinned = pinned;
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存工具栏固定状态失败: {e}");
                     }
                 }
                 SessionAction::TerminalClipboardWrite(enabled) => {

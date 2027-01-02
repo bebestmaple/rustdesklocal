@@ -221,14 +221,52 @@ impl RustDeskLocalApp {
                             });
                             ui.horizontal(|ui| {
                                 ui.checkbox(
+                                    &mut self.settings_collapse_toolbar,
+                                    "默认折叠工具栏",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "参照 RustDesk：远程会话工具栏启动时只显示拖动与展开把手；未固定时指针在远程画面上停留 5 秒也会自动折叠。",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_allow_multi_edge_toolbar_dock,
+                                    "允许工具栏停靠到任意边缘",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "参照 RustDesk：开启后可把远程工具栏拖到上、右、下、左任意边缘并沿边停放；关闭时仅可在顶部水平拖动。",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                let main_resp = ui.checkbox(
                                     &mut self.settings_allow_monitor_switch_main_toolbar,
                                     "在主工具栏显示显示器切换按钮",
                                 );
+                                if main_resp.changed()
+                                    && !self.settings_allow_monitor_switch_main_toolbar
+                                {
+                                    self.settings_allow_monitor_switch_min_toolbar = false;
+                                }
                                 theme::help_icon(
                                     ui,
                                     "参照 RustDesk：被控端有多个显示器时，在主工具栏显示循环切换显示器的按钮。",
                                 );
                             });
+                            if self.settings_allow_monitor_switch_main_toolbar {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    ui.checkbox(
+                                        &mut self.settings_allow_monitor_switch_min_toolbar,
+                                        "在折叠工具栏中显示",
+                                    );
+                                    theme::help_icon(
+                                        ui,
+                                        "参照 RustDesk：工具栏折叠为最小把手时保留显示器循环切换按钮。",
+                                    );
+                                });
+                            }
                         });
                         ui.end_row();
                     });

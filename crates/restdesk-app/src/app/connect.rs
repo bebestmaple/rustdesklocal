@@ -26,6 +26,20 @@ pub(super) fn windows_reconnect_action(
 }
 
 impl RustDeskLocalApp {
+    /// 把当前配置中的远程工具栏默认状态应用到新建立会话视图。
+    fn configure_session_toolbar(&self, view: &mut SessionView) {
+        view.set_allow_monitor_switch_main_toolbar(self.cfg.allow_monitor_switch_main_toolbar);
+        view.set_allow_multi_edge_toolbar_dock(self.cfg.allow_multi_edge_toolbar_dock);
+        view.set_allow_monitor_switch_min_toolbar(self.cfg.allow_monitor_switch_min_toolbar);
+        view.apply_toolbar_config(
+            self.cfg.collapse_toolbar,
+            self.cfg.remote_menubar_pinned,
+            self.cfg.remote_menubar_edge,
+            self.cfg.remote_menubar_fraction_milli,
+            self.cfg.allow_multi_edge_toolbar_dock,
+        );
+    }
+
     /// 选择非当前 Windows 会话后等待旧会话断开，再按原连接参数自动重连并选择目标会话。
     pub(super) fn poll_windows_reconnect(&mut self, ctx: &egui::Context) {
         let Some(mut pending) = self.windows_reconnect.take() else {
@@ -86,6 +100,7 @@ impl RustDeskLocalApp {
                         None,
                         id,
                     );
+                    self.configure_session_toolbar(&mut view);
                     if self.cfg.auto_record_outgoing {
                         view.auto_start_recording();
                     }
@@ -245,6 +260,7 @@ impl RustDeskLocalApp {
                     None,
                     id,
                 );
+                self.configure_session_toolbar(&mut view);
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
@@ -401,6 +417,7 @@ impl RustDeskLocalApp {
                     port_forward_auth,
                     id,
                 );
+                self.configure_session_toolbar(&mut view);
                 if let Some(rdp) = rdp {
                     view.start_rdp(rdp.username, rdp.password);
                 }

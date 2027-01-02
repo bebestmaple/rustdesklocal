@@ -155,6 +155,38 @@ impl TerminalClipboardWritePermission {
     }
 }
 
+/// 远程工具栏停靠边缘（参照 RustDesk `remote-menubar-edge`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolbarEdge {
+    #[default]
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl ToolbarEdge {
+    pub const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+        }
+    }
+
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+fn default_toolbar_fraction_milli() -> u16 {
+    500
+}
+
 /// 运行时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -262,6 +294,24 @@ pub struct AppConfig {
     /// 在主工具栏显示显示器循环切换按钮（参照 RustDesk `allow-monitor-switch-main-toolbar`，默认关闭）
     #[serde(default)]
     pub allow_monitor_switch_main_toolbar: bool,
+    /// 允许远程工具栏停靠到任意边缘（参照 RustDesk `allow-multi-edge-toolbar-dock`，默认关闭，仅顶部水平拖动）
+    #[serde(default)]
+    pub allow_multi_edge_toolbar_dock: bool,
+    /// 折叠后的最小化工具栏中显示显示器切换按钮（参照 RustDesk `allow-monitor-switch-min-toolbar`，默认关闭）
+    #[serde(default)]
+    pub allow_monitor_switch_min_toolbar: bool,
+    /// 默认折叠远程工具栏（参照 RustDesk `collapse_toolbar`，默认关闭）
+    #[serde(default)]
+    pub collapse_toolbar: bool,
+    /// 远程工具栏是否固定（固定后不自动折叠，参照 RustDesk `remote-menubar-state` 的 `pin`）
+    #[serde(default)]
+    pub remote_menubar_pinned: bool,
+    /// 远程工具栏最近停靠边缘（参照 RustDesk `remote-menubar-edge`，默认顶部）
+    #[serde(default)]
+    pub remote_menubar_edge: ToolbarEdge,
+    /// 远程工具栏沿停靠边缘的位置，0..=1000 对应 RustDesk `remote-menubar-frac` 的 0..1（默认 500）
+    #[serde(default = "default_toolbar_fraction_milli")]
+    pub remote_menubar_fraction_milli: u16,
     /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
@@ -376,6 +426,12 @@ impl Default for AppConfig {
             privacy_lock_input: false,
             displays_as_individual_windows: false,
             allow_monitor_switch_main_toolbar: false,
+            allow_multi_edge_toolbar_dock: false,
+            allow_monitor_switch_min_toolbar: false,
+            collapse_toolbar: false,
+            remote_menubar_pinned: false,
+            remote_menubar_edge: ToolbarEdge::Top,
+            remote_menubar_fraction_milli: default_toolbar_fraction_milli(),
             keyboard_mode: KeyboardMode::Translate,
             text_input_mode: true,
             keep_awake_outgoing: true,
@@ -1082,6 +1138,50 @@ mod tests {
         );
         assert!(c.hardware_codec, "默认应启用硬件编解码");
         assert!(c.fixed_password.is_empty());
+        assert!(!c.allow_multi_edge_toolbar_dock);
+        assert!(!c.allow_monitor_switch_min_toolbar);
+        assert!(!c.collapse_toolbar);
+        assert!(!c.remote_menubar_pinned);
+        assert_eq!(c.remote_menubar_edge, ToolbarEdge::Top);
+        assert_eq!(c.remote_menubar_fraction_milli, 500);
+    }
+
+    #[test]
+    fn 工具栏停靠折叠配置默认值与持久化() {
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(!cfg.allow_multi_edge_toolbar_dock);
+        assert!(!cfg.allow_monitor_switch_min_toolbar);
+        assert!(!cfg.collapse_toolbar);
+        assert!(!cfg.remote_menubar_pinned);
+        assert_eq!(cfg.remote_menubar_edge, ToolbarEdge::Top);
+        assert_eq!(cfg.remote_menubar_fraction_milli, 500);
+
+        let path = temp_path("toolbar-config");
+        let mut custom = cfg.clone();
+        custom.allow_multi_edge_toolbar_dock = true;
+        custom.allow_monitor_switch_min_toolbar = true;
+        custom.collapse_toolbar = true;
+        custom.remote_menubar_pinned = true;
+        custom.remote_menubar_edge = ToolbarEdge::Left;
+        custom.remote_menubar_fraction_milli = 275;
+        custom.save(&path).unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("\"remote_menubar_edge\": \"left\""));
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded, custom);
+        let _ = fs::remove_file(&path);
+
+        for edge in ToolbarEdge::ALL {
+            let json = serde_json::to_string(&edge).unwrap();
+            let back: ToolbarEdge = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, edge);
+            assert_eq!(back.as_str(), json.trim_matches('"'));
+        }
+        assert!(ToolbarEdge::Top.is_horizontal());
+        assert!(ToolbarEdge::Bottom.is_horizontal());
+        assert!(!ToolbarEdge::Left.is_horizontal());
+        assert!(!ToolbarEdge::Right.is_horizontal());
     }
 
     #[test]

@@ -24,7 +24,7 @@ use restdesk_protocol::{
     merged_display_info,
 };
 
-use crate::config::{PortForwardRule, TerminalClipboardWritePermission};
+use crate::config::{PortForwardRule, TerminalClipboardWritePermission, ToolbarEdge};
 use crate::infra::file_dialog;
 use crate::infra::keymap_egui::{map_key, map_pointer_button};
 use crate::infra::logger;
@@ -43,12 +43,14 @@ mod individual;
 mod port_forward;
 mod shortcuts;
 mod terminal;
+mod toolbar;
 mod view;
 
 /// 会话界面的操作结果（返回给主应用处理）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionAction {
     /// 无操作
+    #[default]
     None,
     /// 用户主动断开
     Disconnect,
@@ -60,6 +62,12 @@ pub enum SessionAction {
     HardwareCodec(bool),
     /// 会话内切换了 4:4:4 真彩色（立即生效，并由主应用同步到设置配置）
     I444(bool),
+    /// 手动折叠/展开远程工具栏（由主应用持久化为默认折叠偏好）
+    CollapseToolbar(bool),
+    /// 拖动结束后的工具栏停靠边缘与沿边位置（千分比，由主应用持久化）
+    ToolbarDock(ToolbarEdge, u16),
+    /// 切换工具栏固定状态（固定后不自动折叠，由主应用持久化）
+    ToolbarPinned(bool),
     /// 终端 OSC 52 剪贴板写入授权选择（true=允许，false=拒绝；由主应用持久化到设置）
     TerminalClipboardWrite(bool),
 }
@@ -914,6 +922,36 @@ pub struct SessionView {
     displays_as_individual_windows: bool,
     /// 主工具栏是否显示显示器循环切换按钮（参照 RustDesk `allow-monitor-switch-main-toolbar`）
     allow_monitor_switch_main_toolbar: bool,
+    /// 是否允许工具栏停靠到任意边缘（参照 RustDesk `allow-multi-edge-toolbar-dock`）
+    allow_multi_edge_toolbar_dock: bool,
+    /// 折叠后的最小化工具栏是否显示显示器切换按钮（参照 RustDesk `allow-monitor-switch-min-toolbar`）
+    allow_monitor_switch_min_toolbar: bool,
+    /// 当前工具栏是否折叠（仅保留拖动与展开把手）
+    collapse_toolbar: bool,
+    /// 整个工具栏是否隐藏（可通过标签页右键菜单或快捷键恢复）
+    toolbar_visible: bool,
+    /// 工具栏是否固定（固定后指针在画面内不自动折叠）
+    toolbar_pinned: bool,
+    /// 当前停靠边缘（参照 RustDesk `remote-menubar-edge`）
+    toolbar_edge: ToolbarEdge,
+    /// 当前沿停靠边缘的位置比例 0..=1（参照 RustDesk `remote-menubar-frac`）
+    toolbar_fraction: f32,
+    /// 是否正在拖动工具栏把手
+    toolbar_dragging: bool,
+    /// 拖动开始时指针相对工具栏长轴的抓取偏移（像素）
+    toolbar_drag_grab: Option<f32>,
+    /// 上一帧浮动工具栏实际矩形（用于拖动抓取偏移与画布输入屏蔽）
+    toolbar_rect: Option<Rect>,
+    /// 上一帧工具栏尺寸（用于左/右停靠时按比例定位）
+    toolbar_last_size: egui::Vec2,
+    /// 指针停留在远程画面上满 5 秒后自动折叠工具栏的截止时间（未固定时）
+    toolbar_auto_hide_deadline: Option<Instant>,
+    /// 定制版本 `hard_config.toml` 中的 `hide-toolbar-*` 隐藏项
+    hide_toolbar: crate::hard_config::HideToolbarOptions,
+    /// 当前远程画面图像区域（用于判断指针是否停留在画面上）
+    remote_image_rect: Option<Rect>,
+    /// 会话内快捷键触发、需要交给主应用持久化的动作（例如固定工具栏）
+    pending_persist_action: Option<SessionAction>,
     /// 已打开的独立显示器窗口（显示器序号）
     detached_displays: Vec<u32>,
     /// 处于全屏状态的独立显示器窗口
@@ -1198,6 +1236,21 @@ impl SessionView {
             main_display: current_display,
             displays_as_individual_windows,
             allow_monitor_switch_main_toolbar,
+            allow_multi_edge_toolbar_dock: false,
+            allow_monitor_switch_min_toolbar: false,
+            collapse_toolbar: false,
+            toolbar_visible: true,
+            toolbar_pinned: false,
+            toolbar_edge: ToolbarEdge::Top,
+            toolbar_fraction: 0.5,
+            toolbar_dragging: false,
+            toolbar_drag_grab: None,
+            toolbar_rect: None,
+            toolbar_last_size: egui::Vec2::new(360.0, 40.0),
+            toolbar_auto_hide_deadline: None,
+            hide_toolbar: crate::hard_config::hide_toolbar_options(),
+            remote_image_rect: None,
+            pending_persist_action: None,
             detached_displays: Vec::new(),
             detached_fullscreen: HashSet::new(),
             egui_ctx: ctx.clone(),
@@ -1292,6 +1345,69 @@ impl SessionView {
     /// 同步主工具栏显示器切换按钮选项（设置页保存后调用）。
     pub fn set_allow_monitor_switch_main_toolbar(&mut self, enabled: bool) {
         self.allow_monitor_switch_main_toolbar = enabled;
+    }
+
+    /// 同步是否允许工具栏停靠到任意边缘；关闭时参照 RustDesk 重置回顶部边缘。
+    pub fn set_allow_multi_edge_toolbar_dock(&mut self, enabled: bool) {
+        self.allow_multi_edge_toolbar_dock = enabled;
+        if !enabled {
+            self.toolbar_edge = ToolbarEdge::Top;
+        }
+    }
+
+    /// 同步最小化工具栏显示器切换按钮选项。
+    pub fn set_allow_monitor_switch_min_toolbar(&mut self, enabled: bool) {
+        self.allow_monitor_switch_min_toolbar = enabled;
+    }
+
+    /// 应用配置中的默认工具栏状态（折叠、固定、停靠边缘与位置）。
+    pub fn apply_toolbar_config(
+        &mut self,
+        collapse: bool,
+        pinned: bool,
+        edge: ToolbarEdge,
+        fraction_milli: u16,
+        multi_edge_enabled: bool,
+    ) {
+        self.collapse_toolbar = collapse;
+        self.toolbar_pinned = pinned;
+        self.allow_multi_edge_toolbar_dock = multi_edge_enabled;
+        self.toolbar_edge = if multi_edge_enabled {
+            edge
+        } else {
+            ToolbarEdge::Top
+        };
+        self.toolbar_fraction = toolbar::fraction_from_milli(fraction_milli);
+    }
+
+    /// 整个工具栏当前是否可见。
+    pub fn toolbar_visible(&self) -> bool {
+        self.toolbar_visible
+    }
+
+    /// 切换整个工具栏显隐（标签页右键菜单/快捷键触发），返回切换后的可见状态。
+    pub fn toggle_toolbar_visible(&mut self) -> bool {
+        self.toolbar_visible = !self.toolbar_visible;
+        if !self.toolbar_visible {
+            self.toolbar_auto_hide_deadline = None;
+        }
+        self.toolbar_visible
+    }
+
+    /// 手动折叠/展开工具栏，返回需由主应用持久化的折叠状态。
+    pub(super) fn set_collapsed(&mut self, collapsed: bool) -> SessionAction {
+        self.collapse_toolbar = collapsed;
+        self.toolbar_auto_hide_deadline = None;
+        SessionAction::CollapseToolbar(collapsed)
+    }
+
+    /// 切换工具栏固定状态，返回需持久化的状态。
+    pub(super) fn toggle_toolbar_pinned(&mut self) -> SessionAction {
+        self.toolbar_pinned = !self.toolbar_pinned;
+        if self.toolbar_pinned {
+            self.toolbar_auto_hide_deadline = None;
+        }
+        SessionAction::ToolbarPinned(self.toolbar_pinned)
     }
 
     /// 在工具条上显示一条短暂提示（4 秒后自动消失）。
