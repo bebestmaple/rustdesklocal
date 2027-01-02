@@ -16,7 +16,7 @@ use restdesk_transport::discovery::{
     self, DeviceBook, DiscoveryConfig, DiscoveryHandle, start_discovery,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, TerminalClipboardWritePermission};
 use crate::hard_config::ConnectionMode;
 use crate::infra::secret::SecretScope;
 use crate::infra::service::{self, ChatEntryView, HostSnapshot, ServiceHostClient, ServiceState};
@@ -295,6 +295,8 @@ pub struct RustDeskLocalApp {
     settings_confirm_closing_tabs: bool,
     /// 设置页：会话间同步剪贴板（对应 RustDesk `allow-sync-clipboard-between-sessions`）
     settings_sync_clipboard_between_sessions: bool,
+    /// 设置页：允许终端应用通过 OSC 52 复制到剪贴板（对应 RustDesk `allow-terminal-clipboard-write`）
+    settings_terminal_clipboard_write: bool,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -455,6 +457,10 @@ impl RustDeskLocalApp {
             settings_only_allow_conn_window_open: cfg.only_allow_conn_window_open,
             settings_confirm_closing_tabs: cfg.confirm_closing_tabs,
             settings_sync_clipboard_between_sessions: cfg.sync_clipboard_between_sessions,
+            settings_terminal_clipboard_write: matches!(
+                cfg.terminal_clipboard_write,
+                TerminalClipboardWritePermission::Allowed
+            ),
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),
@@ -652,6 +658,21 @@ impl eframe::App for RustDeskLocalApp {
                     self.settings_hardware_codec = enabled;
                     if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                         log::warn!("保存硬件编解码开关失败: {e}");
+                    }
+                }
+                SessionAction::TerminalClipboardWrite(enabled) => {
+                    let policy = if enabled {
+                        TerminalClipboardWritePermission::Allowed
+                    } else {
+                        TerminalClipboardWritePermission::Denied
+                    };
+                    self.cfg.terminal_clipboard_write = policy;
+                    self.settings_terminal_clipboard_write = enabled;
+                    for tab in &mut self.sessions {
+                        tab.view.set_terminal_clipboard_write_policy(policy);
+                    }
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存终端剪贴板写入授权失败: {e}");
                     }
                 }
             }

@@ -1,6 +1,47 @@
 use super::*;
+use base64::Engine as _;
 use restdesk_protocol::TerminalOpened;
 use std::num::NonZeroU16;
+
+/// vt100 回调：捕获终端应用通过 OSC 52 发起的剪贴板写入请求。
+#[derive(Default)]
+pub(super) struct TerminalCallbacks {
+    /// 已解码的剪贴板文本（按到达顺序）
+    clipboard_writes: Vec<String>,
+}
+
+impl vt100::Callbacks for TerminalCallbacks {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            return;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return;
+        };
+        if !text.is_empty() {
+            self.clipboard_writes.push(text);
+        }
+    }
+}
+
+/// 按本地授权状态处理终端 OSC 52 请求：返回（需要写入本机剪贴板的文本，待用户确认的请求）。
+///
+/// 参照 RustDesk `allow-terminal-clipboard-write` 三态行为：允许时直接写入（多次请求取最后一次），
+/// 拒绝时丢弃，未配置时保留首个请求等待用户在横幅中选择启用/拒绝，期间后续请求丢弃。
+pub(super) fn route_terminal_clipboard_requests(
+    policy: TerminalClipboardWritePermission,
+    pending: Vec<String>,
+    notice: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match policy {
+        TerminalClipboardWritePermission::Allowed => (pending.into_iter().last(), None),
+        TerminalClipboardWritePermission::Denied => (None, None),
+        TerminalClipboardWritePermission::Unconfigured => {
+            let notice = notice.or_else(|| pending.into_iter().next());
+            (None, notice)
+        }
+    }
+}
 
 /// vt100 0.18 的尺寸参数要求非零，统一做下限保护。
 fn nz(v: u16) -> NonZeroU16 {
@@ -16,7 +57,11 @@ pub(super) struct TerminalTab {
     /// 是否正在等待服务端打开响应
     pub opening: bool,
     /// 本地 vt100 屏幕缓存
-    pub parser: vt100::Parser,
+    pub parser: vt100::Parser<TerminalCallbacks>,
+    /// 已解析、等待界面处理的终端 OSC 52 剪贴板写入请求
+    pub pending_clipboard_writes: Vec<String>,
+    /// 待用户确认的剪贴板写入请求（未配置授权时显示横幅）
+    pub clipboard_request: Option<String>,
     /// 当前屏幕尺寸（行、列）
     pub rows: u16,
     pub cols: u16,
@@ -38,7 +83,14 @@ impl TerminalTab {
             id,
             requested_id,
             opening: true,
-            parser: vt100::Parser::new(nz(rows), nz(cols), 0),
+            parser: vt100::Parser::new_with_callbacks(
+                nz(rows),
+                nz(cols),
+                0,
+                TerminalCallbacks::default(),
+            ),
+            pending_clipboard_writes: Vec::new(),
+            clipboard_request: None,
             rows,
             cols,
             status,
@@ -54,6 +106,8 @@ impl TerminalTab {
 
     pub fn feed(&mut self, data: &[u8]) {
         self.parser.process(data);
+        self.pending_clipboard_writes
+            .append(&mut self.parser.callbacks_mut().clipboard_writes);
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -130,6 +184,14 @@ impl TerminalUi {
     pub fn set_active(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
+        }
+    }
+
+    /// 清理所有终端标签中尚未处理的 OSC 52 请求（设置页切换授权策略后调用）。
+    pub fn clear_clipboard_requests(&mut self) {
+        for tab in &mut self.tabs {
+            tab.pending_clipboard_writes.clear();
+            tab.clipboard_request = None;
         }
     }
 
@@ -613,6 +675,53 @@ impl SessionView {
                     return;
                 }
 
+                // 终端应用通过 OSC 52 请求复制到剪贴板：按本地授权状态直接写入、丢弃或弹出授权横幅
+                let pending = std::mem::take(&mut tab.pending_clipboard_writes);
+                let existing = tab.clipboard_request.take();
+                let (clipboard_write, clipboard_notice) = route_terminal_clipboard_requests(
+                    self.terminal_clipboard_write,
+                    pending,
+                    existing,
+                );
+                if let Some(text) = clipboard_write {
+                    ui.ctx().copy_text(text);
+                }
+                tab.clipboard_request = clipboard_notice;
+                if let Some(request_text) = tab.clipboard_request.clone() {
+                    let mut decision: Option<bool> = None;
+                    Frame::NONE
+                        .fill(Color32::from_rgb(0x3a, 0x31, 0x16))
+                        .stroke(egui::Stroke::new(1.0, colors::WARN))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "终端中的一个应用希望将文本复制到此设备的剪贴板。如果授权，此权限将适用于所有连接中的终端应用，直到您在设置中关闭为止。手动复制和粘贴不受影响。",
+                                    )
+                                    .small(),
+                                );
+                                if ui.button("拒绝").clicked() {
+                                    decision = Some(false);
+                                }
+                                if ui.button("启用").clicked() {
+                                    ui.ctx().copy_text(request_text.clone());
+                                    decision = Some(true);
+                                }
+                            });
+                        });
+                    if let Some(enabled) = decision {
+                        tab.clipboard_request = None;
+                        self.terminal_clipboard_write = if enabled {
+                            TerminalClipboardWritePermission::Allowed
+                        } else {
+                            TerminalClipboardWritePermission::Denied
+                        };
+                        action = SessionAction::TerminalClipboardWrite(enabled);
+                    }
+                    ui.add_space(4.0);
+                }
+
                 let font_size = 14.0;
                 let font_id = egui::FontId::monospace(font_size);
                 let col_w = ui
@@ -975,6 +1084,54 @@ mod tests {
         assert_eq!(terminal_service_to_persist(true, "ts_123"), Some("ts_123"));
         assert_eq!(terminal_service_to_persist(false, "ts_123"), None);
         assert_eq!(terminal_service_to_persist(true, ""), None);
+    }
+
+    #[test]
+    fn 终端osc52回调解析并路由剪贴板写入请求() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        ui.on_opened(&opened(1, Vec::new()));
+        let tab = ui.active_tab_mut().unwrap();
+        tab.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        tab.feed(b"\x1b]52;c;5L2g5aW9\x07");
+        assert_eq!(
+            tab.pending_clipboard_writes,
+            vec!["hello".to_string(), "你好".to_string()]
+        );
+        // 非 UTF-8 与空内容请求被忽略
+        tab.feed(b"\x1b]52;c;//8=\x07");
+        tab.feed(b"\x1b]52;c;\x07");
+        assert_eq!(tab.pending_clipboard_writes.len(), 2);
+        // 允许：直接写入最后一次请求
+        let (write, notice) = route_terminal_clipboard_requests(
+            TerminalClipboardWritePermission::Allowed,
+            tab.pending_clipboard_writes.clone(),
+            None,
+        );
+        assert_eq!(write.as_deref(), Some("你好"));
+        assert!(notice.is_none());
+        // 拒绝：全部丢弃
+        let (write, notice) = route_terminal_clipboard_requests(
+            TerminalClipboardWritePermission::Denied,
+            vec!["secret".to_string()],
+            None,
+        );
+        assert!(write.is_none() && notice.is_none());
+        // 未配置：保留首个请求等待授权，横幅显示期间后续请求丢弃
+        let (write, notice) = route_terminal_clipboard_requests(
+            TerminalClipboardWritePermission::Unconfigured,
+            vec!["first".to_string(), "second".to_string()],
+            None,
+        );
+        assert!(write.is_none());
+        assert_eq!(notice.as_deref(), Some("first"));
+        let (write, notice) = route_terminal_clipboard_requests(
+            TerminalClipboardWritePermission::Unconfigured,
+            vec!["second".to_string()],
+            notice,
+        );
+        assert!(write.is_none());
+        assert_eq!(notice.as_deref(), Some("first"));
     }
 
     #[test]

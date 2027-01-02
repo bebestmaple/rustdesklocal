@@ -170,6 +170,7 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "only_allow_conn_window_open": cfg.only_allow_conn_window_open,
         "confirm_closing_tabs": cfg.confirm_closing_tabs,
         "sync_clipboard_between_sessions": cfg.sync_clipboard_between_sessions,
+        "terminal_clipboard_write": cfg.terminal_clipboard_write.as_str(),
         "fixed_password_configured": !cfg.fixed_password.is_empty(),
         "two_factor_enabled": !cfg.totp_secret.is_empty(),
         "unlock_pin_configured": !cfg.unlock_pin.is_empty(),

@@ -24,7 +24,7 @@ use restdesk_protocol::{
     merged_display_info,
 };
 
-use crate::config::PortForwardRule;
+use crate::config::{PortForwardRule, TerminalClipboardWritePermission};
 use crate::infra::file_dialog;
 use crate::infra::keymap_egui::{map_key, map_pointer_button};
 use crate::infra::logger;
@@ -58,6 +58,8 @@ pub enum SessionAction {
     VideoCodecPreference(VideoCodecPreference),
     /// 会话内调整了硬件编解码开关（立即生效，并由主应用同步到设置配置）
     HardwareCodec(bool),
+    /// 终端 OSC 52 剪贴板写入授权选择（true=允许，false=拒绝；由主应用持久化到设置）
+    TerminalClipboardWrite(bool),
 }
 
 /// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
@@ -1019,6 +1021,8 @@ pub struct SessionView {
     terminal_persistent: bool,
     /// 远程终端多个标签页与当前活动终端状态
     terminal_ui: terminal::TerminalUi,
+    /// 终端应用通过 OSC 52 写入剪贴板的本地授权状态（参照 RustDesk `allow-terminal-clipboard-write`）
+    terminal_clipboard_write: TerminalClipboardWritePermission,
     /// 本会话录像保存目录（来自设置页 `video-save-directory` 配置，空值回退默认目录）
     recording_dir: PathBuf,
 }
@@ -1033,6 +1037,7 @@ impl SessionView {
         recording_dir: PathBuf,
         displays_as_individual_windows: bool,
         shortcuts: ShortcutConfig,
+        terminal_clipboard_write: TerminalClipboardWritePermission,
         initial_port_forward_rules: Vec<PortForwardRule>,
         port_forward_auth: Option<PortForwardAuthTemplate>,
         instance_id: u64,
@@ -1239,6 +1244,7 @@ impl SessionView {
             rdp_password: String::new(),
             terminal_persistent,
             terminal_ui: terminal::TerminalUi::new(),
+            terminal_clipboard_write,
             recording_dir,
         };
         if file_transfer {
@@ -1255,6 +1261,18 @@ impl SessionView {
             }
         }
         view
+    }
+
+    /// 同步终端 OSC 52 剪贴板写入授权策略（设置页保存或会话内授权后调用）。
+    pub fn set_terminal_clipboard_write_policy(
+        &mut self,
+        policy: TerminalClipboardWritePermission,
+    ) {
+        if self.terminal_clipboard_write == policy {
+            return;
+        }
+        self.terminal_clipboard_write = policy;
+        self.terminal_ui.clear_clipboard_requests();
     }
 
     /// 在工具条上显示一条短暂提示（4 秒后自动消失）。

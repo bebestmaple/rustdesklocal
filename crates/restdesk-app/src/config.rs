@@ -131,6 +131,30 @@ fn default_auto_disconnect_timeout() -> u64 {
     10
 }
 
+/// 终端应用通过 OSC 52 写入剪贴板的本地授权状态（参照 RustDesk 三态本地选项
+/// `allow-terminal-clipboard-write`：未配置时首次请求弹出授权横幅，选择后持久化为允许/拒绝）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalClipboardWritePermission {
+    /// 尚未选择（首次收到 OSC 52 请求时提示启用/拒绝）
+    #[default]
+    Unconfigured,
+    /// 允许终端应用直接写入剪贴板
+    Allowed,
+    /// 拒绝终端应用写入剪贴板
+    Denied,
+}
+
+impl TerminalClipboardWritePermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+        }
+    }
+}
+
 /// 运行时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -207,6 +231,9 @@ pub struct AppConfig {
     /// 关闭多个远程标签前确认（参照 RustDesk 的 `enable-confirm-closing-tabs`，默认开启）
     #[serde(default = "default_true")]
     pub confirm_closing_tabs: bool,
+    /// 终端应用通过 OSC 52 写入剪贴板的本地授权（参照 RustDesk `allow-terminal-clipboard-write`）
+    #[serde(default)]
+    pub terminal_clipboard_write: TerminalClipboardWritePermission,
     /// 会话间同步剪贴板（参照 RustDesk 的 `allow-sync-clipboard-between-sessions`：
     /// 在一个远程会话中复制的文本或图片也发送到其他已连接会话的剪贴板，默认关闭）
     #[serde(default)]
@@ -333,6 +360,7 @@ impl Default for AppConfig {
             auto_disconnect_timeout_minutes: 10,
             only_allow_conn_window_open: false,
             confirm_closing_tabs: true,
+            terminal_clipboard_write: TerminalClipboardWritePermission::Unconfigured,
             sync_clipboard_between_sessions: false,
             share_rdp: true,
             recording_dir: String::new(),
@@ -1350,6 +1378,10 @@ mod tests {
         assert_eq!(cfg.auto_disconnect_timeout_minutes, 10);
         assert!(!cfg.only_allow_conn_window_open);
         assert!(cfg.confirm_closing_tabs);
+        assert_eq!(
+            cfg.terminal_clipboard_write,
+            TerminalClipboardWritePermission::Unconfigured
+        );
         assert!(!cfg.sync_clipboard_between_sessions);
         assert!(cfg.recording_dir.is_empty());
         assert!(cfg.service_recording_dir.is_empty());

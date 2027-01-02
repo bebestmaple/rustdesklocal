@@ -665,6 +665,11 @@ impl RustDeskLocalApp {
         new_cfg.only_allow_conn_window_open = self.settings_only_allow_conn_window_open;
         new_cfg.confirm_closing_tabs = self.settings_confirm_closing_tabs;
         new_cfg.sync_clipboard_between_sessions = self.settings_sync_clipboard_between_sessions;
+        new_cfg.terminal_clipboard_write = if self.settings_terminal_clipboard_write {
+            crate::config::TerminalClipboardWritePermission::Allowed
+        } else {
+            crate::config::TerminalClipboardWritePermission::Denied
+        };
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
@@ -701,6 +706,11 @@ impl RustDeskLocalApp {
         if let Err(e) = new_cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
             self.settings_message = Some((format!("保存配置失败: {e}"), true));
             return;
+        }
+        // 终端剪贴板写入授权立即同步到所有已打开会话（对应 RustDesk 每次请求读取本地选项）
+        for tab in &mut self.sessions {
+            tab.view
+                .set_terminal_clipboard_write_policy(new_cfg.terminal_clipboard_write);
         }
 
         // 服务模式：把配置提交给 worker 重新加载，由 worker 热应用或重建监听

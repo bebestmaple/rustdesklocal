@@ -209,6 +209,16 @@ impl RustDeskLocalApp {
                                     "在一个远程会话中复制的文本或图片也会发送到其他已连接会话的剪贴板。",
                                 );
                             });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_terminal_clipboard_write,
+                                    "允许终端应用复制到剪贴板",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "终端中的应用通过 OSC 52 请求复制文本时写入本机剪贴板；未配置时首次请求会弹出启用/拒绝提示。",
+                                );
+                            });
                         });
                         ui.end_row();
                     });
