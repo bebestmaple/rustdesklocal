@@ -26,18 +26,53 @@ pub(super) fn windows_reconnect_action(
 }
 
 impl RustDeskLocalApp {
-    /// 把当前配置中的远程工具栏默认状态应用到新建立会话视图。
-    fn configure_session_toolbar(&self, view: &mut SessionView) {
+    /// 某个会话在按对端持久化工具栏状态时使用的键：优先设备码，空时回退主机名。
+    pub(super) fn session_toolbar_peer_key(view: &SessionView) -> String {
+        let device_id = view.device_id().trim();
+        if !device_id.is_empty() {
+            return device_id.to_string();
+        }
+        view.host_name().trim().to_string()
+    }
+
+    /// 把全局默认与对该端已保存的工具栏状态应用到会话视图。
+    pub(super) fn configure_session_toolbar(&self, view: &mut SessionView) {
         view.set_allow_monitor_switch_main_toolbar(self.cfg.allow_monitor_switch_main_toolbar);
         view.set_allow_multi_edge_toolbar_dock(self.cfg.allow_multi_edge_toolbar_dock);
         view.set_allow_monitor_switch_min_toolbar(self.cfg.allow_monitor_switch_min_toolbar);
+        let peer_key = Self::session_toolbar_peer_key(view);
+        let state = self.cfg.peer_toolbar_state(&peer_key);
+        // 参照 RustDesk：折叠/隐藏/停靠边缘与位置按对端保存在 PeerConfig.options；
+        // 未保存过的折叠状态回退到全局默认折叠选项，边缘关闭多边停靠时固定顶部。
         view.apply_toolbar_config(
-            self.cfg.collapse_toolbar,
+            state.collapse_toolbar.unwrap_or(self.cfg.collapse_toolbar),
             self.cfg.remote_menubar_pinned,
-            self.cfg.remote_menubar_edge,
-            self.cfg.remote_menubar_fraction_milli,
+            state.edge.unwrap_or(ToolbarEdge::Top),
+            state.fraction_milli.unwrap_or(500),
             self.cfg.allow_multi_edge_toolbar_dock,
+            !state.hide_toolbar.unwrap_or(false),
         );
+    }
+
+    /// 更新并保存指定会话对应对端的工具栏状态。
+    pub(super) fn update_peer_toolbar_state(
+        &mut self,
+        session_id: u64,
+        update: impl FnOnce(&mut PeerToolbarState),
+    ) {
+        let Some(tab) = self.sessions.iter().find(|t| t.id == session_id) else {
+            return;
+        };
+        let peer_key = Self::session_toolbar_peer_key(&tab.view);
+        if peer_key.is_empty() {
+            return;
+        }
+        let mut state = self.cfg.peer_toolbar_state(&peer_key);
+        update(&mut state);
+        self.cfg.set_peer_toolbar_state(&peer_key, state);
+        if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+            log::warn!("保存工具栏对端状态失败: {e}");
+        }
     }
 
     /// 选择非当前 Windows 会话后等待旧会话断开，再按原连接参数自动重连并选择目标会话。

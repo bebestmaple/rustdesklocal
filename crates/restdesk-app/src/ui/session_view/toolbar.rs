@@ -65,6 +65,18 @@ pub fn nearest_toolbar_edge(
     winner
 }
 
+/// 按停靠边缘方向计算预览尺寸：水平边缘用长边作宽、短边作高，垂直边缘反之
+/// （对齐 RustDesk `_toolbarSizeForEdge`）。
+pub fn toolbar_size_for_edge(edge: ToolbarEdge, measured: egui::Vec2) -> egui::Vec2 {
+    let long = measured.x.max(measured.y).max(1.0);
+    let short = measured.x.min(measured.y).max(1.0);
+    if edge.is_horizontal() {
+        egui::vec2(long, short)
+    } else {
+        egui::vec2(short, long)
+    }
+}
+
 /// 计算保持抓取偏移的沿边拖动比例（RustDesk `_fractionForAlignedDrag`）。
 pub fn aligned_drag_fraction(
     cursor_along_edge: f32,
@@ -169,6 +181,37 @@ mod tests {
         assert_eq!(
             nearest_toolbar_edge(Pos2::new(930.0, 400.0), screen, ToolbarEdge::Right, true),
             ToolbarEdge::Right
+        );
+    }
+
+    #[test]
+    fn 预览尺寸按目标边缘交换长短轴() {
+        let measured = egui::vec2(360.0, 40.0);
+        assert_eq!(
+            toolbar_size_for_edge(ToolbarEdge::Top, measured),
+            egui::vec2(360.0, 40.0)
+        );
+        assert_eq!(
+            toolbar_size_for_edge(ToolbarEdge::Bottom, measured),
+            egui::vec2(360.0, 40.0)
+        );
+        assert_eq!(
+            toolbar_size_for_edge(ToolbarEdge::Left, measured),
+            egui::vec2(40.0, 360.0)
+        );
+        assert_eq!(
+            toolbar_size_for_edge(ToolbarEdge::Right, measured),
+            egui::vec2(40.0, 360.0)
+        );
+        // 已处于垂直方向时拖回水平边缘，长边仍作宽度
+        let vertical = egui::vec2(42.0, 320.0);
+        assert_eq!(
+            toolbar_size_for_edge(ToolbarEdge::Top, vertical),
+            egui::vec2(320.0, 42.0)
+        );
+        assert_eq!(
+            toolbar_size_for_edge(ToolbarEdge::Left, vertical),
+            egui::vec2(42.0, 320.0)
         );
     }
 

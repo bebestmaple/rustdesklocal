@@ -115,26 +115,30 @@ impl SessionView {
         };
         self.toolbar_dragging = true;
         self.toolbar_drag_grab = Some(grab.clamp(0.0, extent));
+        // 参照 RustDesk：拖动开始即以当前停靠边缘与比例作为初始预览。
+        self.toolbar_preview_edge = Some(edge);
+        self.toolbar_preview_fraction = Some(self.toolbar_fraction);
     }
 
-    /// 拖动中更新停靠边缘（开启多边缘时的最近边吸附含 50 像素迟滞）与沿边比例。
+    /// 拖动中更新预览停靠边缘（开启多边缘时的最近边吸附含 50 像素迟滞）与沿边比例。
     fn update_toolbar_drag(&mut self, pointer: Pos2, screen: Rect) {
         if !self.toolbar_dragging {
             return;
         }
+        let previewed = self.toolbar_preview_edge.unwrap_or(self.toolbar_edge);
         let edge = toolbar::nearest_toolbar_edge(
             pointer,
             screen,
-            self.toolbar_edge,
+            previewed,
             self.allow_multi_edge_toolbar_dock,
         );
-        self.toolbar_edge = edge;
+        self.toolbar_preview_edge = Some(edge);
+        let preview_size = toolbar::toolbar_size_for_edge(edge, self.toolbar_last_size);
         let horizontal = edge.is_horizontal();
-        let width = Self::toolbar_panel_width(screen.width(), horizontal);
         let extent = if horizontal {
-            width
+            preview_size.x
         } else {
-            self.toolbar_last_size.y.max(80.0)
+            preview_size.y
         };
         let grab = self
             .toolbar_drag_grab
@@ -145,16 +149,22 @@ impl SessionView {
         } else {
             toolbar::aligned_drag_fraction(pointer.y, grab, screen.height(), extent)
         };
-        self.toolbar_fraction = fraction;
+        self.toolbar_preview_fraction = Some(fraction);
     }
 
-    /// 结束拖动，返回需由主应用持久化的停靠边缘与比例。
+    /// 结束拖动，提交预览状态并返回需由主应用按对端持久化的停靠边缘与比例。
     fn finish_toolbar_drag(&mut self) -> Option<SessionAction> {
         if !self.toolbar_dragging {
             return None;
         }
         self.toolbar_dragging = false;
+        let preview_edge = self.toolbar_preview_edge.take();
+        let preview_fraction = self.toolbar_preview_fraction.take();
         self.toolbar_drag_grab = None;
+        if let (Some(edge), Some(fraction)) = (preview_edge, preview_fraction) {
+            self.toolbar_edge = edge;
+            self.toolbar_fraction = fraction;
+        }
         let edge = if self.allow_multi_edge_toolbar_dock {
             self.toolbar_edge
         } else {
@@ -164,6 +174,45 @@ impl SessionView {
             edge,
             toolbar::fraction_to_milli(self.toolbar_fraction),
         ))
+    }
+
+    /// 拖动期间工具栏预览矩形：按目标边缘方向交换长短轴，复用实际工具栏的定位与对齐方式。
+    fn toolbar_drag_preview_rect(&self, screen: Rect) -> Option<Rect> {
+        if !self.toolbar_dragging {
+            return None;
+        }
+        let edge = self.toolbar_preview_edge?;
+        let fraction = self.toolbar_preview_fraction?;
+        let size = toolbar::toolbar_size_for_edge(edge, self.toolbar_last_size);
+        let pos = Self::toolbar_area_position(screen, edge, fraction, size.x, size.y);
+        let min = match edge {
+            ToolbarEdge::Bottom => Pos2::new(pos.x, pos.y - size.y),
+            ToolbarEdge::Right => Pos2::new(pos.x - size.x, pos.y),
+            ToolbarEdge::Top | ToolbarEdge::Left => pos,
+        };
+        Some(Rect::from_min_size(min, size))
+    }
+
+    /// 绘制拖动预览幽灵：主色 0.10 半透明填充、0.55 边框、1.5 像素、圆角 6
+    /// （对齐 RustDesk `_buildDragPreview`）。
+    fn paint_toolbar_drag_preview(&self, ctx: &egui::Context, screen: Rect) {
+        let Some(rect) = self.toolbar_drag_preview_rect(screen) else {
+            return;
+        };
+        let primary = colors::PRIMARY;
+        let fill = Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), 26);
+        let border = Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), 140);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique(("restdesk-toolbar-drag-preview", self.instance_id)),
+        ));
+        painter.rect_filled(rect, 6.0, fill);
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.5, border),
+            egui::StrokeKind::Inside,
+        );
     }
 
     /// 折叠状态下只显示把手（拖动、可选显示器切换、全屏与展开），对齐 RustDesk `_DraggableShowHide`。
@@ -276,7 +325,7 @@ impl SessionView {
         });
         self.toolbar_rect = Some(area.response.rect);
         let size = area.response.rect.size();
-        if (size - self.toolbar_last_size).length_sq() > 0.25 {
+        if !self.toolbar_dragging && (size - self.toolbar_last_size).length_sq() > 0.25 {
             self.toolbar_last_size = size;
             ctx.request_repaint();
         }
@@ -385,6 +434,7 @@ impl SessionView {
 
         // ---------- 浮动远程工具条（参照 RustDesk：可停靠四边、折叠把手与自动隐藏） ----------
         self.update_toolbar_auto_hide(ui.ctx());
+        self.paint_toolbar_drag_preview(ui.ctx(), ui.ctx().content_rect());
         if self.toolbar_visible && self.collapse_toolbar {
             let act = self.show_collapsed_toolbar(ui.ctx(), ui.ctx().content_rect());
             if act != SessionAction::None {
@@ -1124,7 +1174,7 @@ impl SessionView {
             let rect = area.response.rect;
             self.toolbar_rect = Some(rect);
             let size = rect.size();
-            if (size - self.toolbar_last_size).length_sq() > 0.25 {
+            if !self.toolbar_dragging && (size - self.toolbar_last_size).length_sq() > 0.25 {
                 self.toolbar_last_size = size;
                 ctx.request_repaint();
             }
@@ -1654,6 +1704,7 @@ impl SessionView {
 
         // 摄像头会话复用同一浮动远程工具栏行为（停靠、折叠把手、自动隐藏与隐藏状态）
         self.update_toolbar_auto_hide(ui.ctx());
+        self.paint_toolbar_drag_preview(ui.ctx(), ui.ctx().content_rect());
         if self.toolbar_visible && self.collapse_toolbar {
             let act = self.show_collapsed_toolbar(ui.ctx(), ui.ctx().content_rect());
             if act != SessionAction::None {
@@ -1885,7 +1936,7 @@ impl SessionView {
             let rect = area.response.rect;
             self.toolbar_rect = Some(rect);
             let size = rect.size();
-            if (size - self.toolbar_last_size).length_sq() > 0.25 {
+            if !self.toolbar_dragging && (size - self.toolbar_last_size).length_sq() > 0.25 {
                 self.toolbar_last_size = size;
                 ctx.request_repaint();
             }

@@ -684,9 +684,6 @@ impl RustDeskLocalApp {
         new_cfg.allow_monitor_switch_min_toolbar = self.settings_allow_monitor_switch_main_toolbar
             && self.settings_allow_monitor_switch_min_toolbar;
         new_cfg.collapse_toolbar = self.settings_collapse_toolbar;
-        if !new_cfg.allow_multi_edge_toolbar_dock {
-            new_cfg.remote_menubar_edge = crate::config::ToolbarEdge::Top;
-        }
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
@@ -734,13 +731,18 @@ impl RustDeskLocalApp {
                 .set_allow_multi_edge_toolbar_dock(new_cfg.allow_multi_edge_toolbar_dock);
             tab.view
                 .set_allow_monitor_switch_min_toolbar(new_cfg.allow_monitor_switch_min_toolbar);
-            tab.view.apply_toolbar_config(
-                new_cfg.collapse_toolbar,
-                new_cfg.remote_menubar_pinned,
-                new_cfg.remote_menubar_edge,
-                new_cfg.remote_menubar_fraction_milli,
-                new_cfg.allow_multi_edge_toolbar_dock,
-            );
+            // 默认折叠设置只作为新会话/未保存对端状态的缺省值，不覆盖已打开会话；
+            // 停靠边缘与沿边位置按对端保存在会话内，设置页保存也不会重置。
+        }
+        if !new_cfg.allow_multi_edge_toolbar_dock {
+            // 参照 RustDesk `_syncDockingOptions`：关闭多边停靠时把当前会话对端的
+            // 停靠边缘重置并写回顶部。
+            let ids: Vec<u64> = self.sessions.iter().map(|t| t.id).collect();
+            for id in ids {
+                self.update_peer_toolbar_state(id, |state| {
+                    state.edge = Some(crate::config::ToolbarEdge::Top);
+                });
+            }
         }
 
         // 服务模式：把配置提交给 worker 重新加载，由 worker 热应用或重建监听

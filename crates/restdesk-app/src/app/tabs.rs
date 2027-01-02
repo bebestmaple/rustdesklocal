@@ -337,11 +337,17 @@ impl RustDeskLocalApp {
                 self.open_connect_dialog("手动输入".to_string(), String::new());
             }
             Some(TabBarAction::ToggleToolbar(id)) => {
+                let mut toggled = None;
                 if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == id) {
                     if Some(id) != self.active_session {
                         self.active_session = Some(id);
                     }
-                    tab.view.toggle_toolbar_visible();
+                    toggled = Some(tab.view.toggle_toolbar_visible());
+                }
+                if let Some(visible) = toggled {
+                    self.update_peer_toolbar_state(id, |state| {
+                        state.hide_toolbar = if visible { None } else { Some(true) };
+                    });
                 }
                 ctx.request_repaint();
             }

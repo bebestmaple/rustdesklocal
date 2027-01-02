@@ -62,10 +62,12 @@ pub enum SessionAction {
     HardwareCodec(bool),
     /// 会话内切换了 4:4:4 真彩色（立即生效，并由主应用同步到设置配置）
     I444(bool),
-    /// 手动折叠/展开远程工具栏（由主应用持久化为默认折叠偏好）
+    /// 手动折叠/展开远程工具栏（由主应用按对端持久化）
     CollapseToolbar(bool),
-    /// 拖动结束后的工具栏停靠边缘与沿边位置（千分比，由主应用持久化）
+    /// 拖动结束后的工具栏停靠边缘与沿边位置（千分比，由主应用按对端持久化）
     ToolbarDock(ToolbarEdge, u16),
+    /// 切换整条工具栏显隐（由主应用按对端持久化）
+    ToolbarVisible(bool),
     /// 切换工具栏固定状态（固定后不自动折叠，由主应用持久化）
     ToolbarPinned(bool),
     /// 终端 OSC 52 剪贴板写入授权选择（true=允许，false=拒绝；由主应用持久化到设置）
@@ -938,6 +940,10 @@ pub struct SessionView {
     toolbar_fraction: f32,
     /// 是否正在拖动工具栏把手
     toolbar_dragging: bool,
+    /// 拖动期间预览的目标停靠边缘（参照 RustDesk `_previewEdge`）
+    toolbar_preview_edge: Option<ToolbarEdge>,
+    /// 拖动期间预览的沿边位置比例（参照 RustDesk `_previewFraction`）
+    toolbar_preview_fraction: Option<f32>,
     /// 拖动开始时指针相对工具栏长轴的抓取偏移（像素）
     toolbar_drag_grab: Option<f32>,
     /// 上一帧浮动工具栏实际矩形（用于拖动抓取偏移与画布输入屏蔽）
@@ -1246,6 +1252,8 @@ impl SessionView {
             toolbar_edge: ToolbarEdge::Top,
             toolbar_fraction: 0.5,
             toolbar_dragging: false,
+            toolbar_preview_edge: None,
+            toolbar_preview_fraction: None,
             toolbar_drag_grab: None,
             toolbar_rect: None,
             toolbar_last_size: egui::Vec2::new(360.0, 40.0),
@@ -1363,7 +1371,7 @@ impl SessionView {
         self.allow_monitor_switch_min_toolbar = enabled;
     }
 
-    /// 应用配置中的默认工具栏状态（折叠、固定、停靠边缘与位置）。
+    /// 应用某个对端的工具栏状态（折叠、固定、停靠边缘与位置、整条显隐）。
     pub fn apply_toolbar_config(
         &mut self,
         collapse: bool,
@@ -1371,6 +1379,7 @@ impl SessionView {
         edge: ToolbarEdge,
         fraction_milli: u16,
         multi_edge_enabled: bool,
+        visible: bool,
     ) {
         self.collapse_toolbar = collapse;
         self.toolbar_pinned = pinned;
@@ -1381,6 +1390,13 @@ impl SessionView {
             ToolbarEdge::Top
         };
         self.toolbar_fraction = toolbar::fraction_from_milli(fraction_milli);
+        self.toolbar_visible = visible;
+        if !visible {
+            self.toolbar_dragging = false;
+            self.toolbar_preview_edge = None;
+            self.toolbar_preview_fraction = None;
+            self.toolbar_drag_grab = None;
+        }
     }
 
     /// 整个工具栏当前是否可见。

@@ -169,22 +169,28 @@ pub enum ToolbarEdge {
 impl ToolbarEdge {
     pub const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Top => "top",
-            Self::Right => "right",
-            Self::Bottom => "bottom",
-            Self::Left => "left",
-        }
-    }
-
     pub fn is_horizontal(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
     }
 }
 
-fn default_toolbar_fraction_milli() -> u16 {
-    500
+/// 按对端设备码保存的远程工具栏会话状态（对应 RustDesk `PeerConfig.options` 中的
+/// `collapse_toolbar` / `hide-toolbar` / `remote-menubar-edge` / `remote-menubar-frac`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerToolbarState {
+    /// 手动折叠状态；缺省时回退到全局默认折叠选项
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapse_toolbar: Option<bool>,
+    /// 整条工具栏是否隐藏；缺省为显示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_toolbar: Option<bool>,
+    /// 停靠边缘；缺省为顶部
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<ToolbarEdge>,
+    /// 沿边比例千分比 0..=1000；缺省为 500
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_milli: Option<u16>,
 }
 
 /// 运行时配置。
@@ -307,15 +313,12 @@ pub struct AppConfig {
     /// 默认折叠远程工具栏（参照 RustDesk `collapse_toolbar`，默认关闭）
     #[serde(default)]
     pub collapse_toolbar: bool,
-    /// 远程工具栏是否固定（固定后不自动折叠，参照 RustDesk `remote-menubar-state` 的 `pin`）
+    /// 远程工具栏是否固定（参照 RustDesk 本地选项 `remoteMenubarState.pin`，全局共享）
     #[serde(default)]
     pub remote_menubar_pinned: bool,
-    /// 远程工具栏最近停靠边缘（参照 RustDesk `remote-menubar-edge`，默认顶部）
+    /// 按对端设备码保存的远程工具栏会话状态（折叠/隐藏/停靠边缘与位置）
     #[serde(default)]
-    pub remote_menubar_edge: ToolbarEdge,
-    /// 远程工具栏沿停靠边缘的位置，0..=1000 对应 RustDesk `remote-menubar-frac` 的 0..1（默认 500）
-    #[serde(default = "default_toolbar_fraction_milli")]
-    pub remote_menubar_fraction_milli: u16,
+    pub peer_toolbar_states: HashMap<String, PeerToolbarState>,
     /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
@@ -435,8 +438,7 @@ impl Default for AppConfig {
             allow_monitor_switch_min_toolbar: false,
             collapse_toolbar: false,
             remote_menubar_pinned: false,
-            remote_menubar_edge: ToolbarEdge::Top,
-            remote_menubar_fraction_milli: default_toolbar_fraction_milli(),
+            peer_toolbar_states: HashMap::new(),
             keyboard_mode: KeyboardMode::Translate,
             text_input_mode: true,
             keep_awake_outgoing: true,
@@ -467,6 +469,23 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 读取某个对端的工具栏状态；未保存过的字段保持 `None`，由调用方回退默认值。
+    pub fn peer_toolbar_state(&self, peer_key: &str) -> PeerToolbarState {
+        self.peer_toolbar_states
+            .get(peer_key.trim())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 把某个对端的工具栏状态写回配置（仅修改对应设备条目，不影响其他对端）。
+    pub fn set_peer_toolbar_state(&mut self, peer_key: &str, state: PeerToolbarState) {
+        let key = peer_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.peer_toolbar_states.insert(key.to_string(), state);
+    }
+
     /// 本机录像保存目录：配置非空时使用配置值，否则回退默认 `Videos\RustDeskLocal`。
     ///
     /// 对应 RustDesk `video_save_directory(false)` 的取值规则：只裁剪首尾空白，
@@ -1149,8 +1168,7 @@ mod tests {
         assert!(!c.allow_monitor_switch_min_toolbar);
         assert!(!c.collapse_toolbar);
         assert!(!c.remote_menubar_pinned);
-        assert_eq!(c.remote_menubar_edge, ToolbarEdge::Top);
-        assert_eq!(c.remote_menubar_fraction_milli, 500);
+        assert!(c.peer_toolbar_states.is_empty());
     }
 
     #[test]
@@ -1179,8 +1197,7 @@ mod tests {
         assert!(!cfg.allow_monitor_switch_min_toolbar);
         assert!(!cfg.collapse_toolbar);
         assert!(!cfg.remote_menubar_pinned);
-        assert_eq!(cfg.remote_menubar_edge, ToolbarEdge::Top);
-        assert_eq!(cfg.remote_menubar_fraction_milli, 500);
+        assert!(cfg.peer_toolbar_states.is_empty());
 
         let path = temp_path("toolbar-config");
         let mut custom = cfg.clone();
@@ -1188,20 +1205,48 @@ mod tests {
         custom.allow_monitor_switch_min_toolbar = true;
         custom.collapse_toolbar = true;
         custom.remote_menubar_pinned = true;
-        custom.remote_menubar_edge = ToolbarEdge::Left;
-        custom.remote_menubar_fraction_milli = 275;
+        custom.set_peer_toolbar_state(
+            "peer-a",
+            PeerToolbarState {
+                collapse_toolbar: Some(false),
+                hide_toolbar: Some(true),
+                edge: Some(ToolbarEdge::Left),
+                fraction_milli: Some(275),
+            },
+        );
+        custom.set_peer_toolbar_state(
+            "peer-b",
+            PeerToolbarState {
+                collapse_toolbar: None,
+                hide_toolbar: None,
+                edge: Some(ToolbarEdge::Bottom),
+                fraction_milli: Some(500),
+            },
+        );
         custom.save(&path).unwrap();
         let disk = fs::read_to_string(&path).unwrap();
-        assert!(disk.contains("\"remote_menubar_edge\": \"left\""));
+        assert!(disk.contains("\"peer-a\""));
+        assert!(disk.contains("\"hide_toolbar\": true"));
         let loaded = AppConfig::load(&path);
         assert_eq!(loaded, custom);
+        let a = loaded.peer_toolbar_state("peer-a");
+        assert_eq!(a.edge, Some(ToolbarEdge::Left));
+        assert_eq!(a.fraction_milli, Some(275));
+        assert_eq!(a.hide_toolbar, Some(true));
+        let b = loaded.peer_toolbar_state("peer-b");
+        assert_eq!(b.edge, Some(ToolbarEdge::Bottom));
+        assert_eq!(b.hide_toolbar, None);
+        assert_eq!(
+            loaded.peer_toolbar_state("peer-unknown"),
+            PeerToolbarState::default()
+        );
         let _ = fs::remove_file(&path);
 
         for edge in ToolbarEdge::ALL {
             let json = serde_json::to_string(&edge).unwrap();
             let back: ToolbarEdge = serde_json::from_str(&json).unwrap();
             assert_eq!(back, edge);
-            assert_eq!(back.as_str(), json.trim_matches('"'));
+            assert_eq!(json.trim_matches('"'), format!("{edge:?}").to_lowercase());
         }
         assert!(ToolbarEdge::Top.is_horizontal());
         assert!(ToolbarEdge::Bottom.is_horizontal());

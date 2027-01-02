@@ -16,7 +16,7 @@ use restdesk_transport::discovery::{
     self, DeviceBook, DiscoveryConfig, DiscoveryHandle, start_discovery,
 };
 
-use crate::config::{AppConfig, TerminalClipboardWritePermission};
+use crate::config::{AppConfig, PeerToolbarState, TerminalClipboardWritePermission, ToolbarEdge};
 use crate::hard_config::ConnectionMode;
 use crate::infra::secret::SecretScope;
 use crate::infra::service::{self, ChatEntryView, HostSnapshot, ServiceHostClient, ServiceState};
@@ -729,23 +729,29 @@ impl RustDeskLocalApp {
                 }
             }
             SessionAction::CollapseToolbar(collapsed) => {
-                self.cfg.collapse_toolbar = collapsed;
-                self.settings_collapse_toolbar = collapsed;
-                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                    log::warn!("保存工具栏折叠状态失败: {e}");
-                }
+                // 参照 RustDesk `toggle_option("collapse_toolbar")`：只写当前对端的选项，
+                // 不改全局默认折叠设置，也不影响其他会话。
+                self.update_peer_toolbar_state(id, |state| {
+                    state.collapse_toolbar = Some(collapsed);
+                });
             }
             SessionAction::ToolbarDock(edge, fraction_milli) => {
                 let edge = if self.cfg.allow_multi_edge_toolbar_dock {
                     edge
                 } else {
-                    crate::config::ToolbarEdge::Top
+                    ToolbarEdge::Top
                 };
-                self.cfg.remote_menubar_edge = edge;
-                self.cfg.remote_menubar_fraction_milli = fraction_milli.min(1000);
-                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                    log::warn!("保存工具栏停靠位置失败: {e}");
-                }
+                let fraction_milli = fraction_milli.min(1000);
+                self.update_peer_toolbar_state(id, |state| {
+                    state.edge = Some(edge);
+                    state.fraction_milli = Some(fraction_milli);
+                });
+            }
+            SessionAction::ToolbarVisible(visible) => {
+                // 参照 RustDesk `toggle_option("hide-toolbar")`：隐藏时写入选项，恢复时移除。
+                self.update_peer_toolbar_state(id, |state| {
+                    state.hide_toolbar = if visible { None } else { Some(true) };
+                });
             }
             SessionAction::ToolbarPinned(pinned) => {
                 self.cfg.remote_menubar_pinned = pinned;

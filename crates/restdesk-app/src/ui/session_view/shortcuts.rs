@@ -145,6 +145,7 @@ impl SessionView {
             ShortcutAction::ToggleChat => self.toggle_chat(),
             ShortcutAction::ToggleToolbar => {
                 let visible = self.toggle_toolbar_visible();
+                self.pending_persist_action = Some(SessionAction::ToolbarVisible(visible));
                 self.set_notice(if visible {
                     "已显示工具栏"
                 } else {
