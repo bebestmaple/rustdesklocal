@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::PeerDisplayState;
 
 /// 重连后根据被控端下发的 Windows 会话列表决定如何处理目标会话。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,40 @@ impl RustDeskLocalApp {
         );
     }
 
+    /// 把全局默认与对该端已保存的显示样式/滚动设置应用到会话视图。
+    pub(super) fn configure_session_display(&self, view: &mut SessionView) {
+        let peer_key = Self::session_toolbar_peer_key(view);
+        let state = self.cfg.peer_display_state(&peer_key);
+        view.apply_display_config(
+            state.view_style.unwrap_or(self.cfg.view_style),
+            state.scroll_style.unwrap_or(self.cfg.scroll_style),
+            state
+                .edge_scroll_edge_thickness
+                .unwrap_or(self.cfg.edge_scroll_edge_thickness),
+        );
+    }
+
+    /// 更新并保存指定会话对应对端的显示设置。
+    pub(super) fn update_peer_display_state(
+        &mut self,
+        session_id: u64,
+        update: impl FnOnce(&mut PeerDisplayState),
+    ) {
+        let Some(tab) = self.sessions.iter().find(|t| t.id == session_id) else {
+            return;
+        };
+        let peer_key = Self::session_toolbar_peer_key(&tab.view);
+        if peer_key.is_empty() {
+            return;
+        }
+        let mut state = self.cfg.peer_display_state(&peer_key);
+        update(&mut state);
+        self.cfg.set_peer_display_state(&peer_key, state);
+        if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+            log::warn!("保存显示设置对端状态失败: {e}");
+        }
+    }
+
     /// 更新并保存指定会话对应对端的工具栏状态。
     pub(super) fn update_peer_toolbar_state(
         &mut self,
@@ -182,6 +217,7 @@ impl RustDeskLocalApp {
                         id,
                     );
                     self.configure_session_toolbar(&mut view);
+                    self.configure_session_display(&mut view);
                     if self.cfg.auto_record_outgoing {
                         view.auto_start_recording();
                     }
@@ -348,6 +384,7 @@ impl RustDeskLocalApp {
                     id,
                 );
                 self.configure_session_toolbar(&mut view);
+                self.configure_session_display(&mut view);
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
@@ -509,6 +546,7 @@ impl RustDeskLocalApp {
                     id,
                 );
                 self.configure_session_toolbar(&mut view);
+                self.configure_session_display(&mut view);
                 if let Some(rdp) = rdp {
                     view.start_rdp(rdp.username, rdp.password);
                 }

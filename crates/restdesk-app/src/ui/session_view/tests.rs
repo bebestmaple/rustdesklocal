@@ -21,6 +21,91 @@ fn 画面等比适配并居中() {
 }
 
 #[test]
+fn 显示样式布局与滚动范围() {
+    // 自适应：等比缩放并居中，无溢出
+    let (r, max) = layout_remote_image(
+        canvas(),
+        1920,
+        1080,
+        RemoteViewStyle::Adaptive,
+        RemoteScrollStyle::Bar,
+        2.0,
+        egui::vec2(999.0, 999.0),
+    );
+    assert!((r.width() - 800.0).abs() < 0.01);
+    assert!((r.height() - 450.0).abs() < 0.01);
+    assert_eq!(max, egui::vec2(0.0, 0.0));
+
+    // 原始比例：远端像素与本机物理像素 1:1，ppp=2 时逻辑尺寸减半
+    let (r, max) = layout_remote_image(
+        canvas(),
+        2000,
+        1400,
+        RemoteViewStyle::Original,
+        RemoteScrollStyle::Bar,
+        2.0,
+        egui::vec2(100.0, 50.0),
+    );
+    assert!((r.width() - 1000.0).abs() < 0.01);
+    assert!((r.height() - 700.0).abs() < 0.01);
+    assert_eq!(max, egui::vec2(200.0, 100.0));
+    // 滚动条/边缘滚动模式：从左上角起按偏移平移
+    assert_eq!(r.min, pos2(-100.0, -50.0));
+
+    // 自动模式溢出时居中裁切
+    let (r, max) = layout_remote_image(
+        canvas(),
+        2000,
+        1400,
+        RemoteViewStyle::Original,
+        RemoteScrollStyle::Auto,
+        2.0,
+        egui::vec2(100.0, 50.0),
+    );
+    assert_eq!(r.center(), canvas().center());
+    assert_eq!(max, egui::vec2(200.0, 100.0));
+
+    // 原始比例小于画布时居中显示
+    let (r, max) = layout_remote_image(
+        canvas(),
+        400,
+        300,
+        RemoteViewStyle::Original,
+        RemoteScrollStyle::Bar,
+        1.0,
+        egui::vec2(100.0, 100.0),
+    );
+    assert_eq!(r.center(), canvas().center());
+    assert_eq!(max, egui::vec2(0.0, 0.0));
+}
+
+#[test]
+fn 滚动条轨道滑块与边缘滚动增量() {
+    let max = egui::vec2(200.0, 100.0);
+    let (v_track, v_thumb, h_track, h_thumb) =
+        remote_scrollbar_layout(canvas(), max, egui::vec2(0.0, 0.0)).unwrap();
+    assert_eq!(v_track.width(), REMOTE_SCROLLBAR_THICKNESS);
+    assert_eq!(h_track.height(), REMOTE_SCROLLBAR_THICKNESS);
+    assert_eq!(v_thumb.left(), v_track.left() + 2.0);
+    assert_eq!(h_thumb.top(), h_track.top() + 2.0);
+    assert_eq!(v_thumb.top(), v_track.top());
+    assert_eq!(h_thumb.left(), h_track.left());
+    let (_, v_thumb_end, _, h_thumb_end) = remote_scrollbar_layout(canvas(), max, max).unwrap();
+    assert!((v_thumb_end.bottom() - v_track.bottom()).abs() < 0.01);
+    assert!((h_thumb_end.right() - h_track.right()).abs() < 0.01);
+    assert!(remote_scrollbar_layout(canvas(), egui::Vec2::ZERO, egui::Vec2::ZERO).is_none());
+
+    let dt = 1.0 / 60.0;
+    let d = edge_scroll_delta(pos2(30.0, 300.0), canvas(), 100.0, dt);
+    assert!(d.x < 0.0 && (d.x + 7.0).abs() < 0.01);
+    assert!(d.y.abs() < 0.01);
+    let d = edge_scroll_delta(pos2(790.0, 590.0), canvas(), 100.0, dt);
+    assert!(d.x > 0.0 && d.y > 0.0);
+    let d = edge_scroll_delta(pos2(400.0, 300.0), canvas(), 100.0, dt);
+    assert_eq!(d, egui::Vec2::ZERO);
+}
+
+#[test]
 fn 坐标映射到远端像素() {
     let img = fit_rect(canvas(), 1920, 1080);
     assert_eq!(

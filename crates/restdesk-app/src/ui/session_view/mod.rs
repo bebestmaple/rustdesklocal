@@ -24,7 +24,10 @@ use restdesk_protocol::{
     merged_display_info,
 };
 
-use crate::config::{PortForwardRule, TerminalClipboardWritePermission, ToolbarEdge};
+use crate::config::{
+    PortForwardRule, RemoteScrollStyle, RemoteViewStyle, TerminalClipboardWritePermission,
+    ToolbarEdge,
+};
 use crate::infra::file_dialog;
 use crate::infra::keymap_egui::{map_key, map_pointer_button};
 use crate::infra::logger;
@@ -72,6 +75,12 @@ pub enum SessionAction {
     ToolbarPinned(bool),
     /// 终端 OSC 52 剪贴板写入授权选择（true=允许，false=拒绝；由主应用持久化到设置）
     TerminalClipboardWrite(bool),
+    /// 会话内切换显示样式（由主应用按对端持久化）
+    ViewStyle(crate::config::RemoteViewStyle),
+    /// 会话内切换滚动方式（由主应用按对端持久化）
+    ScrollStyle(crate::config::RemoteScrollStyle),
+    /// 会话内修改边缘滚动触发厚度（像素，由主应用按对端持久化）
+    EdgeScrollThickness(u16),
 }
 
 /// 画质预设：(名称, 帧率, JPEG 质量, 缩放百分比)。
@@ -101,6 +110,153 @@ pub fn fit_rect(canvas: Rect, frame_w: u32, frame_h: u32) -> Rect {
     let scale = (canvas.width() / fw).min(canvas.height() / fh);
     let size = egui::vec2(fw * scale, fh * scale);
     Rect::from_center_size(canvas.center(), size)
+}
+
+/// RustDesk 滚动条厚度常量 `kScrollbarThickness`。
+pub const REMOTE_SCROLLBAR_THICKNESS: f32 = 12.0;
+
+/// 计算远程画面在画布中的显示矩形与可滚动范围。
+///
+/// - 自适应样式按比例缩放并居中；
+/// - 原始样式按远端像素与本机物理像素 1:1 显示（逻辑尺寸除以 `pixels_per_point`）；
+/// - 原始样式溢出且滚动方式为滚动条或边缘滚动时，从左上角按 `scroll` 偏移裁切显示；
+/// - 自动模式或未溢出时居中显示。
+pub fn layout_remote_image(
+    canvas: Rect,
+    frame_w: u32,
+    frame_h: u32,
+    view_style: RemoteViewStyle,
+    scroll_style: RemoteScrollStyle,
+    pixels_per_point: f32,
+    scroll: egui::Vec2,
+) -> (Rect, egui::Vec2) {
+    let fw = frame_w.max(1) as f32;
+    let fh = frame_h.max(1) as f32;
+    let size = match view_style {
+        RemoteViewStyle::Adaptive => {
+            let scale = (canvas.width() / fw).min(canvas.height() / fh);
+            egui::vec2(fw * scale, fh * scale)
+        }
+        RemoteViewStyle::Original => {
+            let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+                pixels_per_point.max(0.25)
+            } else {
+                1.0
+            };
+            egui::vec2(fw / ppp, fh / ppp)
+        }
+    };
+    let max_scroll = egui::vec2(
+        (size.x - canvas.width()).max(0.0),
+        (size.y - canvas.height()).max(0.0),
+    );
+    let centered = size.x <= canvas.width() + 0.01 && size.y <= canvas.height() + 0.01;
+    if view_style == RemoteViewStyle::Adaptive
+        || scroll_style == RemoteScrollStyle::Auto
+        || centered
+    {
+        return (Rect::from_center_size(canvas.center(), size), max_scroll);
+    }
+    let offset = egui::vec2(
+        scroll.x.clamp(0.0, max_scroll.x),
+        scroll.y.clamp(0.0, max_scroll.y),
+    );
+    (Rect::from_min_size(canvas.min - offset, size), max_scroll)
+}
+
+/// 计算滚动条轨道与滑块矩形：`(垂直轨道, 垂直滑块, 水平轨道, 水平滑块)`。
+pub fn remote_scrollbar_layout(
+    canvas: Rect,
+    max_scroll: egui::Vec2,
+    scroll: egui::Vec2,
+) -> Option<(Rect, Rect, Rect, Rect)> {
+    if max_scroll.x <= 0.5 && max_scroll.y <= 0.5 {
+        return None;
+    }
+    let t = REMOTE_SCROLLBAR_THICKNESS;
+    let mut out: Option<(Rect, Rect, Rect, Rect)> = None;
+    if max_scroll.y > 0.5 && canvas.height() > t {
+        let track = Rect::from_min_max(
+            Pos2::new(canvas.max.x - t, canvas.min.y),
+            Pos2::new(canvas.max.x, canvas.max.y),
+        );
+        let content_h = canvas.height() + max_scroll.y;
+        let thumb_h = (canvas.height() * canvas.height() / content_h)
+            .clamp(24.0, canvas.height())
+            .min(track.height());
+        let frac = (scroll.y / max_scroll.y).clamp(0.0, 1.0);
+        let top = track.top() + frac * (track.height() - thumb_h);
+        let thumb = Rect::from_min_max(
+            Pos2::new(track.left() + 2.0, top),
+            Pos2::new(track.right() - 2.0, top + thumb_h),
+        );
+        let (_, _, h_track, h_thumb) =
+            out.unwrap_or((Rect::NOTHING, Rect::NOTHING, Rect::NOTHING, Rect::NOTHING));
+        out = Some((track, thumb, h_track, h_thumb));
+    }
+    if max_scroll.x > 0.5 && canvas.width() > t {
+        let right = if max_scroll.y > 0.5 && canvas.height() > t {
+            canvas.max.x - t
+        } else {
+            canvas.max.x
+        };
+        let track = Rect::from_min_max(
+            Pos2::new(canvas.min.x, canvas.max.y - t),
+            Pos2::new(right, canvas.max.y),
+        );
+        let content_w = canvas.width() + max_scroll.x;
+        let thumb_w = (canvas.width() * canvas.width() / content_w)
+            .clamp(24.0, canvas.width())
+            .min(track.width());
+        let frac = (scroll.x / max_scroll.x).clamp(0.0, 1.0);
+        let left = track.left() + frac * (track.width() - thumb_w);
+        let thumb = Rect::from_min_max(
+            Pos2::new(left, track.top() + 2.0),
+            Pos2::new(left + thumb_w, track.bottom() - 2.0),
+        );
+        let (v_track, v_thumb, _, _) =
+            out.unwrap_or((Rect::NOTHING, Rect::NOTHING, Rect::NOTHING, Rect::NOTHING));
+        out = Some((v_track, v_thumb, track, thumb));
+    }
+    out
+}
+
+/// 绘制滚动条轨道与滑块（参照 RustDesk `kScrollbarThickness` 叠加滚动条）。
+pub(super) fn draw_remote_scrollbars(
+    painter: &egui::Painter,
+    bar_layouts: Option<(Rect, Rect, Rect, Rect)>,
+) {
+    let Some((v_track, v_thumb, h_track, h_thumb)) = bar_layouts else {
+        return;
+    };
+    let track_color = Color32::from_rgba_unmultiplied(0, 0, 0, 90);
+    let thumb_color = Color32::from_rgba_unmultiplied(190, 194, 202, 220);
+    if v_track != Rect::NOTHING {
+        painter.rect_filled(v_track, 0.0, track_color);
+        painter.rect_filled(v_thumb, 4.0, thumb_color);
+    }
+    if h_track != Rect::NOTHING {
+        painter.rect_filled(h_track, 0.0, track_color);
+        painter.rect_filled(h_thumb, 4.0, thumb_color);
+    }
+}
+
+/// 计算指针靠近画布边缘时的滚动增量（参照 RustDesk 边缘滚动回退节流：每 16.7ms 约移动超出深度 10%）。
+pub fn edge_scroll_delta(pointer: Pos2, canvas: Rect, thickness: f32, dt_secs: f32) -> egui::Vec2 {
+    let tick = (dt_secs / (1.0 / 60.0)).clamp(0.0, 5.0);
+    let mut dx = 0.0;
+    if pointer.x < canvas.min.x + thickness {
+        dx = pointer.x - (canvas.min.x + thickness);
+    } else if pointer.x > canvas.max.x - thickness {
+        dx = pointer.x - (canvas.max.x - thickness);
+    }
+    let mut dy = 0.0;
+    if pointer.y < canvas.min.y + thickness {
+        dy = pointer.y - (canvas.min.y + thickness);
+    } else if pointer.y > canvas.max.y - thickness {
+        dy = pointer.y - (canvas.max.y - thickness);
+    }
+    egui::vec2(dx, dy) * (0.1 * tick)
 }
 
 /// 把界面坐标映射到远端屏幕像素坐标；坐标不在画面内（黑边区域）时返回 `None`。
@@ -970,6 +1126,18 @@ pub struct SessionView {
     fps: u8,
     quality: u8,
     scale: u8,
+    /// 当前显示样式（参照 RustDesk `view-style`）
+    view_style: RemoteViewStyle,
+    /// 当前滚动方式（参照 RustDesk `scroll-style`）
+    scroll_style: RemoteScrollStyle,
+    /// 边缘滚动触发厚度（像素，参照 RustDesk `edge-scroll-edge-thickness`）
+    edge_scroll_edge_thickness: u16,
+    /// 各会话窗口在原始比例溢出时的滚动偏移（窗口标识 -> 像素偏移）
+    scroll_offsets: HashMap<u64, egui::Vec2>,
+    /// 各会话窗口的边缘滚动是否已进入激活状态（指针进入内区后激活，离开画布重置）
+    edge_scroll_active: HashMap<u64, bool>,
+    /// 当前画面在画布中是否溢出（原始比例且大于画布，用于控制滚动方式选项可用性）
+    image_overflow: bool,
     /// 画质预设匹配序号
     preset: usize,
     /// 是否展开画质微调面板
@@ -1269,6 +1437,12 @@ impl SessionView {
             fps,
             quality,
             scale: 100,
+            view_style: RemoteViewStyle::Adaptive,
+            scroll_style: RemoteScrollStyle::Auto,
+            edge_scroll_edge_thickness: crate::config::DEFAULT_EDGE_SCROLL_THICKNESS,
+            scroll_offsets: HashMap::new(),
+            edge_scroll_active: HashMap::new(),
+            image_overflow: false,
             preset: preset_index(fps, quality, 100),
             quality_panel: false,
             video_codec_preference,
@@ -1364,6 +1538,61 @@ impl SessionView {
         if !enabled {
             self.toolbar_edge = ToolbarEdge::Top;
         }
+    }
+
+    /// 应用某个对端的显示样式、滚动方式与边缘滚动厚度。
+    pub fn apply_display_config(
+        &mut self,
+        view_style: RemoteViewStyle,
+        scroll_style: RemoteScrollStyle,
+        edge_scroll_edge_thickness: u16,
+    ) {
+        self.view_style = view_style;
+        self.scroll_style = scroll_style;
+        self.edge_scroll_edge_thickness = edge_scroll_edge_thickness.clamp(
+            crate::config::EDGE_SCROLL_THICKNESS_MIN,
+            crate::config::EDGE_SCROLL_THICKNESS_MAX,
+        );
+        self.reset_remote_scroll();
+    }
+
+    /// 切换显示样式并返回需要按对端持久化的动作；缩放变化后滚动位置回到左上角。
+    pub(super) fn set_view_style(&mut self, style: RemoteViewStyle) -> SessionAction {
+        if style == self.view_style {
+            return SessionAction::None;
+        }
+        self.view_style = style;
+        self.reset_remote_scroll();
+        SessionAction::ViewStyle(style)
+    }
+
+    /// 切换滚动方式并返回需要按对端持久化的动作。
+    pub(super) fn set_scroll_style(&mut self, style: RemoteScrollStyle) -> SessionAction {
+        if style == self.scroll_style {
+            return SessionAction::None;
+        }
+        self.scroll_style = style;
+        self.reset_remote_scroll();
+        SessionAction::ScrollStyle(style)
+    }
+
+    /// 修改边缘滚动触发厚度（像素）并返回需要按对端持久化的动作。
+    pub(super) fn set_edge_scroll_edge_thickness(&mut self, thickness: u16) -> SessionAction {
+        let thickness = thickness.clamp(
+            crate::config::EDGE_SCROLL_THICKNESS_MIN,
+            crate::config::EDGE_SCROLL_THICKNESS_MAX,
+        );
+        if thickness == self.edge_scroll_edge_thickness {
+            return SessionAction::None;
+        }
+        self.edge_scroll_edge_thickness = thickness;
+        SessionAction::EdgeScrollThickness(thickness)
+    }
+
+    /// 重置所有窗口的滚动偏移与边缘滚动激活状态。
+    pub(super) fn reset_remote_scroll(&mut self) {
+        self.scroll_offsets.clear();
+        self.edge_scroll_active.clear();
     }
 
     /// 同步最小化工具栏显示器切换按钮选项。

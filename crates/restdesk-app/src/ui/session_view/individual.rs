@@ -67,6 +67,7 @@ impl SessionView {
     /// 独立窗口模式下选择单个显示器会为它打开（或聚焦）独立窗口，并确保被控端
     /// 采集“全部显示器”合并画面供各窗口裁剪；选择“全部显示器”仍由主窗口整屏显示。
     pub(super) fn select_display(&mut self, ctx: &egui::Context, index: u32) {
+        self.reset_remote_scroll();
         if self.view_camera {
             self.request_display(index);
             return;

@@ -242,6 +242,59 @@ impl RustDeskLocalApp {
                                 );
                             });
                             ui.horizontal(|ui| {
+                                ui.label("默认显示样式");
+                                egui::ComboBox::from_id_salt("restdesk-settings-view-style")
+                                    .selected_text(self.settings_view_style.name())
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for style in crate::config::RemoteViewStyle::ALL {
+                                            ui.selectable_value(
+                                                &mut self.settings_view_style,
+                                                style,
+                                                style.name(),
+                                            );
+                                        }
+                                    });
+                                theme::help_icon(
+                                    ui,
+                                    "自适应按比例缩放整幅画面并居中显示；原始比例让远端一个像素对应本机一个物理像素，超出画布时按滚动方式查看。对之后打开的会话生效。",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("默认滚动方式");
+                                egui::ComboBox::from_id_salt("restdesk-settings-scroll-style")
+                                    .selected_text(self.settings_scroll_style.name())
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for style in crate::config::RemoteScrollStyle::ALL {
+                                            ui.selectable_value(
+                                                &mut self.settings_scroll_style,
+                                                style,
+                                                style.name(),
+                                            );
+                                        }
+                                    });
+                                theme::help_icon(
+                                    ui,
+                                    "仅原始比例画面超出画布时生效：自动模式居中裁切；滚动条模式显示并拖动滚动条；边缘滚动模式在鼠标靠近画布边缘时自动滚动。",
+                                );
+                            });
+                            if self.settings_scroll_style
+                                == crate::config::RemoteScrollStyle::Edge
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label("边缘厚度");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.settings_edge_scroll_edge_thickness,
+                                            crate::config::EDGE_SCROLL_THICKNESS_MIN
+                                                ..=crate::config::EDGE_SCROLL_THICKNESS_MAX,
+                                        )
+                                        .suffix(" px"),
+                                    );
+                                });
+                            }
+                            ui.horizontal(|ui| {
                                 ui.checkbox(
                                     &mut self.settings_allow_multi_edge_toolbar_dock,
                                     "允许工具栏停靠到任意边缘",

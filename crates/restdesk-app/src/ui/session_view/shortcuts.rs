@@ -176,6 +176,23 @@ impl SessionView {
                     self.toggle_fullscreen(ctx);
                 }
             }
+            ShortcutAction::ViewModeOriginal if !self.hide_toolbar.display_settings => {
+                if let SessionAction::ViewStyle(style) =
+                    self.set_view_style(RemoteViewStyle::Original)
+                {
+                    self.pending_persist_action = Some(SessionAction::ViewStyle(style));
+                    self.set_notice("已切换为原始比例显示");
+                }
+            }
+            ShortcutAction::ViewModeAdaptive if !self.hide_toolbar.display_settings => {
+                if let SessionAction::ViewStyle(style) =
+                    self.set_view_style(RemoteViewStyle::Adaptive)
+                {
+                    self.pending_persist_action = Some(SessionAction::ViewStyle(style));
+                    self.set_notice("已切换为自适应显示");
+                }
+            }
+            ShortcutAction::ViewModeOriginal | ShortcutAction::ViewModeAdaptive => {}
         }
     }
 

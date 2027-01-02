@@ -1,6 +1,140 @@
 use super::*;
 
 impl SessionView {
+    /// 更新指定会话窗口的滚动偏移并计算画面显示矩形与滚动条布局。
+    ///
+    /// 仅在原始比例且画面溢出画布时生效：滚动条模式处理轨道/滑块拖动与点击，
+    /// 边缘滚动模式在指针进入内区激活后按靠近边缘的深度持续滚动。
+    pub(super) fn update_remote_scroll_and_layout(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas_rect: Rect,
+        window_key: u64,
+        frame_w: u32,
+        frame_h: u32,
+        hover_pointer: Option<Pos2>,
+    ) -> (Rect, Option<(Rect, Rect, Rect, Rect)>) {
+        let ppp = ui.ctx().pixels_per_point();
+        let stored_scroll = self
+            .scroll_offsets
+            .get(&window_key)
+            .copied()
+            .unwrap_or_default();
+        let (_, max_scroll) = layout_remote_image(
+            canvas_rect,
+            frame_w,
+            frame_h,
+            self.view_style,
+            self.scroll_style,
+            ppp,
+            egui::Vec2::ZERO,
+        );
+        let overflow = max_scroll.x > 0.5 || max_scroll.y > 0.5;
+        if window_key == 0 {
+            self.image_overflow = overflow;
+        }
+        let mut scroll = stored_scroll;
+        let mut bar_layouts = None;
+        if self.view_style == RemoteViewStyle::Original && overflow {
+            match self.scroll_style {
+                RemoteScrollStyle::Bar => {
+                    if let Some((v_track, v_thumb, h_track, h_thumb)) =
+                        remote_scrollbar_layout(canvas_rect, max_scroll, scroll)
+                    {
+                        let base_id = ui
+                            .scope_id()
+                            .with(("restdesk-remote-scrollbar", window_key));
+                        if v_track != Rect::NOTHING {
+                            let res = ui.interact(
+                                v_track,
+                                base_id.with("v"),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let denom = (v_track.height() - v_thumb.height()).max(1.0);
+                            if res.dragged() {
+                                scroll.y = (scroll.y + res.drag_delta().y * max_scroll.y / denom)
+                                    .clamp(0.0, max_scroll.y);
+                            }
+                            if res.clicked()
+                                && let Some(p) = res.interact_pointer_pos()
+                            {
+                                let f = ((p.y - v_track.top() - v_thumb.height() * 0.5) / denom)
+                                    .clamp(0.0, 1.0);
+                                scroll.y = f * max_scroll.y;
+                            }
+                        }
+                        if h_track != Rect::NOTHING {
+                            let res = ui.interact(
+                                h_track,
+                                base_id.with("h"),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let denom = (h_track.width() - h_thumb.width()).max(1.0);
+                            if res.dragged() {
+                                scroll.x = (scroll.x + res.drag_delta().x * max_scroll.x / denom)
+                                    .clamp(0.0, max_scroll.x);
+                            }
+                            if res.clicked()
+                                && let Some(p) = res.interact_pointer_pos()
+                            {
+                                let f = ((p.x - h_track.left() - h_thumb.width() * 0.5) / denom)
+                                    .clamp(0.0, 1.0);
+                                scroll.x = f * max_scroll.x;
+                            }
+                        }
+                        bar_layouts = remote_scrollbar_layout(canvas_rect, max_scroll, scroll);
+                    }
+                }
+                RemoteScrollStyle::Edge => {
+                    if let Some(pos) = hover_pointer
+                        && canvas_rect.contains(pos)
+                        && !self.toolbar_rect.is_some_and(|rect| rect.contains(pos))
+                    {
+                        let thickness = self.edge_scroll_edge_thickness as f32;
+                        let inner = canvas_rect.shrink2(egui::vec2(thickness, thickness));
+                        let mut active = self
+                            .edge_scroll_active
+                            .get(&window_key)
+                            .copied()
+                            .unwrap_or(false);
+                        if !active && inner.contains(pos) {
+                            active = true;
+                            self.edge_scroll_active.insert(window_key, true);
+                        }
+                        if active {
+                            let dt = ui.ctx().input(|i| i.stable_dt as f32).clamp(0.0, 0.1);
+                            let delta = edge_scroll_delta(pos, canvas_rect, thickness, dt);
+                            let next = egui::vec2(
+                                (scroll.x + delta.x).clamp(0.0, max_scroll.x),
+                                (scroll.y + delta.y).clamp(0.0, max_scroll.y),
+                            );
+                            if next != scroll {
+                                scroll = next;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    } else {
+                        self.edge_scroll_active.remove(&window_key);
+                    }
+                }
+                RemoteScrollStyle::Auto => {}
+            }
+        }
+        if scroll != stored_scroll {
+            self.scroll_offsets.insert(window_key, scroll);
+        }
+        let (img_rect, _) = layout_remote_image(
+            canvas_rect,
+            frame_w,
+            frame_h,
+            self.view_style,
+            self.scroll_style,
+            ppp,
+            scroll,
+        );
+        (img_rect, bar_layouts)
+    }
+
     /// 依据 RustDesk 的自动折叠规则：工具栏未固定、未折叠、未拖动且指针停留在远程画面上满 5 秒时折叠。
     fn update_toolbar_auto_hide(&mut self, ctx: &egui::Context) {
         if !self.toolbar_visible
@@ -592,6 +726,66 @@ impl SessionView {
                         {
                             individual_changed = Some(individual);
                         }
+                    }
+                    // 显示样式与滚动方式（参照 RustDesk 显示菜单的 viewStyle / scrollStyle / 边缘厚度）
+                    let mut display_action: Option<SessionAction> = None;
+                    ui.menu_button(
+                        format!("显示样式：{}", self.view_style.name()),
+                        |ui| {
+                            for style in RemoteViewStyle::ALL {
+                                if ui
+                                    .radio(self.view_style == style, style.name())
+                                    .clicked()
+                                {
+                                    display_action = Some(self.set_view_style(style));
+                                }
+                            }
+                            if self.view_style == RemoteViewStyle::Original {
+                                ui.separator();
+                                ui.label(theme::muted("滚动方式"));
+                                for style in RemoteScrollStyle::ALL {
+                                    let can_select = self.image_overflow;
+                                    if ui
+                                        .add_enabled(
+                                            can_select,
+                                            egui::RadioButton::new(
+                                                self.scroll_style == style,
+                                                style.name(),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        display_action = Some(self.set_scroll_style(style));
+                                    }
+                                }
+                                if self.scroll_style == RemoteScrollStyle::Edge {
+                                    ui.horizontal(|ui| {
+                                        ui.label("边缘厚度");
+                                        let mut thickness =
+                                            self.edge_scroll_edge_thickness;
+                                        if ui
+                                            .add_enabled(
+                                                self.image_overflow,
+                                                egui::Slider::new(
+                                                    &mut thickness,
+                                                    crate::config::EDGE_SCROLL_THICKNESS_MIN
+                                                        ..=crate::config::EDGE_SCROLL_THICKNESS_MAX,
+                                                )
+                                                .suffix(" px"),
+                                            )
+                                            .changed()
+                                        {
+                                            display_action = Some(
+                                                self.set_edge_scroll_edge_thickness(thickness),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        },
+                    );
+                    if let Some(a) = display_action {
+                        action = a;
                     }
                     // 参照 RustDesk 显示菜单中的虚拟显示器子菜单：Amyuni 方案为数量加减与“拔出全部”，
                     // 隐私屏开启时禁用操作
@@ -1326,18 +1520,37 @@ impl SessionView {
             return;
         };
 
-        let img_rect = fit_rect(canvas_rect, view.view_w, view.view_h);
+        let hover_pointer = response
+            .hover_pos()
+            .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()));
+        let (img_rect, bar_layouts) = self.update_remote_scroll_and_layout(
+            ui,
+            canvas_rect,
+            window_key,
+            view.view_w,
+            view.view_h,
+            hover_pointer,
+        );
+        let pointer_on_scrollbar = |pos: Pos2| {
+            bar_layouts.is_some_and(|(v_track, _, h_track, _)| {
+                v_track.contains(pos) || h_track.contains(pos)
+            })
+        };
         if window_key == 0 {
             self.remote_image_rect = Some(img_rect);
         }
-        painter.image(tex_id, img_rect, view.uv, Color32::WHITE);
+        let clipped_painter = painter.with_clip_rect(canvas_rect);
+        clipped_painter.image(tex_id, img_rect, view.uv, Color32::WHITE);
 
         // 远端鼠标光标叠加绘制（参照 RustDesk show_remote_cursor）：仅在远端光标可见且
         // 落在当前视图范围内时绘制，并在画面上隐藏本地系统光标
-        let drew_remote_cursor = self.paint_remote_cursor(&painter, img_rect, &view);
+        let drew_remote_cursor = self.paint_remote_cursor(&clipped_painter, img_rect, &view);
+        draw_remote_scrollbars(&painter, bar_layouts);
         if drew_remote_cursor
             && let Some(pointer) = response.hover_pos()
             && img_rect.contains(pointer)
+            && canvas_rect.contains(pointer)
+            && !pointer_on_scrollbar(pointer)
             && !self.toolbar_rect.is_some_and(|rect| rect.contains(pointer))
         {
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::None);
@@ -1352,14 +1565,21 @@ impl SessionView {
             return;
         }
 
-        // 点击画面后获取键盘焦点（有焦点才转发键盘事件）；点在浮动工具条上时不抢焦点
+        // 点击画面后获取键盘焦点（有焦点才转发键盘事件）；点在浮动工具条或滚动条上时不抢焦点
         let toolbar_rect = self.toolbar_rect;
         let pointer_on_toolbar = |pos: Pos2| toolbar_rect.is_some_and(|rect| rect.contains(pos));
         let pointer_on_toolbar_now = response
             .hover_pos()
             .or_else(|| response.interact_pointer_pos())
             .is_some_and(pointer_on_toolbar);
-        if !pointer_on_toolbar_now && (response.clicked() || response.is_pointer_button_down_on()) {
+        let pointer_on_scrollbar_now = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos())
+            .is_some_and(pointer_on_scrollbar);
+        if !pointer_on_toolbar_now
+            && !pointer_on_scrollbar_now
+            && (response.clicked() || response.is_pointer_button_down_on())
+        {
             response.request_focus();
         }
         let has_focus = response.has_focus();
@@ -1388,8 +1608,8 @@ impl SessionView {
             .hover_pos()
             .or_else(|| response.interact_pointer_pos());
         if let Some(pos) = hover {
-            if pointer_on_toolbar(pos) {
-                // 指针在浮动工具条上时只操作工具条，不向远端发送移动
+            if pointer_on_toolbar(pos) || pointer_on_scrollbar(pos) {
+                // 指针在浮动工具条或滚动条上时只操作对应控件，不向远端发送移动
             } else if let Some((rx, ry)) = map_pos_to_view(
                 pos,
                 img_rect,
@@ -1428,8 +1648,8 @@ impl SessionView {
                     // 交换鼠标左右键时按物理键位在发送前映射，held_buttons 记录映射后的按键保证抬起成对
                     let mb = swap_mouse_button(mb, self.swap_left_right_mouse);
                     if pressed {
-                        if pointer_on_toolbar(pos) {
-                            // 按在浮动工具条上的点击由工具条处理，不转发到远端
+                        if pointer_on_toolbar(pos) || pointer_on_scrollbar(pos) {
+                            // 按在浮动工具条或滚动条上的点击由对应控件处理，不转发到远端
                             continue;
                         }
                         if let Some((rx, ry)) = map_pos_to_view(
@@ -1475,7 +1695,10 @@ impl SessionView {
                     }
                 }
                 egui::Event::MouseWheel { unit, delta, .. } => {
-                    if (response.hovered() || has_focus) && !pointer_on_toolbar_now {
+                    if (response.hovered() || has_focus)
+                        && !pointer_on_toolbar_now
+                        && !pointer_on_scrollbar_now
+                    {
                         let d = reverse_wheel_delta(
                             wheel_to_delta(unit, delta.y),
                             self.reverse_mouse_wheel,
@@ -1960,7 +2183,7 @@ impl SessionView {
             .frame(Frame::NONE.fill(colors::CANVAS))
             .show(ui, |ui| {
                 let avail = ui.available_size();
-                let (response, painter) = ui.allocate_painter(avail, egui::Sense::hover());
+                let (response, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
                 let canvas_rect = response.rect;
                 painter.rect_filled(canvas_rect, 0.0, colors::CANVAS);
                 let Some(tex_id) = tex_id else {
@@ -1973,14 +2196,20 @@ impl SessionView {
                     );
                     return;
                 };
-                let img_rect = fit_rect(canvas_rect, fw, fh);
+                let hover_pointer = response
+                    .hover_pos()
+                    .or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()));
+                let (img_rect, bar_layouts) =
+                    self.update_remote_scroll_and_layout(ui, canvas_rect, 0, fw, fh, hover_pointer);
                 self.remote_image_rect = Some(img_rect);
-                painter.image(
+                let clipped = painter.with_clip_rect(canvas_rect);
+                clipped.image(
                     tex_id,
                     img_rect,
                     Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
+                draw_remote_scrollbars(&painter, bar_layouts);
                 // 摄像头画面右上角同样显示画质监测浮层（参照 RustDesk view_camera_page.dart）
                 if self.show_quality_monitor {
                     self.show_quality_monitor_overlay(ui.ctx(), canvas_rect, 0);

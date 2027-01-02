@@ -314,6 +314,12 @@ pub struct RustDeskLocalApp {
     settings_allow_monitor_switch_min_toolbar: bool,
     /// 设置页：默认折叠工具栏（对应 RustDesk `collapse_toolbar`）
     settings_collapse_toolbar: bool,
+    /// 设置页：新远程会话默认显示样式（对应 RustDesk `view_style`）
+    settings_view_style: crate::config::RemoteViewStyle,
+    /// 设置页：新远程会话默认滚动方式（对应 RustDesk `scroll_style`）
+    settings_scroll_style: crate::config::RemoteScrollStyle,
+    /// 设置页：新远程会话默认边缘滚动触发厚度（像素）
+    settings_edge_scroll_edge_thickness: u16,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -483,6 +489,9 @@ impl RustDeskLocalApp {
             settings_allow_multi_edge_toolbar_dock: cfg.allow_multi_edge_toolbar_dock,
             settings_allow_monitor_switch_min_toolbar: cfg.allow_monitor_switch_min_toolbar,
             settings_collapse_toolbar: cfg.collapse_toolbar,
+            settings_view_style: cfg.view_style,
+            settings_scroll_style: cfg.scroll_style,
+            settings_edge_scroll_edge_thickness: cfg.edge_scroll_edge_thickness,
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),
@@ -776,6 +785,25 @@ impl RustDeskLocalApp {
                 if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
                     log::warn!("保存终端剪贴板写入授权失败: {e}");
                 }
+            }
+            SessionAction::ViewStyle(style) => {
+                self.update_peer_display_state(id, |state| {
+                    state.view_style = Some(style);
+                });
+            }
+            SessionAction::ScrollStyle(style) => {
+                self.update_peer_display_state(id, |state| {
+                    state.scroll_style = Some(style);
+                });
+            }
+            SessionAction::EdgeScrollThickness(thickness) => {
+                let thickness = thickness.clamp(
+                    crate::config::EDGE_SCROLL_THICKNESS_MIN,
+                    crate::config::EDGE_SCROLL_THICKNESS_MAX,
+                );
+                self.update_peer_display_state(id, |state| {
+                    state.edge_scroll_edge_thickness = Some(thickness);
+                });
             }
         }
     }

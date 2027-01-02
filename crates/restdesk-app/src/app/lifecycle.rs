@@ -684,6 +684,12 @@ impl RustDeskLocalApp {
         new_cfg.allow_monitor_switch_min_toolbar = self.settings_allow_monitor_switch_main_toolbar
             && self.settings_allow_monitor_switch_min_toolbar;
         new_cfg.collapse_toolbar = self.settings_collapse_toolbar;
+        new_cfg.view_style = self.settings_view_style;
+        new_cfg.scroll_style = self.settings_scroll_style;
+        new_cfg.edge_scroll_edge_thickness = self.settings_edge_scroll_edge_thickness.clamp(
+            crate::config::EDGE_SCROLL_THICKNESS_MIN,
+            crate::config::EDGE_SCROLL_THICKNESS_MAX,
+        );
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();

@@ -85,6 +85,10 @@ pub enum ShortcutAction {
     ToggleToolbar,
     /// 固定/取消固定远程工具栏（对应 RustDesk `pin_toolbar`）
     PinToolbar,
+    /// 切换为原始比例显示（对应 RustDesk `view_mode_original`）
+    ViewModeOriginal,
+    /// 切换为自适应显示（对应 RustDesk `view_mode_adaptive`）
+    ViewModeAdaptive,
 }
 
 impl ShortcutAction {
@@ -124,6 +128,8 @@ impl ShortcutAction {
             Self::ToggleVoiceCall => "toggle_voice_call",
             Self::ToggleToolbar => "toggle_toolbar",
             Self::PinToolbar => "pin_toolbar",
+            Self::ViewModeOriginal => "view_mode_original",
+            Self::ViewModeAdaptive => "view_mode_adaptive",
         }
     }
 
@@ -163,6 +169,8 @@ impl ShortcutAction {
             Self::ToggleVoiceCall => "语音通话",
             Self::ToggleToolbar => "显示/隐藏工具栏",
             Self::PinToolbar => "固定/取消固定工具栏",
+            Self::ViewModeOriginal => "原始比例显示",
+            Self::ViewModeAdaptive => "自适应显示",
         }
     }
 
@@ -202,6 +210,8 @@ impl ShortcutAction {
             "toggle_voice_call" => Self::ToggleVoiceCall,
             "toggle_toolbar" => Self::ToggleToolbar,
             "pin_toolbar" => Self::PinToolbar,
+            "view_mode_original" => Self::ViewModeOriginal,
+            "view_mode_adaptive" => Self::ViewModeAdaptive,
             _ => return None,
         })
     }
@@ -232,6 +242,8 @@ pub const ACTION_GROUPS: &[(&str, &[ShortcutAction])] = &[
     (
         "显示",
         &[
+            ShortcutAction::ViewModeOriginal,
+            ShortcutAction::ViewModeAdaptive,
             ShortcutAction::ToggleShowRemoteCursor,
             ShortcutAction::ToggleZoomCursor,
             ShortcutAction::ToggleFollowRemoteCursor,

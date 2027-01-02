@@ -193,6 +193,78 @@ pub struct PeerToolbarState {
     pub fraction_milli: Option<u16>,
 }
 
+/// 远程画面显示样式（参照 RustDesk `view-style` 的 `adaptive` / `original`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteViewStyle {
+    /// 原始比例：远端一个像素对应本机一个物理像素，超出画布时按滚动设置查看
+    Original,
+    /// 自适应：整幅画面等比缩放并居中显示在画布内
+    #[default]
+    Adaptive,
+}
+
+impl RemoteViewStyle {
+    pub const ALL: [Self; 2] = [Self::Adaptive, Self::Original];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Adaptive => "自适应",
+            Self::Original => "原始比例",
+        }
+    }
+}
+
+/// 原始比例画面超出画布时的滚动方式（参照 RustDesk `scroll-style`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteScrollStyle {
+    /// 自动：画面居中裁切，不显示滚动条也不边缘滚动
+    #[default]
+    Auto,
+    /// 滚动条：在画布右侧/底部显示可拖动滚动条
+    Bar,
+    /// 边缘滚动：鼠标移到画布边缘时自动滚动画面
+    Edge,
+}
+
+impl RemoteScrollStyle {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Bar, Self::Edge];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Bar => "滚动条",
+            Self::Edge => "边缘滚动",
+        }
+    }
+}
+
+/// 边缘滚动触发区域厚度（点击像素）下限、上限与默认值（参照 RustDesk `EdgeThicknessControl`）。
+pub const EDGE_SCROLL_THICKNESS_MIN: u16 = 20;
+pub const EDGE_SCROLL_THICKNESS_MAX: u16 = 150;
+pub const DEFAULT_EDGE_SCROLL_THICKNESS: u16 = 100;
+
+fn default_edge_scroll_thickness() -> u16 {
+    DEFAULT_EDGE_SCROLL_THICKNESS
+}
+
+/// 按对端保存的远程显示设置（对应 RustDesk `PeerConfig` 的 `view_style` /
+/// `scroll_style` / `edge_scroll_edge_thickness`，在会话工具栏修改时写入该对端配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerDisplayState {
+    /// 显示样式；缺省时回退到全局默认显示样式
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_style: Option<RemoteViewStyle>,
+    /// 滚动方式；缺省时回退到全局默认滚动方式
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_style: Option<RemoteScrollStyle>,
+    /// 边缘滚动触发厚度（像素）；缺省时回退到全局默认厚度
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_scroll_edge_thickness: Option<u16>,
+}
+
 /// 运行时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -319,6 +391,18 @@ pub struct AppConfig {
     /// 按对端设备码保存的远程工具栏会话状态（折叠/隐藏/停靠边缘与位置）
     #[serde(default)]
     pub peer_toolbar_states: HashMap<String, PeerToolbarState>,
+    /// 按对端设备码保存的远程显示设置（显示样式/滚动方式/边缘滚动厚度）
+    #[serde(default)]
+    pub peer_display_states: HashMap<String, PeerDisplayState>,
+    /// 新远程会话默认显示样式（参照 RustDesk 用户默认选项 `view_style`）
+    #[serde(default)]
+    pub view_style: RemoteViewStyle,
+    /// 新远程会话默认滚动方式（参照 RustDesk 用户默认选项 `scroll_style`）
+    #[serde(default)]
+    pub scroll_style: RemoteScrollStyle,
+    /// 新远程会话默认边缘滚动触发厚度（参照 RustDesk 用户默认选项 `edge-scroll-edge-thickness`）
+    #[serde(default = "default_edge_scroll_thickness")]
+    pub edge_scroll_edge_thickness: u16,
     /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
@@ -439,6 +523,10 @@ impl Default for AppConfig {
             collapse_toolbar: false,
             remote_menubar_pinned: false,
             peer_toolbar_states: HashMap::new(),
+            peer_display_states: HashMap::new(),
+            view_style: RemoteViewStyle::Adaptive,
+            scroll_style: RemoteScrollStyle::Auto,
+            edge_scroll_edge_thickness: DEFAULT_EDGE_SCROLL_THICKNESS,
             keyboard_mode: KeyboardMode::Translate,
             text_input_mode: true,
             keep_awake_outgoing: true,
@@ -475,6 +563,27 @@ impl AppConfig {
             .get(peer_key.trim())
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// 读取某个对端的显示设置；未保存过的字段保持 `None`，由调用方回退默认值。
+    pub fn peer_display_state(&self, peer_key: &str) -> PeerDisplayState {
+        self.peer_display_states
+            .get(peer_key.trim())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 把某个对端的显示设置写回配置（仅修改对应设备条目，不影响其他对端）。
+    pub fn set_peer_display_state(&mut self, peer_key: &str, state: PeerDisplayState) {
+        let key = peer_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        if state == PeerDisplayState::default() {
+            self.peer_display_states.remove(key);
+        } else {
+            self.peer_display_states.insert(key.to_string(), state);
+        }
     }
 
     /// 把某个对端的工具栏状态写回配置（仅修改对应设备条目，不影响其他对端）。
@@ -1252,6 +1361,95 @@ mod tests {
         assert!(ToolbarEdge::Bottom.is_horizontal());
         assert!(!ToolbarEdge::Left.is_horizontal());
         assert!(!ToolbarEdge::Right.is_horizontal());
+    }
+
+    #[test]
+    fn 显示样式与滚动设置默认值及持久化() {
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.view_style, RemoteViewStyle::Adaptive);
+        assert_eq!(cfg.scroll_style, RemoteScrollStyle::Auto);
+        assert_eq!(
+            cfg.edge_scroll_edge_thickness,
+            DEFAULT_EDGE_SCROLL_THICKNESS
+        );
+        assert!(cfg.peer_display_states.is_empty());
+
+        let path = temp_path("display-config");
+        let mut custom = cfg.clone();
+        custom.view_style = RemoteViewStyle::Original;
+        custom.scroll_style = RemoteScrollStyle::Edge;
+        custom.edge_scroll_edge_thickness = 60;
+        custom.set_peer_display_state(
+            "peer-a",
+            PeerDisplayState {
+                view_style: Some(RemoteViewStyle::Original),
+                scroll_style: Some(RemoteScrollStyle::Bar),
+                edge_scroll_edge_thickness: Some(150),
+            },
+        );
+        custom.set_peer_display_state(
+            "peer-b",
+            PeerDisplayState {
+                view_style: Some(RemoteViewStyle::Adaptive),
+                scroll_style: None,
+                edge_scroll_edge_thickness: None,
+            },
+        );
+        custom.save(&path).unwrap();
+        let loaded = AppConfig::load(&path);
+        assert_eq!(loaded, custom);
+        assert_eq!(
+            loaded.peer_display_state("peer-a").scroll_style,
+            Some(RemoteScrollStyle::Bar)
+        );
+        assert_eq!(
+            loaded
+                .peer_display_state("peer-a")
+                .edge_scroll_edge_thickness,
+            Some(150)
+        );
+        assert_eq!(
+            loaded.peer_display_state("peer-b").view_style,
+            Some(RemoteViewStyle::Adaptive)
+        );
+        assert_eq!(loaded.peer_display_state("peer-b").scroll_style, None);
+        assert_eq!(
+            loaded.peer_display_state("peer-unknown"),
+            PeerDisplayState::default()
+        );
+        let _ = fs::remove_file(&path);
+
+        for style in RemoteViewStyle::ALL {
+            let json = serde_json::to_string(&style).unwrap();
+            let back: RemoteViewStyle = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, style);
+        }
+        for style in RemoteScrollStyle::ALL {
+            let json = serde_json::to_string(&style).unwrap();
+            let back: RemoteScrollStyle = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, style);
+        }
+        assert_eq!(
+            serde_json::to_string(&RemoteViewStyle::Original).unwrap(),
+            "\"original\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteViewStyle::Adaptive).unwrap(),
+            "\"adaptive\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteScrollStyle::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteScrollStyle::Bar).unwrap(),
+            "\"bar\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteScrollStyle::Edge).unwrap(),
+            "\"edge\""
+        );
     }
 
     #[test]
