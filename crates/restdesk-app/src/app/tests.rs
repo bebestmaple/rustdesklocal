@@ -144,7 +144,8 @@ fn id白名单文本支持多种分隔与通配符并拒绝控制字符() {
 #[test]
 fn 新连接独立窗口仅影响桌面会话() {
     use super::windows::{
-        session_window_title, session_window_viewport_id, should_open_in_new_window,
+        session_window_title, session_window_viewport_id, should_check_existing_session,
+        should_open_in_new_window,
     };
     use restdesk_protocol::ConnType;
 
@@ -179,6 +180,12 @@ fn 新连接独立窗口仅影响桌面会话() {
     );
     assert_eq!(session_window_title("", ""), "远程会话 - RustDeskLocal");
     assert_ne!(session_window_viewport_id(1), session_window_viewport_id(2));
+    // 参照 RustDesk `windows.length > 1 || !openInTabs`：标签页模式且只有主窗口时
+    // 不检查已有会话；关闭标签页或存在独立/非活动窗口时优先复用同对端会话。
+    assert!(!should_check_existing_session(true, false));
+    assert!(should_check_existing_session(true, true));
+    assert!(should_check_existing_session(false, false));
+    assert!(should_check_existing_session(false, true));
 }
 
 #[test]

@@ -1547,6 +1547,16 @@ impl SessionView {
         &self.info.device_id
     }
 
+    /// 当前连接使用的远端地址（IP:端口）。
+    pub fn remote_addr(&self) -> &str {
+        self.session.remote_addr()
+    }
+
+    /// 当前连接的会话类型（桌面、文件传输、摄像头、终端、端口转发或 RDP）。
+    pub fn conn_type(&self) -> restdesk_protocol::ConnType {
+        self.info.conn_type
+    }
+
     /// 远程终端会话重连信息：`(被控端地址, 持久终端服务编号)`；
     /// 非远程终端、非持久模式或尚未分配编号时返回 None。
     pub fn terminal_reconnect_info(&self) -> Option<(String, String)> {

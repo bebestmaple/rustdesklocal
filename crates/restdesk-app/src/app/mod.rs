@@ -251,6 +251,8 @@ pub struct RustDeskLocalApp {
     active_session: Option<u64>,
     /// 最近获得焦点的独立会话窗口（用于多窗口时决定哪个会话同步本机剪贴板）
     focused_detached_session: Option<u64>,
+    /// 已隐藏、可被新独立会话窗口复用的窗口槽位（参照 RustDesk `_inactiveWindows`）
+    inactive_detached_windows: Vec<u64>,
     /// 下一个远程会话标签 id
     next_session_id: u64,
     connect_dialog: Option<ConnectDialog>,
@@ -542,6 +544,7 @@ impl RustDeskLocalApp {
             sessions: Vec::new(),
             active_session: None,
             focused_detached_session: None,
+            inactive_detached_windows: Vec::new(),
             next_session_id: 1,
             connect_dialog: None,
             windows_session_dialog: None,

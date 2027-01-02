@@ -16,6 +16,8 @@ pub(super) struct SessionTab {
     pub reconnect: Option<ConnectOptions>,
     /// 是否在独立窗口中打开（`enable-open-new-connections-in-tabs` 关闭时的新桌面连接）
     pub detached_window: bool,
+    /// 独立会话窗口槽位 id（用于 viewport 标识；关闭窗口后槽位进入非活动池可被复用）
+    pub window_slot: Option<u64>,
 }
 
 /// 标签栏交互动作（绘制结束后统一执行，避免与标签状态借用冲突）。
@@ -172,13 +174,20 @@ impl RustDeskLocalApp {
         reconnect: Option<ConnectOptions>,
         detached_window: bool,
     ) {
+        let window_slot = if detached_window {
+            Some(self.acquire_detached_window_slot(ctx, id))
+        } else {
+            None
+        };
         if detached_window {
-            view.set_own_viewport_id(Some(super::windows::session_window_viewport_id(id)));
+            let slot = window_slot.unwrap_or(id);
+            view.set_own_viewport_id(Some(super::windows::session_window_viewport_id(slot)));
             self.sessions.push(SessionTab {
                 id,
                 view,
                 reconnect,
                 detached_window: true,
+                window_slot,
             });
             self.focused_detached_session = Some(id);
             ctx.request_repaint();
@@ -190,6 +199,7 @@ impl RustDeskLocalApp {
             view,
             reconnect,
             detached_window: false,
+            window_slot: None,
         });
         self.active_session = Some(id);
         ctx.request_repaint();
@@ -228,17 +238,29 @@ impl RustDeskLocalApp {
         let Some(index) = self.sessions.iter().position(|t| t.id == id) else {
             return;
         };
+        if self
+            .windows_session_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.tab_id == id)
+        {
+            self.windows_session_dialog = None;
+        }
         if self.sessions[index].detached_window {
+            let slot = self.sessions[index].window_slot.unwrap_or(id);
             let mut tab = self.sessions.remove(index);
             if self.focused_detached_session == Some(id) {
                 self.focused_detached_session = None;
             }
-            // 独立窗口会话使用其自身 viewport 退出全屏并释放输入，再关闭窗口
+            // 独立窗口会话关闭时参照 RustDesk 隐藏子窗口并保留窗口槽位，
+            // 释放输入与全屏后以隐藏状态留在非活动窗口池，供后续新连接复用。
             tab.view.deactivate_ui(ctx);
             ctx.send_viewport_cmd_to(
-                super::windows::session_window_viewport_id(id),
-                egui::ViewportCommand::Close,
+                super::windows::session_window_viewport_id(slot),
+                egui::ViewportCommand::Visible(false),
             );
+            if !self.inactive_detached_windows.contains(&slot) {
+                self.inactive_detached_windows.push(slot);
+            }
             ctx.request_repaint();
             return;
         }

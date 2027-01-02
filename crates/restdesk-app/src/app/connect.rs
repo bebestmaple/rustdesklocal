@@ -25,6 +25,52 @@ pub(super) fn windows_reconnect_action(
     }
 }
 
+/// 绘制 Windows 登录会话选择模态框，返回 `(选中的会话编号, 是否继续显示)`。
+fn windows_session_dialog_modal(
+    ctx: &egui::Context,
+    dialog: &WindowsSessionDialog,
+) -> (Option<u32>, bool) {
+    let mut chosen: Option<u32> = None;
+    let mut cancel = false;
+    let modal = egui::Modal::new(Id::unique((
+        "restdesk-windows-session-dialog",
+        dialog.tab_id,
+    )))
+    .show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.label(
+            RichText::new("发现多个 Windows 登录会话")
+                .strong()
+                .size(16.0),
+        );
+        ui.add_space(6.0);
+        ui.label(theme::muted("请选择要共享的桌面会话："));
+        for s in &dialog.sessions {
+            let label = if s.sid == dialog.current_sid {
+                format!("{}（当前）", s.name)
+            } else {
+                s.name.clone()
+            };
+            if ui.button(label).clicked() {
+                chosen = Some(s.sid);
+            }
+        }
+        ui.add_space(6.0);
+        if ui.button("取消").clicked() {
+            cancel = true;
+        }
+    });
+    (chosen, !cancel && !modal.should_close())
+}
+
+/// 在独立会话窗口的界面上下文中绘制 Windows 会话选择对话框。
+pub(super) fn show_windows_session_dialog_in_view(
+    ui: &mut egui::Ui,
+    dialog: &WindowsSessionDialog,
+) -> (Option<u32>, bool) {
+    windows_session_dialog_modal(ui.ctx(), dialog)
+}
+
 impl RustDeskLocalApp {
     /// 某个会话在按对端持久化工具栏状态时使用的键：优先设备码，空时回退主机名。
     pub(super) fn session_toolbar_peer_key(view: &SessionView) -> String {
@@ -522,6 +568,48 @@ impl RustDeskLocalApp {
         }
     }
 
+    /// 参照 RustDesk `newSession`：开启新标签页且没有其他远程窗口时不检查重复；
+    /// 关闭标签页选项或已有独立/非活动窗口时，优先聚焦同对端已有会话而不重复连接。
+    fn try_focus_existing_from_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        dialog: &ConnectDialog,
+    ) -> bool {
+        let Ok(addr) = parse_target(dialog.addr.trim(), DEFAULT_CONTROL_PORT) else {
+            return false;
+        };
+        let conn_type = if dialog.view_camera {
+            restdesk_protocol::ConnType::ViewCamera
+        } else if dialog.file_transfer {
+            restdesk_protocol::ConnType::FileTransfer
+        } else if dialog.terminal {
+            restdesk_protocol::ConnType::Terminal
+        } else if dialog.rdp {
+            restdesk_protocol::ConnType::Rdp
+        } else if dialog.port_forward {
+            restdesk_protocol::ConnType::PortForward
+        } else {
+            restdesk_protocol::ConnType::Desktop
+        };
+        let open_in_tabs = self.cfg.enable_open_new_connections_in_tabs
+            || conn_type != restdesk_protocol::ConnType::Desktop;
+        let has_other_windows = self.sessions.iter().any(|t| t.detached_window)
+            || !self.inactive_detached_windows.is_empty();
+        if !super::windows::should_check_existing_session(open_in_tabs, has_other_windows) {
+            return false;
+        }
+        let addr_text = addr.to_string();
+        let Some(id) = self.find_existing_session(&addr_text, conn_type) else {
+            return false;
+        };
+        if self.focus_existing_session(ctx, id) {
+            self.push_toast("已切换到该设备的现有会话", false);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 提交连接对话框：解析地址并在后台线程连接（避免阻塞界面）。
     pub(super) fn submit_connect(&mut self, dialog: &mut ConnectDialog) {
         if self.conn_mode.is_incoming_only() {
@@ -764,37 +852,29 @@ impl RustDeskLocalApp {
     }
 
     /// 显示多 Windows 登录会话选择对话框（参照 RustDesk “Multiple Windows sessions found”）。
+    /// 独立窗口会话的对话框在其自身窗口中绘制，主窗口只处理标签页会话。
     pub(super) fn show_windows_session_dialog(&mut self, ctx: &egui::Context) {
+        if self.windows_session_dialog.as_ref().is_some_and(|dialog| {
+            self.sessions
+                .iter()
+                .any(|tab| tab.id == dialog.tab_id && tab.detached_window)
+        }) {
+            return;
+        }
         let Some(dialog) = self.windows_session_dialog.take() else {
             return;
         };
-        let mut chosen: Option<u32> = None;
-        let mut cancel = false;
-        let modal =
-            egui::Modal::new(Id::unique("restdesk-windows-session-dialog")).show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(
-                    RichText::new("发现多个 Windows 登录会话")
-                        .strong()
-                        .size(16.0),
-                );
-                ui.add_space(6.0);
-                ui.label(theme::muted("请选择要共享的桌面会话："));
-                for s in &dialog.sessions {
-                    let label = if s.sid == dialog.current_sid {
-                        format!("{}（当前）", s.name)
-                    } else {
-                        s.name.clone()
-                    };
-                    if ui.button(label).clicked() {
-                        chosen = Some(s.sid);
-                    }
-                }
-                ui.add_space(6.0);
-                if ui.button("取消").clicked() {
-                    cancel = true;
-                }
-            });
+        let (chosen, keep) = windows_session_dialog_modal(ctx, &dialog);
+        self.finish_windows_session_dialog(dialog, chosen, keep);
+    }
+
+    /// 处理 Windows 登录会话选择结果；`keep` 为真时保留对话框等待下次绘制。
+    pub(super) fn finish_windows_session_dialog(
+        &mut self,
+        dialog: WindowsSessionDialog,
+        chosen: Option<u32>,
+        keep: bool,
+    ) {
         if let Some(sid) = chosen {
             let reconnect_options = self
                 .sessions
@@ -828,7 +908,7 @@ impl RustDeskLocalApp {
             }
             return;
         }
-        if !cancel && !modal.should_close() {
+        if keep {
             self.windows_session_dialog = Some(dialog);
         }
     }
@@ -1149,8 +1229,10 @@ impl RustDeskLocalApp {
                 // 用户取消：关闭对话框
             }
             2 => {
-                self.submit_connect(&mut dialog);
-                self.connect_dialog = Some(dialog);
+                if !self.try_focus_existing_from_dialog(ctx, &dialog) {
+                    self.submit_connect(&mut dialog);
+                    self.connect_dialog = Some(dialog);
+                }
             }
             _ => {
                 self.connect_dialog = Some(dialog);
