@@ -958,6 +958,8 @@ pub struct SessionView {
     detached_fullscreen: HashSet<u32>,
     /// 用于在会话销毁时关闭剩余独立窗口
     egui_ctx: egui::Context,
+    /// 会话所在的独立顶层窗口（`None` 表示位于主窗口标签页中）
+    own_viewport_id: Option<egui::ViewportId>,
     /// 当前画质参数
     fps: u8,
     quality: u8,
@@ -1254,6 +1256,7 @@ impl SessionView {
             detached_displays: Vec::new(),
             detached_fullscreen: HashSet::new(),
             egui_ctx: ctx.clone(),
+            own_viewport_id: None,
             displays,
             fps,
             quality,
@@ -1568,6 +1571,20 @@ impl SessionView {
         std::mem::take(&mut self.pending_clipboard_broadcasts)
     }
 
+    /// 标记本会话所在的独立顶层窗口（关闭或退出全屏时需向该窗口发送命令）。
+    pub fn set_own_viewport_id(&mut self, viewport_id: Option<egui::ViewportId>) {
+        self.own_viewport_id = viewport_id;
+    }
+
+    /// 向本会话所在窗口发送全屏命令（独立窗口使用其自身 viewport id，标签页使用当前窗口）。
+    fn send_fullscreen_command(&self, ctx: &egui::Context, fullscreen: bool) {
+        if let Some(viewport_id) = self.own_viewport_id {
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Fullscreen(fullscreen));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+        }
+    }
+
     pub fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
@@ -1598,7 +1615,7 @@ impl SessionView {
         self.input_owner = None;
         if self.fullscreen {
             self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.send_fullscreen_command(ctx, false);
         }
     }
 

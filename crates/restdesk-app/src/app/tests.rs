@@ -142,6 +142,46 @@ fn id白名单文本支持多种分隔与通配符并拒绝控制字符() {
 }
 
 #[test]
+fn 新连接独立窗口仅影响桌面会话() {
+    use super::windows::{
+        session_window_title, session_window_viewport_id, should_open_in_new_window,
+    };
+    use restdesk_protocol::ConnType;
+
+    // 默认在标签页中打开：任何连接类型都不开独立窗口
+    for conn_type in [
+        ConnType::Desktop,
+        ConnType::ViewCamera,
+        ConnType::FileTransfer,
+        ConnType::Terminal,
+        ConnType::PortForward,
+        ConnType::Rdp,
+    ] {
+        assert!(!should_open_in_new_window(true, conn_type));
+    }
+    // 关闭“在新标签页中打开新连接”后：仅桌面远程连接使用独立窗口
+    assert!(should_open_in_new_window(false, ConnType::Desktop));
+    for conn_type in [
+        ConnType::ViewCamera,
+        ConnType::FileTransfer,
+        ConnType::Terminal,
+        ConnType::PortForward,
+        ConnType::Rdp,
+    ] {
+        assert!(
+            !should_open_in_new_window(false, conn_type),
+            "{conn_type:?} 应继续使用标签页"
+        );
+    }
+    assert_eq!(
+        session_window_title("123456789", "DESKTOP-A"),
+        "123456789@DESKTOP-A - RustDeskLocal"
+    );
+    assert_eq!(session_window_title("", ""), "远程会话 - RustDeskLocal");
+    assert_ne!(session_window_viewport_id(1), session_window_viewport_id(2));
+}
+
+#[test]
 fn 关闭多个标签确认规则参照rustdesk() {
     use super::tabs::should_confirm_closing_tabs;
     assert!(!should_confirm_closing_tabs(0, true));

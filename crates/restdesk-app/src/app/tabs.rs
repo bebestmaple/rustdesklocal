@@ -14,6 +14,8 @@ pub(super) struct SessionTab {
     pub view: SessionView,
     /// 建立本会话时的连接参数（仅内存保存，用于 Windows 会话切换后的自动重连）
     pub reconnect: Option<ConnectOptions>,
+    /// 是否在独立窗口中打开（`enable-open-new-connections-in-tabs` 关闭时的新桌面连接）
+    pub detached_window: bool,
 }
 
 /// 标签栏交互动作（绘制结束后统一执行，避免与标签状态借用冲突）。
@@ -160,19 +162,34 @@ impl RustDeskLocalApp {
         id
     }
 
-    /// 添加一个已连接的远程会话标签并切换到它。
+    /// 添加一个已连接的远程会话：默认成为主窗口标签并切换到它；
+    /// `detached_window` 为真时在独立窗口中打开且不改变主窗口当前标签。
     pub(super) fn add_session_tab(
         &mut self,
         ctx: &egui::Context,
         id: u64,
-        view: SessionView,
+        mut view: SessionView,
         reconnect: Option<ConnectOptions>,
+        detached_window: bool,
     ) {
+        if detached_window {
+            view.set_own_viewport_id(Some(super::windows::session_window_viewport_id(id)));
+            self.sessions.push(SessionTab {
+                id,
+                view,
+                reconnect,
+                detached_window: true,
+            });
+            self.focused_detached_session = Some(id);
+            ctx.request_repaint();
+            return;
+        }
         self.deactivate_active_session(ctx);
         self.sessions.push(SessionTab {
             id,
             view,
             reconnect,
+            detached_window: false,
         });
         self.active_session = Some(id);
         ctx.request_repaint();
@@ -194,7 +211,10 @@ impl RustDeskLocalApp {
             return;
         }
         if let Some(target) = id
-            && !self.sessions.iter().any(|t| t.id == target)
+            && !self
+                .sessions
+                .iter()
+                .any(|t| t.id == target && !t.detached_window)
         {
             return;
         }
@@ -203,12 +223,31 @@ impl RustDeskLocalApp {
         ctx.request_repaint();
     }
 
-    /// 关闭并销毁指定会话标签，必要时把活动标签转移到相邻标签或主页。
+    /// 关闭并销毁指定远程会话：主窗口标签会话需要转移活动标签，独立窗口会话直接关闭窗口。
     pub(super) fn close_session(&mut self, ctx: &egui::Context, id: u64) {
         let Some(index) = self.sessions.iter().position(|t| t.id == id) else {
             return;
         };
-        let ids: Vec<u64> = self.sessions.iter().map(|t| t.id).collect();
+        if self.sessions[index].detached_window {
+            let mut tab = self.sessions.remove(index);
+            if self.focused_detached_session == Some(id) {
+                self.focused_detached_session = None;
+            }
+            // 独立窗口会话使用其自身 viewport 退出全屏并释放输入，再关闭窗口
+            tab.view.deactivate_ui(ctx);
+            ctx.send_viewport_cmd_to(
+                super::windows::session_window_viewport_id(id),
+                egui::ViewportCommand::Close,
+            );
+            ctx.request_repaint();
+            return;
+        }
+        let ids: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter(|t| !t.detached_window)
+            .map(|t| t.id)
+            .collect();
         let was_active = self.active_session == Some(id);
         let next_active = active_after_close(&ids, self.active_session, id);
         let mut tab = self.sessions.remove(index);
@@ -237,7 +276,7 @@ impl RustDeskLocalApp {
                     if draw_tab_chip(ui, "主页", active.is_none(), false, None, true).0 {
                         action = Some(TabBarAction::Select(None));
                     }
-                    for tab in &self.sessions {
+                    for tab in self.sessions.iter().filter(|t| !t.detached_window) {
                         let full_label = tab_label(tab.view.device_id(), tab.view.host_name());
                         let text = truncate_tab_label(&full_label, 28);
                         let selected = active == Some(tab.id);

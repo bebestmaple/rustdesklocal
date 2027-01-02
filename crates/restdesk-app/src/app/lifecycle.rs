@@ -165,13 +165,20 @@ impl RustDeskLocalApp {
                 self.start_update_check();
             }
         }
-        // 轮询全部会话标签：后台标签也持续消费画面/事件，只有活动标签参与本机剪贴板同步
+        // 轮询全部远程会话：后台标签与独立窗口也持续消费画面/事件；
+        // 仅主窗口当前标签或最近获得焦点的独立窗口会话参与本机剪贴板双向同步
         let active = self.active_session;
+        let focused_detached = self.focused_detached_session;
         let mut ended_sessions: Vec<(u64, String)> = Vec::new();
         let mut switch_back_ids: Vec<u64> = Vec::new();
         let mut clipboard_broadcasts: Vec<(u64, MultiClipboardsContent)> = Vec::new();
         for tab in &mut self.sessions {
-            tab.view.poll(ctx, active == Some(tab.id));
+            let clipboard_active = if tab.detached_window {
+                focused_detached == Some(tab.id)
+            } else {
+                active == Some(tab.id)
+            };
+            tab.view.poll(ctx, clipboard_active);
             for content in tab.view.take_clipboard_broadcasts() {
                 clipboard_broadcasts.push((tab.id, content));
             }
@@ -404,7 +411,7 @@ impl RustDeskLocalApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "当前有 {} 个远程会话标签，退出应用将断开全部设备。",
+                    "当前有 {} 个远程会话，退出应用将断开全部设备。",
                     self.sessions.len()
                 ));
                 ui.add_space(6.0);
@@ -664,6 +671,8 @@ impl RustDeskLocalApp {
         };
         new_cfg.only_allow_conn_window_open = self.settings_only_allow_conn_window_open;
         new_cfg.confirm_closing_tabs = self.settings_confirm_closing_tabs;
+        new_cfg.enable_open_new_connections_in_tabs =
+            self.settings_enable_open_new_connections_in_tabs;
         new_cfg.sync_clipboard_between_sessions = self.settings_sync_clipboard_between_sessions;
         new_cfg.terminal_clipboard_write = if self.settings_terminal_clipboard_write {
             crate::config::TerminalClipboardWritePermission::Allowed

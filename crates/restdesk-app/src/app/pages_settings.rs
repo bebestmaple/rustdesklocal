@@ -156,6 +156,18 @@ impl RustDeskLocalApp {
                             });
                             ui.checkbox(&mut self.settings_keep_awake_outgoing, "传出会话期间保持屏幕常亮");
                             ui.checkbox(&mut self.settings_keep_awake_incoming, "传入会话期间保持屏幕常亮");
+                            if self.conn_mode != ConnectionMode::IncomingOnly {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.settings_enable_open_new_connections_in_tabs,
+                                        "在新标签页中打开新连接",
+                                    );
+                                    theme::help_icon(
+                                        ui,
+                                        "参照 RustDesk：开启时新的桌面远程连接在主窗口标签页中打开；关闭时每个新的桌面远程连接在独立窗口中打开，文件传输、查看摄像头、终端和端口转发始终使用标签页。",
+                                    );
+                                });
+                            }
                             ui.horizontal(|ui| {
                                 ui.checkbox(
                                     &mut self.settings_remove_wallpaper_incoming,

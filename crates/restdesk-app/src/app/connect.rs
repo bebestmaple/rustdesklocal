@@ -111,7 +111,13 @@ impl RustDeskLocalApp {
                         pending.target_sid,
                         action
                     );
-                    self.add_session_tab(ctx, id, view, Some(pending.options.clone()));
+                    self.add_session_tab(
+                        ctx,
+                        id,
+                        view,
+                        Some(pending.options.clone()),
+                        pending.detached_window,
+                    );
                     match action {
                         WindowsReconnectAction::AutoSelect => {
                             if let Some(tab) = self.sessions.iter().find(|t| t.id == id) {
@@ -264,7 +270,11 @@ impl RustDeskLocalApp {
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
-                self.add_session_tab(ctx, id, view, None);
+                let detached_window = super::windows::should_open_in_new_window(
+                    self.cfg.enable_open_new_connections_in_tabs,
+                    info.conn_type,
+                );
+                self.add_session_tab(ctx, id, view, None, detached_window);
                 self.push_toast("已切换控制端", false);
             }
             Ok(Err(e)) => {
@@ -424,7 +434,11 @@ impl RustDeskLocalApp {
                 if self.cfg.auto_record_outgoing {
                     view.auto_start_recording();
                 }
-                self.add_session_tab(ctx, id, view, Some(reconnect_options));
+                let detached_window = super::windows::should_open_in_new_window(
+                    self.cfg.enable_open_new_connections_in_tabs,
+                    info.conn_type,
+                );
+                self.add_session_tab(ctx, id, view, Some(reconnect_options), detached_window);
                 if let Some(ws) = info.windows_sessions.as_ref()
                     && ws.sessions.len() > 1
                 {
@@ -761,6 +775,7 @@ impl RustDeskLocalApp {
                             options,
                             target_sid: sid,
                             attempts: 1,
+                            detached_window: tab.detached_window,
                             state: WindowsReconnectState::WaitingDisconnect {
                                 tab_id: dialog.tab_id,
                                 disconnected_at: None,

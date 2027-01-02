@@ -177,6 +177,7 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "auto_disconnect_timeout_minutes": cfg.auto_disconnect_timeout_minutes,
         "only_allow_conn_window_open": cfg.only_allow_conn_window_open,
         "confirm_closing_tabs": cfg.confirm_closing_tabs,
+        "enable_open_new_connections_in_tabs": cfg.enable_open_new_connections_in_tabs,
         "sync_clipboard_between_sessions": cfg.sync_clipboard_between_sessions,
         "terminal_clipboard_write": cfg.terminal_clipboard_write.as_str(),
         "fixed_password_configured": !cfg.fixed_password.is_empty(),
@@ -631,6 +632,7 @@ mod tests {
         assert!(text.contains("\"id_whitelist_count\": 1"));
         assert!(text.contains("\"unlock_pin_configured\": true"));
         assert!(text.contains("\"sync_clipboard_between_sessions\": true"));
+        assert!(text.contains("\"enable_open_new_connections_in_tabs\": true"));
         assert!(text.contains("C:\\Users\\[用户]\\x"));
         let _ = fs::remove_dir_all(&dir);
     }

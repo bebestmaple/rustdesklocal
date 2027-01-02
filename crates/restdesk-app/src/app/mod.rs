@@ -33,6 +33,7 @@ mod pages_settings;
 mod pages_shortcuts;
 mod tabs;
 mod util;
+mod windows;
 
 use tabs::SessionTab;
 use util::error_banner;
@@ -198,6 +199,8 @@ struct WindowsSessionReconnect {
     options: ConnectOptions,
     target_sid: u32,
     attempts: u8,
+    /// 原会话是否位于独立窗口（重连后保持同样的窗口位置）
+    detached_window: bool,
     state: WindowsReconnectState,
 }
 
@@ -244,8 +247,10 @@ pub struct RustDeskLocalApp {
     tab: Tab,
     /// 已打开的远程会话标签页（参照 RustDesk 多会话标签页）
     sessions: Vec<SessionTab>,
-    /// 当前选中的远程会话 id；`None` 表示显示主页
+    /// 当前选中的远程会话 id；`None` 表示显示主页（独立窗口会话不会成为活动标签）
     active_session: Option<u64>,
+    /// 最近获得焦点的独立会话窗口（用于多窗口时决定哪个会话同步本机剪贴板）
+    focused_detached_session: Option<u64>,
     /// 下一个远程会话标签 id
     next_session_id: u64,
     connect_dialog: Option<ConnectDialog>,
@@ -293,6 +298,8 @@ pub struct RustDeskLocalApp {
     settings_only_allow_conn_window_open: bool,
     /// 设置页：关闭多个远程标签前确认（对应 RustDesk `enable-confirm-closing-tabs`）
     settings_confirm_closing_tabs: bool,
+    /// 设置页：在新标签页中打开新连接（关闭后桌面连接使用独立窗口）
+    settings_enable_open_new_connections_in_tabs: bool,
     /// 设置页：会话间同步剪贴板（对应 RustDesk `allow-sync-clipboard-between-sessions`）
     settings_sync_clipboard_between_sessions: bool,
     /// 设置页：允许终端应用通过 OSC 52 复制到剪贴板（对应 RustDesk `allow-terminal-clipboard-write`）
@@ -464,6 +471,7 @@ impl RustDeskLocalApp {
             },
             settings_only_allow_conn_window_open: cfg.only_allow_conn_window_open,
             settings_confirm_closing_tabs: cfg.confirm_closing_tabs,
+            settings_enable_open_new_connections_in_tabs: cfg.enable_open_new_connections_in_tabs,
             settings_sync_clipboard_between_sessions: cfg.sync_clipboard_between_sessions,
             settings_terminal_clipboard_write: matches!(
                 cfg.terminal_clipboard_write,
@@ -533,6 +541,7 @@ impl RustDeskLocalApp {
             tab: initial_tab,
             sessions: Vec::new(),
             active_session: None,
+            focused_detached_session: None,
             next_session_id: 1,
             connect_dialog: None,
             windows_session_dialog: None,
@@ -572,6 +581,7 @@ impl Drop for RustDeskLocalApp {
         // 先断开全部远程会话，再停止本地被控端与发现服务，释放端口
         self.sessions.clear();
         self.active_session = None;
+        self.focused_detached_session = None;
         self.switch_connecting = None;
         self.stop_local_discovery();
         self.stop_local_host();
@@ -595,10 +605,12 @@ impl eframe::App for RustDeskLocalApp {
         self.tick(&ctx);
         // 被控端文字聊天窗口在主界面与远程会话界面均可显示
         self.show_host_chat(&ctx);
-        // 新建连接对话框打开时暂停所有会话（含独立显示器窗口）的键鼠转发
+        // 新建连接对话框打开时暂停主窗口标签会话的键鼠转发；独立窗口会话保持独立交互
         let input_blocked = self.connect_dialog.is_some();
         for tab in &mut self.sessions {
-            tab.view.set_input_blocked(input_blocked);
+            if !tab.detached_window {
+                tab.view.set_input_blocked(input_blocked);
+            }
         }
 
         // 多会话标签栏：主窗口全屏时隐藏标签栏，退出全屏后恢复
@@ -606,7 +618,8 @@ impl eframe::App for RustDeskLocalApp {
         let active_fullscreen = active_id
             .and_then(|id| self.sessions.iter().find(|t| t.id == id))
             .is_some_and(|tab| tab.view.is_main_fullscreen());
-        if !self.sessions.is_empty() && !active_fullscreen {
+        let attached_tab_count = self.sessions.iter().filter(|t| !t.detached_window).count();
+        if attached_tab_count > 0 && !active_fullscreen {
             self.show_session_tabs(ui, &ctx);
         }
 
@@ -644,81 +657,7 @@ impl eframe::App for RustDeskLocalApp {
         }
 
         if let Some((id, action, host_name)) = session_action {
-            match action {
-                SessionAction::None => {}
-                SessionAction::Disconnect => {
-                    self.close_session(&ctx, id);
-                    self.push_toast(
-                        if host_name.trim().is_empty() {
-                            "已断开远程连接".to_string()
-                        } else {
-                            format!("已断开与 {host_name} 的连接")
-                        },
-                        false,
-                    );
-                }
-                SessionAction::SwitchSides => self.request_switch_sides_for(&ctx, id, false),
-                SessionAction::VideoCodecPreference(preference) => {
-                    self.cfg.video_codec_preference = preference;
-                    self.settings_video_codec_preference = preference;
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存视频编解码器偏好失败: {e}");
-                    }
-                }
-                SessionAction::HardwareCodec(enabled) => {
-                    self.cfg.hardware_codec = enabled;
-                    self.settings_hardware_codec = enabled;
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存硬件编解码开关失败: {e}");
-                    }
-                }
-                SessionAction::I444(enabled) => {
-                    self.cfg.i444 = enabled;
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存 4:4:4 真彩色开关失败: {e}");
-                    }
-                }
-                SessionAction::CollapseToolbar(collapsed) => {
-                    self.cfg.collapse_toolbar = collapsed;
-                    self.settings_collapse_toolbar = collapsed;
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存工具栏折叠状态失败: {e}");
-                    }
-                }
-                SessionAction::ToolbarDock(edge, fraction_milli) => {
-                    let edge = if self.cfg.allow_multi_edge_toolbar_dock {
-                        edge
-                    } else {
-                        crate::config::ToolbarEdge::Top
-                    };
-                    self.cfg.remote_menubar_edge = edge;
-                    self.cfg.remote_menubar_fraction_milli = fraction_milli.min(1000);
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存工具栏停靠位置失败: {e}");
-                    }
-                }
-                SessionAction::ToolbarPinned(pinned) => {
-                    self.cfg.remote_menubar_pinned = pinned;
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存工具栏固定状态失败: {e}");
-                    }
-                }
-                SessionAction::TerminalClipboardWrite(enabled) => {
-                    let policy = if enabled {
-                        TerminalClipboardWritePermission::Allowed
-                    } else {
-                        TerminalClipboardWritePermission::Denied
-                    };
-                    self.cfg.terminal_clipboard_write = policy;
-                    self.settings_terminal_clipboard_write = enabled;
-                    for tab in &mut self.sessions {
-                        tab.view.set_terminal_clipboard_write_policy(policy);
-                    }
-                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
-                        log::warn!("保存终端剪贴板写入授权失败: {e}");
-                    }
-                }
-            }
+            self.handle_session_action(&ctx, id, action, &host_name);
         }
         if individual_windows_changed {
             if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
@@ -726,12 +665,15 @@ impl eframe::App for RustDeskLocalApp {
             }
         }
 
-        // 非活动会话已打开的独立显示器窗口继续渲染，允许同时查看多个远程显示器
+        // 非活动标签页已打开的独立显示器窗口继续渲染，允许同时查看多个远程显示器；
+        // 独立窗口会话自身会在下面统一渲染，不再由后台标签循环重复渲染
         for tab in &mut self.sessions {
-            if Some(tab.id) != self.active_session {
+            if Some(tab.id) != self.active_session && !tab.detached_window {
                 tab.view.show_detached_windows(&ctx);
             }
         }
+        // 在主窗口之外打开的新连接独立窗口（参照 RustDesk 多窗口模型）
+        self.show_detached_session_windows(&ctx);
 
         self.show_connect_dialog(&ctx);
         self.show_rdp_settings_dialog(&ctx);
@@ -740,6 +682,93 @@ impl eframe::App for RustDeskLocalApp {
         self.show_toast(&ctx);
         // 定期唤醒界面线程：窗口隐藏到托盘期间也能及时同步发现列表、处理会话与托盘事件
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    }
+}
+
+impl RustDeskLocalApp {
+    /// 统一处理主窗口标签与独立窗口会话返回的界面动作。
+    fn handle_session_action(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        action: SessionAction,
+        host_name: &str,
+    ) {
+        match action {
+            SessionAction::None => {}
+            SessionAction::Disconnect => {
+                self.close_session(ctx, id);
+                self.push_toast(
+                    if host_name.trim().is_empty() {
+                        "已断开远程连接".to_string()
+                    } else {
+                        format!("已断开与 {host_name} 的连接")
+                    },
+                    false,
+                );
+            }
+            SessionAction::SwitchSides => self.request_switch_sides_for(ctx, id, false),
+            SessionAction::VideoCodecPreference(preference) => {
+                self.cfg.video_codec_preference = preference;
+                self.settings_video_codec_preference = preference;
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存视频编解码器偏好失败: {e}");
+                }
+            }
+            SessionAction::HardwareCodec(enabled) => {
+                self.cfg.hardware_codec = enabled;
+                self.settings_hardware_codec = enabled;
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存硬件编解码开关失败: {e}");
+                }
+            }
+            SessionAction::I444(enabled) => {
+                self.cfg.i444 = enabled;
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存 4:4:4 真彩色开关失败: {e}");
+                }
+            }
+            SessionAction::CollapseToolbar(collapsed) => {
+                self.cfg.collapse_toolbar = collapsed;
+                self.settings_collapse_toolbar = collapsed;
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存工具栏折叠状态失败: {e}");
+                }
+            }
+            SessionAction::ToolbarDock(edge, fraction_milli) => {
+                let edge = if self.cfg.allow_multi_edge_toolbar_dock {
+                    edge
+                } else {
+                    crate::config::ToolbarEdge::Top
+                };
+                self.cfg.remote_menubar_edge = edge;
+                self.cfg.remote_menubar_fraction_milli = fraction_milli.min(1000);
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存工具栏停靠位置失败: {e}");
+                }
+            }
+            SessionAction::ToolbarPinned(pinned) => {
+                self.cfg.remote_menubar_pinned = pinned;
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存工具栏固定状态失败: {e}");
+                }
+            }
+            SessionAction::TerminalClipboardWrite(enabled) => {
+                let policy = if enabled {
+                    TerminalClipboardWritePermission::Allowed
+                } else {
+                    TerminalClipboardWritePermission::Denied
+                };
+                self.cfg.terminal_clipboard_write = policy;
+                self.settings_terminal_clipboard_write = enabled;
+                for tab in &mut self.sessions {
+                    tab.view.set_terminal_clipboard_write_policy(policy);
+                }
+                if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                    log::warn!("保存终端剪贴板写入授权失败: {e}");
+                }
+            }
+        }
     }
 }
 

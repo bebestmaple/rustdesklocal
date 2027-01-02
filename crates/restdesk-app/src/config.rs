@@ -266,6 +266,10 @@ pub struct AppConfig {
     /// 关闭多个远程标签前确认（参照 RustDesk 的 `enable-confirm-closing-tabs`，默认开启）
     #[serde(default = "default_true")]
     pub confirm_closing_tabs: bool,
+    /// 在新标签页中打开新连接（参照 RustDesk `enable-open-new-connections-in-tabs`，默认开启；
+    /// 关闭后每个新的桌面远程连接在独立窗口中打开，文件传输/摄像头/终端/端口转发仍使用标签页）
+    #[serde(default = "default_true")]
+    pub enable_open_new_connections_in_tabs: bool,
     /// 终端应用通过 OSC 52 写入剪贴板的本地授权（参照 RustDesk `allow-terminal-clipboard-write`）
     #[serde(default)]
     pub terminal_clipboard_write: TerminalClipboardWritePermission,
@@ -417,6 +421,7 @@ impl Default for AppConfig {
             auto_disconnect_timeout_minutes: 10,
             only_allow_conn_window_open: false,
             confirm_closing_tabs: true,
+            enable_open_new_connections_in_tabs: true,
             terminal_clipboard_write: TerminalClipboardWritePermission::Unconfigured,
             sync_clipboard_between_sessions: false,
             share_rdp: true,
@@ -1139,11 +1144,31 @@ mod tests {
         assert!(c.hardware_codec, "默认应启用硬件编解码");
         assert!(c.fixed_password.is_empty());
         assert!(!c.allow_multi_edge_toolbar_dock);
+        assert!(c.enable_open_new_connections_in_tabs);
+        assert!(c.confirm_closing_tabs);
         assert!(!c.allow_monitor_switch_min_toolbar);
         assert!(!c.collapse_toolbar);
         assert!(!c.remote_menubar_pinned);
         assert_eq!(c.remote_menubar_edge, ToolbarEdge::Top);
         assert_eq!(c.remote_menubar_fraction_milli, 500);
+    }
+
+    #[test]
+    fn 新连接标签页选项默认开启且可关闭持久化() {
+        // 旧配置缺少 enable_open_new_connections_in_tabs 时默认在标签页中打开
+        let legacy = r#"{"device_id":"123456789","control_port":21118,"discovery_port":21117,"fps":15,"quality":70}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.enable_open_new_connections_in_tabs);
+
+        let path = temp_path("open-new-connections-in-tabs");
+        let mut custom = cfg.clone();
+        custom.enable_open_new_connections_in_tabs = false;
+        custom.save(&path).unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("\"enable_open_new_connections_in_tabs\": false"));
+        let loaded = AppConfig::load(&path);
+        assert!(!loaded.enable_open_new_connections_in_tabs);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

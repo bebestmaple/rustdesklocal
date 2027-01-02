@@ -849,7 +849,7 @@ impl SessionView {
     /// 切换全屏（通知窗口层）。
     pub(super) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        self.send_fullscreen_command(ctx, self.fullscreen);
     }
 
     /// 切换某个独立显示器窗口的全屏状态（只影响该子窗口，不影响主窗口）。
