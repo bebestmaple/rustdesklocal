@@ -1643,14 +1643,18 @@ impl SessionView {
     }
 
     /// 修改自定义显示比例；参照 RustDesk `_applyScale`，修改时若当前不是自定义比例则同时切换过去。
+    /// 已在自定义比例下调整百分比时保留现有滚动偏移（仅样式变化才重置滚动）。
     pub(super) fn set_custom_scale_percent(&mut self, percent: u16) -> SessionAction {
         let percent = clamp_custom_scale_percent(percent as i32);
         if percent == self.custom_scale_percent && self.view_style == RemoteViewStyle::Custom {
             return SessionAction::None;
         }
+        let style_changed = self.view_style != RemoteViewStyle::Custom;
         self.custom_scale_percent = percent;
         self.view_style = RemoteViewStyle::Custom;
-        self.reset_remote_scroll();
+        if style_changed {
+            self.reset_remote_scroll();
+        }
         SessionAction::CustomScalePercent(percent)
     }
 
