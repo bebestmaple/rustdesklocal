@@ -54,12 +54,22 @@ impl SessionView {
                 }
             }
             ShortcutAction::ToggleShowRemoteCursor => {
-                self.show_remote_cursor = !self.show_remote_cursor;
-                self.set_notice(if self.show_remote_cursor {
-                    "已显示远端光标"
+                if self.follow_remote_cursor {
+                    self.set_notice("跟随远端光标时需要显示远端光标");
                 } else {
-                    "已隐藏远端光标"
-                });
+                    self.show_remote_cursor = !self.show_remote_cursor;
+                    self.set_notice(if self.show_remote_cursor {
+                        "已显示远端光标"
+                    } else {
+                        "已隐藏远端光标"
+                    });
+                }
+            }
+            ShortcutAction::ToggleFollowRemoteCursor => {
+                self.set_follow_remote_cursor(!self.follow_remote_cursor);
+            }
+            ShortcutAction::ToggleFollowRemoteWindow => {
+                self.set_follow_remote_window(!self.follow_remote_window);
             }
             ShortcutAction::ToggleShowMyCursor => {
                 self.set_show_my_cursor(!self.show_my_cursor);

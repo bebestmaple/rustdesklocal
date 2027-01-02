@@ -4679,6 +4679,81 @@ fn 远端光标位置与形状按变化增量同步() {
 }
 
 #[test]
+fn 跟随远端光标与窗口焦点在跨显示器时下发切换通知() {
+    let backend = TestBackend::new(64, 48).with_cursor(TestBackend::synthetic_cursor(32, 24, true));
+    let (mut host, state, addr) = start_test_host(&backend, "880027");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880027", "跟随测试主控端"))
+        .expect("连接被控端失败");
+    let _ = collect_events_for(&session, Duration::from_millis(150));
+    let follow_targets = |events: &[ClientEvent]| -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                ClientEvent::FollowCurrentDisplay(display) => Some(*display),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 开启“跟随远端光标”：先通知当前光标所在显示器（0 号），重复位置不重复通知
+    session
+        .send_follow_remote_cursor(true)
+        .expect("发送跟随远端光标选项失败");
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    assert_eq!(follow_targets(&events), vec![0]);
+    backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(10, 10, true)));
+    let events = collect_events_for(&session, Duration::from_millis(200));
+    assert!(
+        follow_targets(&events).is_empty(),
+        "光标仍在同一显示器时不应重复通知"
+    );
+
+    // 光标跨到 1 号显示器（x >= 64）：下发切换通知；继续在 1 号内移动不重复通知
+    backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(120, 40, true)));
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    assert_eq!(follow_targets(&events), vec![1]);
+    backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(150, 80, true)));
+    let events = collect_events_for(&session, Duration::from_millis(200));
+    assert!(follow_targets(&events).is_empty());
+
+    // 关闭“跟随远端光标”后光标回 0 号显示器不再通知
+    session
+        .send_follow_remote_cursor(false)
+        .expect("关闭跟随远端光标失败");
+    let _ = collect_events_for(&session, Duration::from_millis(150));
+    backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(20, 20, true)));
+    let events = collect_events_for(&session, Duration::from_millis(200));
+    assert!(
+        follow_targets(&events).is_empty(),
+        "关闭后不应再下发光标跟随通知"
+    );
+
+    // 开启“跟随远端窗口焦点”：前台窗口中心在 1 号显示器时通知切换，移到 0 号后再次通知
+    backend.set_focused_window_center(Some((120, 40)));
+    session
+        .send_follow_remote_window(true)
+        .expect("发送跟随远端窗口选项失败");
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    assert_eq!(follow_targets(&events), vec![1]);
+    backend.set_focused_window_center(Some((10, 10)));
+    let events = collect_events_for(&session, Duration::from_millis(250));
+    assert_eq!(follow_targets(&events), vec![0]);
+
+    // 关闭后窗口焦点再次变化不再通知
+    session
+        .send_follow_remote_window(false)
+        .expect("关闭跟随远端窗口失败");
+    let _ = collect_events_for(&session, Duration::from_millis(150));
+    backend.set_focused_window_center(Some((120, 40)));
+    let events = collect_events_for(&session, Duration::from_millis(200));
+    assert!(follow_targets(&events).is_empty());
+
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
 fn 文件传输与摄像头会话不发送远端光标帧() {
     // 独立文件传输会话：被控端不启动光标线程
     let backend = TestBackend::new(64, 48).with_cursor(TestBackend::synthetic_cursor(10, 10, true));

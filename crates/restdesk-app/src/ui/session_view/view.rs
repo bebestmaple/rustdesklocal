@@ -362,6 +362,23 @@ impl SessionView {
                             if reverse_resp.changed() {
                                 self.set_reverse_mouse_wheel(reverse);
                             }
+                            if self.can_follow_remote_display() {
+                                ui.separator();
+                                let mut follow_cursor = self.follow_remote_cursor;
+                                if ui
+                                    .checkbox(&mut follow_cursor, "跟随远端光标")
+                                    .changed()
+                                {
+                                    self.set_follow_remote_cursor(follow_cursor);
+                                }
+                                let mut follow_window = self.follow_remote_window;
+                                if ui
+                                    .checkbox(&mut follow_window, "跟随远端窗口焦点")
+                                    .changed()
+                                {
+                                    self.set_follow_remote_window(follow_window);
+                                }
+                            }
                         });
                         ui.menu_button("操作", |ui| {
                             if ui.button("切换控制端…").clicked() {
@@ -451,7 +468,21 @@ impl SessionView {
                     if file_copy_paste_resp.changed() {
                         self.set_file_copy_paste(file_copy_paste);
                     }
-                    ui.checkbox(&mut self.show_remote_cursor, "显示远端光标");
+                    let mut show_remote_cursor = self.show_remote_cursor;
+                    let show_remote_resp = ui
+                        .add_enabled_ui(!self.follow_remote_cursor, |ui| {
+                            ui.checkbox(&mut show_remote_cursor, "显示远端光标")
+                        })
+                        .inner;
+                    if show_remote_resp.changed() {
+                        self.show_remote_cursor = show_remote_cursor;
+                    }
+                    let show_remote_resp = if self.follow_remote_cursor {
+                        show_remote_resp.on_disabled_hover_text("跟随远端光标时需要显示远端光标")
+                    } else {
+                        show_remote_resp
+                    };
+                    let _ = show_remote_resp;
                     let mut show_my_cursor = self.show_my_cursor;
                     if ui
                         .checkbox(&mut show_my_cursor, "显示我的光标")

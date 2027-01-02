@@ -98,6 +98,7 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
             | Ok(ClientEvent::Privacy(_))
             | Ok(ClientEvent::PrivacyState { .. })
             | Ok(ClientEvent::Display(_))
+            | Ok(ClientEvent::FollowCurrentDisplay(_))
             | Ok(ClientEvent::DisplayList(_))
             | Ok(ClientEvent::PermissionsChanged(_))
             | Ok(ClientEvent::Chat(_))

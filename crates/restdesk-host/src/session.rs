@@ -41,13 +41,14 @@ use restdesk_protocol::message::{
     BlockInputState, ByeMsg, CLIPBOARD_FORMAT_EXCEL_XML, Challenge, ChatMsg, ClipboardEntry,
     ClipboardFormat, ConnType, CursorDataMsg, CursorPositionMsg, DirRequest, DisplayInfo,
     DisplayListMsg, DisplayMsg, DownloadStart, FileAccept, FileCancel, FileDone, FileOffer,
-    FilePullRequest, FileResult, InputEvent, MouseButton, MultiClipboardsMsg, PermissionInfoMsg,
-    PermissionKind, Permissions, PingMsg, PongMsg, PortForwardChannel, PrivacyMsg, QualityMsg,
-    RemoteClipboardFiles, RemoteFileEntry, SelectedSidMsg, SessionInfo, SessionOptionMsg,
-    SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalError,
-    TerminalResponseMsg, TestDelayMsg, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, WindowsSessions, WireMessage, decode_file_chunk,
-    decode_msg, encode_file_chunk, encode_msg, encode_video_payload,
+    FilePullRequest, FileResult, FollowCurrentDisplayMsg, InputEvent, MouseButton,
+    MultiClipboardsMsg, PermissionInfoMsg, PermissionKind, Permissions, PingMsg, PongMsg,
+    PortForwardChannel, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry,
+    SelectedSidMsg, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
+    SystemActionMsg, TerminalActionMsg, TerminalError, TerminalResponseMsg, TestDelayMsg,
+    VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg, VoiceCallRequestMsg,
+    VoiceCallResponseMsg, WindowsSessions, WireMessage, decode_file_chunk, decode_msg,
+    encode_file_chunk, encode_msg, encode_video_payload,
 };
 use restdesk_protocol::netaddr::is_lan_ip;
 use restdesk_recording::{RecorderSwitch, RecordingDirection};
@@ -1053,6 +1054,10 @@ pub fn handle_connection(
     };
     let cursor_argb = str2color(&cursor_color_source, 0xff);
     let mut whiteboard: Option<restdesk_platform::WhiteboardHandle> = None;
+    // 跟随远端光标/窗口焦点（参照 RustDesk follow-remote-cursor / follow-remote-window）：
+    // 主控端通过 SessionOption 实时开关，光标线程按开关检测显示器变化并下发 FollowCurrentDisplay。
+    let follow_remote_cursor = Arc::new(AtomicBool::new(false));
+    let follow_remote_window = Arc::new(AtomicBool::new(false));
     let producer: Option<thread::JoinHandle<()>> = if file_transfer || terminal || port_forward {
         None
     } else {
@@ -1309,10 +1314,20 @@ pub fn handle_connection(
             let backend = Arc::clone(&backend);
             let writer = Arc::clone(&writer);
             let stop = Arc::clone(&stop);
+            let displays = Arc::clone(&displays);
+            let follow_cursor_flag = Arc::clone(&follow_remote_cursor);
+            let follow_window_flag = Arc::clone(&follow_remote_window);
             thread::Builder::new()
                 .name("restdesk-host-cursor".to_string())
                 .spawn(move || {
-                    cursor_loop(&backend, &writer, &stop);
+                    cursor_loop(
+                        &backend,
+                        &writer,
+                        &stop,
+                        &displays,
+                        &follow_cursor_flag,
+                        &follow_window_flag,
+                    );
                 })
                 .map_err(|e| log::warn!("启动被控端光标线程失败: {e}"))
                 .ok()
@@ -1888,6 +1903,14 @@ pub fn handle_connection(
                                     }
                                 }
                             }
+                        }
+                        if let Some(enabled) = msg.follow_remote_cursor {
+                            follow_remote_cursor.store(enabled, Ordering::Relaxed);
+                            log::info!("主控端设置跟随远端光标：{enabled}");
+                        }
+                        if let Some(enabled) = msg.follow_remote_window {
+                            follow_remote_window.store(enabled, Ordering::Relaxed);
+                            log::info!("主控端设置跟随远端窗口焦点：{enabled}");
                         }
                     }
                 }
@@ -3305,11 +3328,52 @@ fn display_list_loop(
     }
 }
 
-fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &AtomicBool) {
+/// 返回虚拟桌面坐标点所在显示器的序号；跳过“全部显示器”合成项，屏幕外返回 `None`。
+/// 参照 RustDesk `handle_cursor_switch_display` 的矩形命中判定。
+fn display_index_at_point(displays: &[DisplayInfo], x: i32, y: i32) -> Option<u32> {
+    displays
+        .iter()
+        .find(|d| {
+            d.index != ALL_DISPLAYS_INDEX
+                && d.width > 0
+                && d.height > 0
+                && x >= d.origin_x
+                && y >= d.origin_y
+                && (x - d.origin_x) < d.width as i32
+                && (y - d.origin_y) < d.height as i32
+        })
+        .map(|d| d.index)
+}
+
+/// 发送“切换到指定显示器”通知（对应 RustDesk `Misc.follow_current_display`）。
+fn send_follow_current_display(writer: &Mutex<Conn>, display: u32) -> Result<(), ()> {
+    let msg = FollowCurrentDisplayMsg { display };
+    let bytes = encode_msg(&msg).map_err(|e| log::debug!("编码跟随显示器通知失败: {e}"))?;
+    write_locked(writer, FrameKind::FollowCurrentDisplay, &bytes)
+        .map_err(|e| log::debug!("发送跟随显示器通知失败（连接已断开）: {e}"))
+}
+
+/// 远端光标同步线程：持续发送光标位置与形状；当主控端开启「跟随远端光标」或
+/// 「跟随远端窗口焦点」时，检测光标/前台窗口所在显示器变化并下发切换通知。
+///
+/// 参照 RustDesk：光标跟随由服务端在收到光标位置时判定所在显示器，窗口跟随由
+/// 输入服务每 33ms 以 `GetForegroundWindow` 窗口矩形中心判定所在显示器；这里统一
+/// 放入 30ms 的光标轮询线程，两个开关各自记录上次已通知的显示器避免重复发送。
+fn cursor_loop(
+    backend: &Arc<dyn HostBackend>,
+    writer: &Mutex<Conn>,
+    stop: &AtomicBool,
+    displays: &Mutex<Vec<DisplayInfo>>,
+    follow_remote_cursor: &AtomicBool,
+    follow_remote_window: &AtomicBool,
+) {
     let mut last_pos: Option<(i32, i32, bool)> = None;
     let mut last_shape_id: Option<u64> = None;
+    let mut last_cursor_display: Option<u32> = None;
+    let mut last_window_display: Option<u32> = None;
     while !stop.load(Ordering::Relaxed) {
-        if let Some(snap) = backend.cursor_snapshot() {
+        let snap = backend.cursor_snapshot();
+        if let Some(snap) = &snap {
             let pos_key = (snap.x, snap.y, snap.visible);
             if last_pos != Some(pos_key) {
                 let msg = CursorPositionMsg {
@@ -3328,7 +3392,7 @@ fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &Atom
                     Err(e) => log::debug!("编码远端光标位置失败: {e}"),
                 }
             }
-            if let Some(shape) = snap.shape
+            if let Some(shape) = &snap.shape
                 && shape.is_valid()
             {
                 let id = shape.content_id();
@@ -3339,7 +3403,7 @@ fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &Atom
                         height: shape.height,
                         hot_x: shape.hot_x,
                         hot_y: shape.hot_y,
-                        rgba: shape.rgba,
+                        rgba: shape.rgba.clone(),
                     };
                     if msg.is_valid() {
                         match encode_msg(&msg) {
@@ -3356,6 +3420,45 @@ fn cursor_loop(backend: &Arc<dyn HostBackend>, writer: &Mutex<Conn>, stop: &Atom
                     } else {
                         log::debug!("忽略大小非法的远端光标形状: {id:#x}");
                     }
+                }
+            }
+        }
+        let track_cursor = follow_remote_cursor.load(Ordering::Relaxed);
+        let track_window = follow_remote_window.load(Ordering::Relaxed);
+        if !track_cursor {
+            last_cursor_display = None;
+        }
+        if !track_window {
+            last_window_display = None;
+        }
+        if track_cursor || track_window {
+            let list = lock_mutex(displays);
+            if track_cursor {
+                let target = snap
+                    .as_ref()
+                    .and_then(|s| display_index_at_point(&list, s.x, s.y));
+                if let Some(target) = target
+                    && last_cursor_display != Some(target)
+                {
+                    if send_follow_current_display(writer, target).is_err() {
+                        break;
+                    }
+                    log::info!("跟随远端光标所在显示器：{target}");
+                    last_cursor_display = Some(target);
+                }
+            }
+            if track_window {
+                let target = backend
+                    .focused_window_center()
+                    .and_then(|(x, y)| display_index_at_point(&list, x, y));
+                if let Some(target) = target
+                    && last_window_display != Some(target)
+                {
+                    if send_follow_current_display(writer, target).is_err() {
+                        break;
+                    }
+                    log::info!("跟随远端窗口焦点所在显示器：{target}");
+                    last_window_display = Some(target);
                 }
             }
         }
@@ -4330,5 +4433,57 @@ mod tests {
                 VideoCodec::H264
             );
         }
+    }
+
+    #[test]
+    fn 跟随显示器按虚拟桌面坐标命中屏幕矩形() {
+        let displays = vec![
+            DisplayInfo {
+                index: ALL_DISPLAYS_INDEX,
+                name: "全部显示器".to_string(),
+                width: 4480,
+                height: 1440,
+                origin_x: -1280,
+                origin_y: 0,
+                primary: false,
+            },
+            DisplayInfo {
+                index: 0,
+                name: "主显示器".to_string(),
+                width: 1920,
+                height: 1080,
+                origin_x: 0,
+                origin_y: 0,
+                primary: true,
+            },
+            DisplayInfo {
+                index: 1,
+                name: "左侧副屏".to_string(),
+                width: 1280,
+                height: 1024,
+                origin_x: -1280,
+                origin_y: 0,
+                primary: false,
+            },
+            DisplayInfo {
+                index: 2,
+                name: "下方副屏".to_string(),
+                width: 2560,
+                height: 360,
+                origin_x: 0,
+                origin_y: 1080,
+                primary: false,
+            },
+        ];
+        assert_eq!(display_index_at_point(&displays, 0, 0), Some(0));
+        assert_eq!(display_index_at_point(&displays, 1919, 1079), Some(0));
+        assert_eq!(display_index_at_point(&displays, 1920, 1079), None);
+        assert_eq!(display_index_at_point(&displays, -1280, 0), Some(1));
+        assert_eq!(display_index_at_point(&displays, -1, 1023), Some(1));
+        assert_eq!(display_index_at_point(&displays, -1, 1080), None);
+        assert_eq!(display_index_at_point(&displays, 100, 1080), Some(2));
+        assert_eq!(display_index_at_point(&displays, 100, 1440), None);
+        assert_eq!(display_index_at_point(&displays, -1280, 1080), None);
+        assert_eq!(display_index_at_point(&[], 0, 0), None);
     }
 }

@@ -1775,6 +1775,20 @@ pub struct SessionOptionMsg {
     pub show_my_cursor: Option<bool>,
     /// 是否阻止被控端本机用户输入（对应 RustDesk 的 `block-input` 选项）
     pub block_input: Option<bool>,
+    /// 是否跟随远端光标自动切换显示器（对应 RustDesk 的 `follow-remote-cursor`）
+    pub follow_remote_cursor: Option<bool>,
+    /// 是否跟随远端前台窗口自动切换显示器（对应 RustDesk 的 `follow-remote-window`）
+    pub follow_remote_window: Option<bool>,
+}
+
+/// 服务端 -> 客户端：跟随远端显示器切换。
+///
+/// 对应 RustDesk 的 `Misc.follow_current_display`：被控端发现远端光标或前台窗口
+/// 跨到另一块显示器时，通知主控端切换到 `display`（DisplayInfo.index）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FollowCurrentDisplayMsg {
+    /// 目标显示器序号（DisplayInfo.index）
+    pub display: u32,
 }
 
 /// 被控端回执：阻止本机用户输入的最终结果（参照 RustDesk `BackNotification.BlockInputState`）。

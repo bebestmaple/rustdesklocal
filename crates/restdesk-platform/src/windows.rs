@@ -58,8 +58,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use image::{ImageFormat, RgbaImage};
@@ -336,6 +336,26 @@ pub(crate) fn enumerate_monitors() -> Vec<MonitorRect> {
         }
     }
     list
+}
+
+/// 返回当前前台窗口矩形中心点（虚拟桌面坐标）；无前台窗口或 API 失败返回 `None`。
+///
+/// 参照 RustDesk `get_focused_display`：以窗口中心归属判断窗口所在显示器。
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        Some((
+            rect.left + (rect.right - rect.left) / 2,
+            rect.top + (rect.bottom - rect.top) / 2,
+        ))
+    }
 }
 
 /// 枚举显示器列表，供协议握手时下发给主控端做多显示器切换。

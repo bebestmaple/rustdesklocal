@@ -99,6 +99,10 @@ pub trait HostBackend: Send + Sync {
     fn list_displays(&self) -> Vec<DisplayInfo> {
         Vec::new()
     }
+    /// 返回当前前台窗口矩形中心点（虚拟桌面坐标），用于“跟随远端窗口焦点”。
+    fn focused_window_center(&self) -> Option<(i32, i32)> {
+        None
+    }
     /// 为一次会话按序号创建显示器采集源（默认回退到主显示器）。
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         let _ = index;
@@ -288,6 +292,10 @@ impl HostBackend for SystemBackend {
 
     fn list_displays(&self) -> Vec<DisplayInfo> {
         list_displays().unwrap_or_default()
+    }
+
+    fn focused_window_center(&self) -> Option<(i32, i32)> {
+        restdesk_platform::focused_window_center()
     }
 
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {

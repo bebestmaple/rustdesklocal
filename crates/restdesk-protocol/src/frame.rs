@@ -127,6 +127,9 @@ pub enum FrameKind {
     VirtualDisplay = 54,
     /// 客户端 -> 服务端：选择要共享的 Windows 登录会话（参照 RustDesk `Misc.selected_sid`）
     SelectedSid = 55,
+    /// 服务端 -> 客户端：跟随远端显示器切换提示（参照 RustDesk `Misc.follow_current_display`，
+    /// 用于“跟随远端光标/跟随远端窗口焦点”）
+    FollowCurrentDisplay = 56,
 }
 
 impl FrameKind {
@@ -181,6 +184,7 @@ impl FrameKind {
             53 => Some(Self::BackNotification),
             54 => Some(Self::VirtualDisplay),
             55 => Some(Self::SelectedSid),
+            56 => Some(Self::FollowCurrentDisplay),
             _ => None,
         }
     }
@@ -367,6 +371,8 @@ mod tests {
             FrameKind::PortForwardChannel,
             FrameKind::BackNotification,
             FrameKind::VirtualDisplay,
+            FrameKind::SelectedSid,
+            FrameKind::FollowCurrentDisplay,
         ] {
             assert_eq!(FrameKind::from_u8(kind.as_u8()), Some(kind));
         }

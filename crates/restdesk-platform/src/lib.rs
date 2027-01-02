@@ -94,6 +94,15 @@ pub use whiteboard::{
 };
 pub use window::is_main_window_open;
 
+/// 返回当前前台窗口矩形中心点（虚拟桌面坐标，用于跟随远端窗口焦点切换显示器）。
+#[cfg(windows)]
+pub use windows::focused_window_center;
+/// 非 Windows 平台不支持前台窗口跟踪。
+#[cfg(not(windows))]
+pub fn focused_window_center() -> Option<(i32, i32)> {
+    None
+}
+
 /// 平台能力错误。
 #[derive(Debug)]
 pub enum PlatformError {

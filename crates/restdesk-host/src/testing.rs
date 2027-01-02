@@ -40,6 +40,8 @@ pub struct TestBackend {
     camera_created: Arc<AtomicUsize>,
     /// 合成鼠标光标快照（默认 `None`，不产生远端光标帧）
     cursor: Arc<Mutex<Option<CursorSnapshot>>>,
+    /// 测试替身：前台窗口矩形中心点（虚拟桌面坐标，用于跟随远端窗口焦点）
+    focused_window_center: Arc<Mutex<Option<(i32, i32)>>>,
     /// 白板覆盖层记录事件（测试观测“显示我的光标”）
     whiteboard_events: Arc<Mutex<Vec<WhiteboardEvent>>>,
     /// 测试观测：当前是否处于阻止本机用户输入状态
@@ -116,6 +118,7 @@ impl TestBackend {
             cameras: Vec::new(),
             camera_created: Arc::new(AtomicUsize::new(0)),
             cursor: Arc::new(Mutex::new(None)),
+            focused_window_center: Arc::new(Mutex::new(None)),
             whiteboard_events: Arc::new(Mutex::new(Vec::new())),
             block_input_active: Arc::new(AtomicBool::new(false)),
             block_input_calls: Arc::new(Mutex::new(Vec::new())),
@@ -218,6 +221,13 @@ impl TestBackend {
     pub fn set_cursor_snapshot(&self, snapshot: Option<CursorSnapshot>) {
         if let Ok(mut guard) = self.cursor.lock() {
             *guard = snapshot;
+        }
+    }
+
+    /// 设置测试替身的前台窗口中心点（虚拟桌面坐标）。
+    pub fn set_focused_window_center(&self, center: Option<(i32, i32)>) {
+        if let Ok(mut guard) = self.focused_window_center.lock() {
+            *guard = center;
         }
     }
 
@@ -640,6 +650,13 @@ impl HostBackend for TestBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn focused_window_center(&self) -> Option<(i32, i32)> {
+        self.focused_window_center
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     fn supports_camera(&self) -> bool {

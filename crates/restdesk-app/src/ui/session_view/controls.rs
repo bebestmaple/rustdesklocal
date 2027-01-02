@@ -571,6 +571,67 @@ impl SessionView {
         });
     }
 
+    /// 是否显示并允许切换“跟随远端光标/远端窗口焦点”（参照 RustDesk `toolbarCursor` 条件：
+    /// 多显示器、当前不是“全部显示器”、非独立显示器多窗口模式）。
+    pub(super) fn can_follow_remote_display(&self) -> bool {
+        if self.view_camera || self.file_transfer || self.terminal || self.port_forward {
+            return false;
+        }
+        if self.displays_as_individual_windows
+            || self.current_display == restdesk_protocol::ALL_DISPLAYS_INDEX
+        {
+            return false;
+        }
+        self.real_display_count() > 1
+    }
+
+    /// 切换“跟随远端光标所在显示器”（参照 RustDesk `follow-remote-cursor`）。
+    ///
+    /// 开启时若“显示远端光标”已关闭则自动重新打开，与 RustDesk 行为一致。
+    pub(super) fn set_follow_remote_cursor(&mut self, enabled: bool) {
+        if self.follow_remote_cursor == enabled {
+            return;
+        }
+        if enabled && !self.can_follow_remote_display() {
+            self.set_notice("需要连接多台显示器且当前为单个显示器视图");
+            return;
+        }
+        if let Err(e) = self.session.send_follow_remote_cursor(enabled) {
+            self.set_notice(format!("切换跟随远端光标失败：{e}"));
+            return;
+        }
+        self.follow_remote_cursor = enabled;
+        if enabled && !self.show_remote_cursor {
+            self.show_remote_cursor = true;
+        }
+        self.set_notice(if enabled {
+            "已开启跟随远端光标：光标移到其它显示器时自动切换"
+        } else {
+            "已关闭跟随远端光标"
+        });
+    }
+
+    /// 切换“跟随远端窗口焦点所在显示器”（参照 RustDesk `follow-remote-window`）。
+    pub(super) fn set_follow_remote_window(&mut self, enabled: bool) {
+        if self.follow_remote_window == enabled {
+            return;
+        }
+        if enabled && !self.can_follow_remote_display() {
+            self.set_notice("需要连接多台显示器且当前为单个显示器视图");
+            return;
+        }
+        if let Err(e) = self.session.send_follow_remote_window(enabled) {
+            self.set_notice(format!("切换跟随远端窗口焦点失败：{e}"));
+            return;
+        }
+        self.follow_remote_window = enabled;
+        self.set_notice(if enabled {
+            "已开启跟随远端窗口焦点：前台窗口切到其它显示器时自动切换"
+        } else {
+            "已关闭跟随远端窗口焦点"
+        });
+    }
+
     /// 切换是否阻止被控端本机用户输入（参照 RustDesk 的 block-input 选项）。
     pub(super) fn toggle_block_input(&mut self) {
         if !self.block_input_allowed {

@@ -1266,6 +1266,8 @@ fn 会话选项报文保留未设置语义() {
         lock_after_session_end: Some(true),
         show_my_cursor: Some(true),
         block_input: Some(true),
+        follow_remote_cursor: Some(true),
+        follow_remote_window: Some(false),
     };
     assert_eq!(
         decode_msg::<SessionOptionMsg>(&encode_msg(&msg).unwrap()).unwrap(),
@@ -1281,6 +1283,8 @@ fn 会话选项报文保留未设置语义() {
     assert_eq!(unset.lock_after_session_end, None);
     assert_eq!(unset.show_my_cursor, None);
     assert_eq!(unset.block_input, None);
+    assert_eq!(unset.follow_remote_cursor, None);
+    assert_eq!(unset.follow_remote_window, None);
     let explicit_false: SessionOptionMsg = decode_msg(&[0x08, 0x00]).unwrap();
     assert_eq!(explicit_false.lock_after_session_end, Some(false));
     let explicit_true: SessionOptionMsg = decode_msg(&[0x08, 0x01]).unwrap();
@@ -1295,6 +1299,28 @@ fn 会话选项报文保留未设置语义() {
     assert_eq!(block_false.lock_after_session_end, None);
     let block_true: SessionOptionMsg = decode_msg(&[0x18, 0x01]).unwrap();
     assert_eq!(block_true.block_input, Some(true));
+    let follow_cursor: SessionOptionMsg = decode_msg(&[0x20, 0x01]).unwrap();
+    assert_eq!(follow_cursor.follow_remote_cursor, Some(true));
+    assert_eq!(follow_cursor.follow_remote_window, None);
+    let follow_window: SessionOptionMsg = decode_msg(&[0x28, 0x01]).unwrap();
+    assert_eq!(follow_window.follow_remote_window, Some(true));
+    assert_eq!(follow_window.follow_remote_cursor, None);
+}
+
+#[test]
+fn 跟随远端显示器切换报文_protobuf_往返() {
+    use crate::message::FollowCurrentDisplayMsg;
+    let msg = FollowCurrentDisplayMsg { display: 2 };
+    // 线上格式对齐 RustDesk Misc.follow_current_display：字段 1 为目标显示器序号
+    assert_eq!(encode_msg(&msg).unwrap(), vec![0x08, 0x02]);
+    assert_eq!(
+        decode_msg::<FollowCurrentDisplayMsg>(&[0x08, 0x02]).unwrap(),
+        msg
+    );
+    assert_eq!(
+        decode_msg::<FollowCurrentDisplayMsg>(&[]).unwrap(),
+        FollowCurrentDisplayMsg { display: 0 }
+    );
 }
 
 #[test]

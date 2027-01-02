@@ -36,15 +36,15 @@ use restdesk_protocol::message::{
     Challenge, ChatMsg, ClipboardEntry, ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg,
     CursorPositionMsg, DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg,
     DownloadStart, FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
-    InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA, MultiClipboardsMsg, OpenTerminal,
-    OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardChannel,
-    PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal,
-    SelectedSidMsg, SessionInfo, SessionOptionMsg, SwitchSidesMsg, SystemActionKind,
-    SystemActionMsg, TerminalActionMsg, TerminalData, TerminalResponseMsg, TestDelayMsg,
-    TrustGrant, VideoCodecKind, VideoCodecPreference, VideoCodecUpdateMsg, VirtualDisplayMsg,
-    VoiceCallRequestMsg, VoiceCallResponseMsg, compress_terminal_data, decode_file_chunk,
-    decode_msg, decode_video_payload, decompress_terminal_data, encode_file_chunk, encode_msg,
-    is_valid_switch_uuid,
+    FollowCurrentDisplayMsg, InputEvent, MAX_AUDIO_FRAME_DATA, MAX_FILE_CHUNK_DATA,
+    MultiClipboardsMsg, OpenTerminal, OwnedVideoFrame, PermissionInfoMsg, Permissions, PingMsg,
+    PongMsg, PortForwardChannel, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, ResizeTerminal, SelectedSidMsg, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalData, TerminalResponseMsg,
+    TestDelayMsg, TrustGrant, VideoCodecKind, VideoCodecPreference, VideoCodecUpdateMsg,
+    VirtualDisplayMsg, VoiceCallRequestMsg, VoiceCallResponseMsg, compress_terminal_data,
+    decode_file_chunk, decode_msg, decode_video_payload, decompress_terminal_data,
+    encode_file_chunk, encode_msg, is_valid_switch_uuid,
 };
 use restdesk_transport::{Conn, write_clipboard_payload};
 
@@ -700,6 +700,8 @@ pub enum ClientEvent {
     },
     /// 被控端已切换当前显示器
     Display(DisplayInfo),
+    /// 被控端通知切换到光标/前台窗口所在的显示器（参照 RustDesk `Misc.follow_current_display`）
+    FollowCurrentDisplay(u32),
     /// 被控端显示器/摄像头列表因热插拔或几何变化而更新
     DisplayList(Vec<DisplayInfo>),
     /// 被控端实时变更了本次会话的权限（参照 RustDesk 的 PermissionInfo）
@@ -1774,6 +1776,30 @@ impl ClientSession {
         .map_err(|e| format!("编码阻止用户输入选项失败：{e}"))?;
         write_locked(&self.writer, FrameKind::SessionOption, &payload)
             .map_err(|e| format!("发送阻止用户输入选项失败：{e}"))
+    }
+
+    /// 通知被控端开启/关闭「跟随远端光标」：光标跨显示器时自动切换当前查看的显示器
+    /// （参照 RustDesk `follow-remote-cursor`）。
+    pub fn send_follow_remote_cursor(&self, enabled: bool) -> Result<(), String> {
+        let payload = encode_msg(&SessionOptionMsg {
+            follow_remote_cursor: Some(enabled),
+            ..Default::default()
+        })
+        .map_err(|e| format!("编码跟随远端光标选项失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SessionOption, &payload)
+            .map_err(|e| format!("发送跟随远端光标选项失败：{e}"))
+    }
+
+    /// 通知被控端开启/关闭「跟随远端窗口焦点」：前台窗口切到其他显示器时自动切换当前查看的显示器
+    /// （参照 RustDesk `follow-remote-window`）。
+    pub fn send_follow_remote_window(&self, enabled: bool) -> Result<(), String> {
+        let payload = encode_msg(&SessionOptionMsg {
+            follow_remote_window: Some(enabled),
+            ..Default::default()
+        })
+        .map_err(|e| format!("编码跟随远端窗口选项失败：{e}"))?;
+        write_locked(&self.writer, FrameKind::SessionOption, &payload)
+            .map_err(|e| format!("发送跟随远端窗口选项失败：{e}"))
     }
 
     /// 向被控端发送一条文字聊天消息（参照 RustDesk 会话内文字聊天）。
@@ -3081,6 +3107,16 @@ fn reader_loop(
                                 current_display = info.index;
                                 current_info = Some(info.clone());
                                 let _ = tx.send(ClientEvent::Display(info));
+                            }
+                        }
+                    }
+                    FrameKind::FollowCurrentDisplay => {
+                        if let Ok(msg) = decode_msg::<FollowCurrentDisplayMsg>(&payload) {
+                            if tx
+                                .send(ClientEvent::FollowCurrentDisplay(msg.display))
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }

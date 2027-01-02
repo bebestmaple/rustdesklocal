@@ -805,6 +805,10 @@ pub struct SessionView {
     remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
     /// 会话内显示远端光标开关（快捷键 toggle_show_remote_cursor 切换）
     show_remote_cursor: bool,
+    /// 跟随远端光标所在显示器（参照 RustDesk `follow-remote-cursor`）
+    follow_remote_cursor: bool,
+    /// 跟随远端前台窗口所在显示器（参照 RustDesk `follow-remote-window`）
+    follow_remote_window: bool,
     /// 交换鼠标左右键（参照 RustDesk `swap-left-right-mouse`，工具条“鼠标”菜单与快捷键切换）
     swap_left_right_mouse: bool,
     /// 反转鼠标滚轮方向（参照 RustDesk `reverse mouse wheel`，工具条“鼠标”菜单与快捷键切换）
@@ -1102,6 +1106,8 @@ impl SessionView {
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
             show_remote_cursor: true,
+            follow_remote_cursor: false,
+            follow_remote_window: false,
             swap_left_right_mouse: false,
             reverse_mouse_wheel: false,
             input_blocked: false,
@@ -1444,6 +1450,16 @@ impl SessionView {
                 }
                 Ok(ClientEvent::CursorPosition { x, y, visible }) => {
                     self.remote_cursor = Some((x, y, visible));
+                }
+                Ok(ClientEvent::FollowCurrentDisplay(display)) => {
+                    // 参照 RustDesk `handleFollowCurrentDisplay`：全显示器合并视图与独立窗口模式忽略；
+                    // 目标显示器存在且不是当前显示器时直接切换到该显示器。
+                    if self.can_follow_remote_display()
+                        && display != self.current_display
+                        && self.displays.iter().any(|d| d.index == display)
+                    {
+                        self.select_display(ctx, display);
+                    }
                 }
                 Ok(ClientEvent::CursorData(msg)) => {
                     if !msg.is_valid() {

@@ -210,6 +210,10 @@ impl HostBackend for ServiceBackend {
         SystemBackend.list_displays()
     }
 
+    fn focused_window_center(&self) -> Option<(i32, i32)> {
+        SystemBackend.focused_window_center()
+    }
+
     fn create_screen_for(&self, index: u32) -> Result<Box<dyn ScreenSource>, PlatformError> {
         SystemBackend.create_screen_for(index)
     }

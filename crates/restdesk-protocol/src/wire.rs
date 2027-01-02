@@ -11,15 +11,16 @@ use crate::message::{
     BackNotificationMsg, BlockInputState, ByeMsg, Challenge, ChatMsg, ClipboardEntry,
     ClipboardFormat, CloseTerminal, ConnType, CursorDataMsg, CursorPositionMsg, DirEntryInfo,
     DirOp, DirRequest, DirResponse, DisplayInfo, DisplayListMsg, DisplayMsg, DownloadStart,
-    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult, InputEvent,
-    KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES, MAX_MULTI_CLIPBOARD_ENTRY_BYTES,
-    MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton, MultiClipboardsMsg, OpenTerminal,
-    PermissionInfoMsg, Permissions, PingMsg, PongMsg, PortForwardChannel, PortForwardClose,
-    PortForwardData, PortForwardOpen, PortForwardOpened, PortForwardWindowUpdate, PrivacyMode,
-    PrivacyMsg, QualityMsg, RemoteClipboardFiles, RemoteFileEntry, ResizeTerminal, SessionInfo,
-    SessionOptionMsg, SwitchSidesMsg, SystemActionKind, SystemActionMsg, TerminalActionMsg,
-    TerminalClosed, TerminalData, TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg,
-    TrustGrant, VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg,
+    FileAccept, FileCancel, FileDone, FileOffer, FilePullRequest, FileResult,
+    FollowCurrentDisplayMsg, InputEvent, KeyboardMode, MAX_MULTI_CLIPBOARD_ENTRIES,
+    MAX_MULTI_CLIPBOARD_ENTRY_BYTES, MAX_MULTI_CLIPBOARD_TOTAL_BYTES, MouseButton,
+    MultiClipboardsMsg, OpenTerminal, PermissionInfoMsg, Permissions, PingMsg, PongMsg,
+    PortForwardChannel, PortForwardClose, PortForwardData, PortForwardOpen, PortForwardOpened,
+    PortForwardWindowUpdate, PrivacyMode, PrivacyMsg, QualityMsg, RemoteClipboardFiles,
+    RemoteFileEntry, ResizeTerminal, SessionInfo, SessionOptionMsg, SwitchSidesMsg,
+    SystemActionKind, SystemActionMsg, TerminalActionMsg, TerminalClosed, TerminalData,
+    TerminalError, TerminalOpened, TerminalResponseMsg, TestDelayMsg, TrustGrant,
+    VerificationMethod, VideoCodecKind, VideoCodecUpdateMsg, VirtualDisplayMsg,
     VoiceCallRequestMsg, VoiceCallResponseMsg, WireMessage,
 };
 
@@ -1832,6 +1833,10 @@ struct SessionOptionMsgWire {
     show_my_cursor: Option<bool>,
     #[prost(bool, optional, tag = "3")]
     block_input: Option<bool>,
+    #[prost(bool, optional, tag = "4")]
+    follow_remote_cursor: Option<bool>,
+    #[prost(bool, optional, tag = "5")]
+    follow_remote_window: Option<bool>,
 }
 
 impl WireMessage for SessionOptionMsg {
@@ -1840,6 +1845,8 @@ impl WireMessage for SessionOptionMsg {
             lock_after_session_end: self.lock_after_session_end,
             show_my_cursor: self.show_my_cursor,
             block_input: self.block_input,
+            follow_remote_cursor: self.follow_remote_cursor,
+            follow_remote_window: self.follow_remote_window,
         })
     }
 
@@ -1849,6 +1856,30 @@ impl WireMessage for SessionOptionMsg {
             lock_after_session_end: wire.lock_after_session_end,
             show_my_cursor: wire.show_my_cursor,
             block_input: wire.block_input,
+            follow_remote_cursor: wire.follow_remote_cursor,
+            follow_remote_window: wire.follow_remote_window,
+        })
+    }
+}
+
+/// 线上格式对齐 RustDesk `Misc.follow_current_display`：字段 1 为目标显示器序号。
+#[derive(Clone, PartialEq, prost::Message)]
+struct FollowCurrentDisplayMsgWire {
+    #[prost(uint32, tag = "1")]
+    display: u32,
+}
+
+impl WireMessage for FollowCurrentDisplayMsg {
+    fn encode_protobuf(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode_proto(&FollowCurrentDisplayMsgWire {
+            display: self.display,
+        })
+    }
+
+    fn decode_protobuf(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let wire = decode_proto::<FollowCurrentDisplayMsgWire>(bytes)?;
+        Ok(Self {
+            display: wire.display,
         })
     }
 }
