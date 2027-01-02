@@ -454,7 +454,8 @@ fn 质量监测浮层格式化与_rustdesk_一致() {
     assert_eq!(format_quality_target_bitrate(None), "-");
     assert_eq!(format_quality_target_bitrate(Some(2073)), "2073kb");
 
-    assert_eq!(quality_chroma(VideoCodecKind::Jpeg), "-");
+    assert_eq!(quality_chroma(VideoCodecKind::Jpeg, false), "-");
+    assert_eq!(quality_chroma(VideoCodecKind::Jpeg, true), "-");
     for codec in [
         VideoCodecKind::H264,
         VideoCodecKind::Hevc,
@@ -462,8 +463,11 @@ fn 质量监测浮层格式化与_rustdesk_一致() {
         VideoCodecKind::Vp9,
         VideoCodecKind::Av1,
     ] {
-        assert_eq!(quality_chroma(codec), "4:2:0");
+        assert_eq!(quality_chroma(codec, false), "4:2:0");
     }
+    // 4:4:4 真彩色帧仅在 VP9/AV1 软件编码下产生
+    assert_eq!(quality_chroma(VideoCodecKind::Vp9, true), "4:4:4");
+    assert_eq!(quality_chroma(VideoCodecKind::Av1, true), "4:4:4");
 }
 
 #[test]

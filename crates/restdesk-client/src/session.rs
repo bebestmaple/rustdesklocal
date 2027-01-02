@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use restdesk_platform::audio_codec::VoiceCaptureHandle;
 use restdesk_platform::{
-    VideoCodec, VideoDecoder, create_video_decoder, supported_video_decode_codecs,
+    VideoChroma, VideoCodec, VideoDecoder, create_video_decoder, supported_video_decode_codecs,
 };
 use restdesk_protocol::EncryptionMode;
 use restdesk_protocol::auth::{compute_hmac_hex, random_hex};
@@ -123,6 +123,8 @@ struct VideoCodecRuntime {
     hardware_codec_enabled: bool,
     /// 当前主控端编解码器偏好
     preference: VideoCodecPreference,
+    /// 是否启用 4:4:4 真彩色（对应 RustDesk `i444` 选项，仅 VP9/AV1 生效）
+    prefer_i444: bool,
     /// 最近一次请求通告的候选编码列表（按主控端优先级）
     advertised: Vec<VideoCodecKind>,
     /// 当前允许接收的非 JPEG 编码（过渡期包含旧编码）
@@ -138,6 +140,7 @@ impl VideoCodecRuntime {
         enabled: bool,
         hardware_codec_enabled: bool,
         preference: VideoCodecPreference,
+        prefer_i444: bool,
         advertised: Vec<VideoCodecKind>,
         active: VideoCodecKind,
     ) -> Self {
@@ -145,6 +148,7 @@ impl VideoCodecRuntime {
             enabled,
             hardware_codec_enabled,
             preference,
+            prefer_i444: prefer_i444 && enabled,
             allowed: advertised.clone(),
             advertised,
             active,
@@ -222,6 +226,7 @@ fn decode_incoming_frame(
     owned.width = decoded.width as u16;
     owned.height = decoded.height as u16;
     owned.rgb = Some(decoded.rgb);
+    owned.chroma_444 = decoded.chroma == VideoChroma::I444;
     Ok(Some(owned))
 }
 
@@ -303,6 +308,8 @@ pub struct ConnectOptions {
     pub hardware_codec_enabled: bool,
     /// 主控端视频编解码器偏好（对应 RustDesk 的 `codec-preference`）
     pub video_codec_preference: VideoCodecPreference,
+    /// 是否请求 4:4:4 真彩色（对应 RustDesk 的 `i444` 选项，仅 VP9/AV1 软件编码生效）
+    pub prefer_i444: bool,
     /// 远程终端持久服务编号（重连时携带上次收到的 service_id；空表示新建）
     pub terminal_service_id: String,
     /// 远程终端是否请求断线后保留会话（参照 RustDesk terminal_persistent）
@@ -336,6 +343,7 @@ impl ConnectOptions {
             video_codecs_enabled: false,
             hardware_codec_enabled: true,
             video_codec_preference: VideoCodecPreference::Auto,
+            prefer_i444: false,
             terminal_service_id: String::new(),
             terminal_persistent: true,
             port_forward_host: String::new(),
@@ -371,6 +379,12 @@ impl ConnectOptions {
     /// 设置主控端编解码器偏好（默认自动，顺序 H.265 > H.264 > AV1 > VP9 > VP8）。
     pub fn with_video_codec_preference(mut self, preference: VideoCodecPreference) -> Self {
         self.video_codec_preference = preference;
+        self
+    }
+
+    /// 启用/关闭 4:4:4 真彩色（仅 VP9/AV1 软件编码生效，默认关闭）。
+    pub fn with_i444(mut self, enabled: bool) -> Self {
+        self.prefer_i444 = enabled;
         self
     }
 }
@@ -975,6 +989,7 @@ impl ClientSession {
             conn_type: options.conn_type,
             client_ephemeral_pub: client_ephemeral.public_hex(),
             video_codecs: advertised_video_codecs.clone(),
+            video_i444: options.video_codecs_enabled && options.prefer_i444,
             terminal_service_id: options.terminal_service_id.trim().to_string(),
             terminal_persistent: options.terminal_persistent,
             port_forward_host: pf_host,
@@ -1098,6 +1113,7 @@ impl ClientSession {
             options.video_codecs_enabled,
             options.hardware_codec_enabled,
             options.video_codec_preference,
+            options.prefer_i444,
             advertised_video_codecs,
             negotiated_video_codec,
         )));
@@ -1230,6 +1246,21 @@ impl ClientSession {
         lock_mutex(&self.video_codec_runtime).hardware_codec_enabled
     }
 
+    /// 本次会话是否启用了 4:4:4 真彩色偏好。
+    pub fn prefer_i444(&self) -> bool {
+        lock_mutex(&self.video_codec_runtime).prefer_i444
+    }
+
+    /// 会话内切换 4:4:4 真彩色（对应 RustDesk 显示选项中的 `i444` 开关）：
+    /// 重新通告候选编码与色度偏好，被控端按需重建 VP9/AV1 软件编码器。
+    pub fn send_i444(&self, enabled: bool) -> Result<(), String> {
+        let (preference, hardware_enabled) = {
+            let runtime = lock_mutex(&self.video_codec_runtime);
+            (runtime.preference, runtime.hardware_codec_enabled)
+        };
+        self.send_video_codec_update(preference, hardware_enabled, enabled)
+    }
+
     /// 会话内切换视频编解码器偏好（参照 RustDesk 在远程画面显示选项菜单中调整
     /// `codec-preference`）：按当前硬件编解码开关与本机解码能力重新生成候选顺序并通知被控端，
     /// 被控端立即重建编码器并继续推流，无需断开重连。
@@ -1248,6 +1279,17 @@ impl ClientSession {
         preference: VideoCodecPreference,
         hardware_codec_enabled: bool,
     ) -> Result<(), String> {
+        let prefer_i444 = self.prefer_i444();
+        self.send_video_codec_update(preference, hardware_codec_enabled, prefer_i444)
+    }
+
+    /// 统一发送候选编码与 4:4:4 色度偏好。
+    fn send_video_codec_update(
+        &self,
+        preference: VideoCodecPreference,
+        hardware_codec_enabled: bool,
+        prefer_i444: bool,
+    ) -> Result<(), String> {
         let mut runtime = lock_mutex(&self.video_codec_runtime);
         if !runtime.enabled {
             return Err("当前会话未启用视频编解码协商".to_string());
@@ -1257,13 +1299,14 @@ impl ClientSession {
         let supported = supported_video_decode_codecs();
         let advertised =
             build_advertised_video_codecs(preference, hardware_codec_enabled, &supported);
-        let msg = VideoCodecUpdateMsg::new(advertised);
+        let msg = VideoCodecUpdateMsg::new(advertised, prefer_i444);
         let payload = encode_msg(&msg).map_err(|e| e.to_string())?;
         write_locked(&self.writer, FrameKind::VideoCodecUpdate, &payload)
             .map_err(|e| e.to_string())?;
         let active = runtime.active;
         runtime.preference = preference;
         runtime.hardware_codec_enabled = hardware_codec_enabled;
+        runtime.prefer_i444 = prefer_i444;
         runtime.advertised = msg.codecs.clone();
         runtime.allowed = msg.codecs.clone();
         if active != VideoCodecKind::Jpeg && !runtime.allowed.contains(&active) {
@@ -3639,7 +3682,7 @@ mod tests {
         for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1] {
             let kind = platform_codec_to_kind(codec);
             assert_eq!(kind_to_platform_codec(kind), codec);
-            let mut encoder = create_video_encoder(codec, width, height, 30, 800)
+            let mut encoder = create_video_encoder(codec, width, height, 30, 800, false)
                 .unwrap_or_else(|e| panic!("创建 {} 编码器失败: {e}", codec.name()));
             let encoded = encoder
                 .encode_rgb(&rgb, width, height, 0, true)
@@ -3761,6 +3804,7 @@ mod tests {
             true,
             true,
             VideoCodecPreference::Auto,
+            false,
             vec![VideoCodecKind::H264, VideoCodecKind::Vp8],
             VideoCodecKind::H264,
         );
@@ -3795,6 +3839,7 @@ mod tests {
             false,
             true,
             VideoCodecPreference::Auto,
+            false,
             Vec::new(),
             VideoCodecKind::Jpeg,
         );

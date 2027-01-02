@@ -134,6 +134,7 @@ impl RustDeskLocalApp {
         // 切换回连沿用本机主控端的编解码器偏好与硬件开关
         opts.hardware_codec_enabled = self.cfg.hardware_codec;
         opts.video_codec_preference = self.cfg.video_codec_preference;
+        opts.prefer_i444 = self.cfg.i444;
         let peer_name = req.peer_name.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new()

@@ -145,18 +145,21 @@ struct StreamControl {
     force_jpeg: AtomicBool,
     /// 主控端当前请求的视频编码候选顺序（按优先级排列，空列表表示 JPEG）
     requested_codecs: Mutex<Vec<VideoCodecKind>>,
+    /// 主控端是否请求 4:4:4 真彩色（仅 VP9/AV1 生效）
+    prefer_i444: AtomicBool,
     /// 候选列表更新代数，推流线程据此清除编码失败回退记录并重试新请求
     codec_generation: AtomicU64,
 }
 
 impl StreamControl {
-    fn new(fps: u8, quality: u8, requested_codecs: Vec<VideoCodecKind>) -> Self {
+    fn new(fps: u8, quality: u8, requested_codecs: Vec<VideoCodecKind>, prefer_i444: bool) -> Self {
         Self {
             fps: AtomicU8::new(fps.clamp(1, 60)),
             quality: AtomicU8::new(quality.clamp(10, 95)),
             scale: AtomicU8::new(100),
             force_jpeg: AtomicBool::new(false),
             requested_codecs: Mutex::new(requested_codecs),
+            prefer_i444: AtomicBool::new(prefer_i444),
             codec_generation: AtomicU64::new(0),
         }
     }
@@ -170,11 +173,17 @@ impl StreamControl {
     }
 
     /// 应用主控端会话内发来的视频编码候选顺序（参照 RustDesk 的 `codec-preference` 实时切换）。
-    fn apply_video_codecs(&self, codecs: Vec<VideoCodecKind>) {
+    fn apply_video_codecs(&self, codecs: Vec<VideoCodecKind>, prefer_i444: bool) {
         *lock_mutex(&self.requested_codecs) = codecs;
+        self.prefer_i444.store(prefer_i444, Ordering::Relaxed);
         self.codec_generation.fetch_add(1, Ordering::Relaxed);
         // 用户主动重新选择编码后，允许重试此前失败回退过的新编码
         self.force_jpeg.store(false, Ordering::Relaxed);
+    }
+
+    /// 当前请求是否启用 4:4:4 真彩色。
+    fn prefer_i444(&self) -> bool {
+        self.prefer_i444.load(Ordering::Relaxed)
     }
 
     /// 按当前候选顺序与主控端回退请求计算应使用的编码。
@@ -798,6 +807,7 @@ pub fn handle_connection(
         state.fps(),
         state.quality(),
         req.video_codecs.clone(),
+        req.video_i444,
     ));
     let qos = Arc::new(Mutex::new(QosRuntime::new(
         state.adaptive_bitrate(),
@@ -1741,11 +1751,16 @@ pub fn handle_connection(
                         let codecs = msg.codecs;
                         let chosen = negotiate_video_codec(&codecs);
                         log::info!(
-                            "主控端请求会话内切换视频编码：候选 {:?}，选择 {:?}",
+                            "主控端请求会话内切换视频编码：候选 {:?}，选择 {:?}{}",
                             codecs,
-                            chosen
+                            chosen,
+                            if msg.prefer_i444 {
+                                "（4:4:4 真彩色）"
+                            } else {
+                                ""
+                            }
                         );
-                        ctl.apply_video_codecs(codecs);
+                        ctl.apply_video_codecs(codecs, msg.prefer_i444);
                     }
                     Err(e) => log::debug!("收到非法的视频编码更新请求: {e}"),
                 },
@@ -3537,9 +3552,10 @@ fn stream_loop(
     let mut qos_bytes: u64 = 0;
     let mut last_qos_tick = Instant::now();
     let mut last_privacy_sync = Instant::now() - Duration::from_millis(200);
-    // 本次协商的视频编码器：分辨率变化时重建；创建/编码失败时回退 JPEG
+    // 本次协商的视频编码器：编码/色度/分辨率变化时重建；创建/编码失败时回退 JPEG
     let mut active_codec = negotiated_codec;
-    let mut hw_encoder: Option<(u16, u16, Box<dyn VideoEncoder>)> = None;
+    let mut active_i444 = false;
+    let mut hw_encoder: Option<(u16, u16, bool, Box<dyn VideoEncoder>)> = None;
     // 视频编码器当前目标码率（kbps）：Some 表示由编码器控制码率，None 表示使用实际发送码率估算
     let mut hw_bitrate_kbps: Option<u32> = None;
     let mut hw_bitrate_dynamic_supported = true;
@@ -3559,13 +3575,17 @@ fn stream_loop(
             // 该编码刚创建或编码失败，不立即重试同一格式，保持 JPEG 直到用户重新选择
             desired_codec = VideoCodec::Jpeg;
         }
-        if desired_codec != active_codec {
+        let desired_i444 = ctl.prefer_i444() && desired_codec.supports_i444();
+        if desired_codec != active_codec || desired_i444 != active_i444 {
             log::info!(
-                "视频编码切换：{:?} -> {:?}（主控端偏好或回退请求）",
+                "视频编码切换：{:?} {} -> {:?} {}（主控端偏好或回退请求）",
                 active_codec,
-                desired_codec
+                if active_i444 { "4:4:4" } else { "4:2:0" },
+                desired_codec,
+                if desired_i444 { "4:4:4" } else { "4:2:0" },
             );
             active_codec = desired_codec;
+            active_i444 = desired_i444;
             hw_encoder = None;
             hw_bitrate_kbps = None;
             hw_bitrate_dynamic_supported = true;
@@ -3712,7 +3732,7 @@ fn stream_loop(
             let out_h = (src_h & !1).max(2);
             let need_recreate = hw_encoder
                 .as_ref()
-                .map(|(w, h, _)| *w != out_w || *h != out_h)
+                .map(|(w, h, i444, _)| *w != out_w || *h != out_h || *i444 != active_i444)
                 .unwrap_or(true);
             if need_recreate {
                 hw_encoder = None;
@@ -3728,17 +3748,19 @@ fn stream_loop(
                     u32::from(out_h),
                     fps,
                     bitrate_kbps,
+                    active_i444,
                 ) {
                     Ok(enc) => {
                         log::info!(
-                            "启用{}，分辨率 {}x{}@{}fps，目标码率 {}kbps",
+                            "启用{}，分辨率 {}x{}@{}fps，目标码率 {}kbps，色度 {}",
                             enc.description(),
                             out_w,
                             out_h,
                             fps,
-                            bitrate_kbps
+                            bitrate_kbps,
+                            if active_i444 { "4:4:4" } else { "4:2:0" }
                         );
-                        hw_encoder = Some((out_w, out_h, enc));
+                        hw_encoder = Some((out_w, out_h, active_i444, enc));
                         hw_bitrate_kbps = Some(bitrate_kbps);
                         lock_mutex(qos).qos.store_bitrate(bitrate_kbps);
                         force_keyframe = true;
@@ -3754,7 +3776,7 @@ fn stream_loop(
                     }
                 }
             }
-            if let Some((w, h, enc)) = hw_encoder.as_mut() {
+            if let Some((w, h, _, enc)) = hw_encoder.as_mut() {
                 // 参照 RustDesk 的 check_qos：码率比例变化时运行时更新编码器码率
                 // （硬件编码走 ICodecAPI，VPX 走 reconfigure，AV1 走 aom reconfigure）
                 if hw_bitrate_dynamic_supported {
@@ -4225,11 +4247,11 @@ mod tests {
 
     #[test]
     fn 推流控制参数夹紧() {
-        let c = StreamControl::new(0, 0, Vec::new());
+        let c = StreamControl::new(0, 0, Vec::new(), false);
         assert_eq!(c.fps.load(Ordering::Relaxed), 1);
         assert_eq!(c.quality.load(Ordering::Relaxed), 10);
         assert_eq!(c.scale.load(Ordering::Relaxed), 100);
-        let c = StreamControl::new(200, 255, Vec::new());
+        let c = StreamControl::new(200, 255, Vec::new(), false);
         assert_eq!(c.fps.load(Ordering::Relaxed), 60);
         assert_eq!(c.quality.load(Ordering::Relaxed), 95);
         c.apply(&QualityMsg::new(30, 85, 50));
@@ -4245,26 +4267,33 @@ mod tests {
 
     #[test]
     fn 推流控制在会话内应用视频编码偏好并清除回退状态() {
-        let c = StreamControl::new(30, 75, vec![VideoCodecKind::Vp8]);
+        let c = StreamControl::new(30, 75, vec![VideoCodecKind::Vp8], false);
         assert_eq!(c.desired_codec(), VideoCodec::Vp8);
+        assert!(!c.prefer_i444());
         assert_eq!(c.codec_generation.load(Ordering::Relaxed), 0);
 
-        c.apply_video_codecs(vec![VideoCodecKind::Vp9, VideoCodecKind::Vp8]);
+        c.apply_video_codecs(vec![VideoCodecKind::Vp9, VideoCodecKind::Vp8], true);
         assert_eq!(c.desired_codec(), VideoCodec::Vp9);
+        assert!(c.prefer_i444());
         assert_eq!(c.codec_generation.load(Ordering::Relaxed), 1);
+
+        // 4:4:4 仅对 VP9/AV1 生效：切到 VP8 后请求仍被记录，但推流线程不会启用 4:4:4
+        c.apply_video_codecs(vec![VideoCodecKind::Vp8], true);
+        assert!(c.prefer_i444());
+        assert!(!c.desired_codec().supports_i444());
 
         // 主控端解码失败回退 JPEG 后，新的偏好请求应清除回退状态并尝试新编码
         c.force_jpeg.store(true, Ordering::Relaxed);
         assert_eq!(c.desired_codec(), VideoCodec::Jpeg);
-        c.apply_video_codecs(vec![VideoCodecKind::Vp8]);
+        c.apply_video_codecs(vec![VideoCodecKind::Vp8], false);
         assert!(!c.force_jpeg.load(Ordering::Relaxed));
         assert_eq!(c.desired_codec(), VideoCodec::Vp8);
-        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 2);
+        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 3);
 
         // 空候选列表表示回退 JPEG
-        c.apply_video_codecs(Vec::new());
+        c.apply_video_codecs(Vec::new(), false);
         assert_eq!(c.desired_codec(), VideoCodec::Jpeg);
-        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 3);
+        assert_eq!(c.codec_generation.load(Ordering::Relaxed), 4);
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub enum SessionAction {
     VideoCodecPreference(VideoCodecPreference),
     /// 会话内调整了硬件编解码开关（立即生效，并由主应用同步到设置配置）
     HardwareCodec(bool),
+    /// 会话内切换了 4:4:4 真彩色（立即生效，并由主应用同步到设置配置）
+    I444(bool),
     /// 终端 OSC 52 剪贴板写入授权选择（true=允许，false=拒绝；由主应用持久化到设置）
     TerminalClipboardWrite(bool),
 }
@@ -522,10 +524,11 @@ fn format_quality_target_bitrate(kbps: Option<u32>) -> String {
     }
 }
 
-/// 色度采样显示：本项目的压缩编码器均为 4:2:0，JPEG 无固定色度信息显示 `-`。
-fn quality_chroma(codec: VideoCodecKind) -> &'static str {
+/// 色度采样显示（参照 RustDesk 画质监测）：JPEG 与 4:2:0 帧显示 `4:2:0`，4:4:4 真彩色帧显示 `4:4:4`，JPEG 显示 `-`。
+fn quality_chroma(codec: VideoCodecKind, chroma_444: bool) -> &'static str {
     match codec {
         VideoCodecKind::Jpeg => "-",
+        _ if chroma_444 => "4:4:4",
         _ => "4:2:0",
     }
 }
@@ -933,6 +936,10 @@ pub struct SessionView {
     current_video_codec: VideoCodecKind,
     /// 当前是否允许硬件 H.264/H.265 编解码（可在会话工具条热切换）
     hardware_codec_enabled: bool,
+    /// 是否请求 4:4:4 真彩色（参照 RustDesk `i444` 选项，仅 VP9/AV1 软件编码生效）
+    prefer_i444: bool,
+    /// 最近一帧实际解码的色度是否为 4:4:4（画质监测按实际帧显示）
+    current_chroma_444: bool,
     /// 远端剪贴板文件批次
     remote_clipboard: Option<RemoteClipboardState>,
     /// 正在下载并准备写入本机剪贴板的传输编号
@@ -1133,6 +1140,7 @@ impl SessionView {
         let video_codec_switchable = session.video_codecs_enabled();
         let current_video_codec = session.video_codec();
         let hardware_codec_enabled = session.hardware_codec_enabled();
+        let prefer_i444 = session.prefer_i444();
         let mut view = Self {
             session,
             instance_id,
@@ -1203,6 +1211,8 @@ impl SessionView {
             video_codec_switchable,
             current_video_codec,
             hardware_codec_enabled,
+            prefer_i444,
+            current_chroma_444: false,
             remote_clipboard: None,
             pending_clipboard_dl: HashSet::new(),
             pending_clipboard_roots: HashMap::new(),
@@ -1990,6 +2000,7 @@ impl SessionView {
         // 2. 取最新解码帧并上传纹理
         if let Some(decoded) = self.pipeline.take_latest() {
             self.texture_size = (decoded.width, decoded.height);
+            self.current_chroma_444 = decoded.chroma_444;
             match &mut self.texture {
                 Some(tex) => tex.set(decoded.image, TextureOptions::LINEAR),
                 None => {

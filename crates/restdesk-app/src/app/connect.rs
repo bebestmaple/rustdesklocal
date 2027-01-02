@@ -566,6 +566,7 @@ impl RustDeskLocalApp {
         let pinned_host_identities = self.cfg.pinned_host_identities.clone();
         let video_codec_preference = self.cfg.video_codec_preference;
         let hardware_codec = self.cfg.hardware_codec;
+        let i444 = self.cfg.i444;
         // 端口转发会话保存创建跨目标映射独立登录所需的连接参数模板
         let port_forward_auth = if port_forward_flag {
             Some(crate::session::port_forward::PortForwardAuthTemplate {
@@ -594,6 +595,7 @@ impl RustDeskLocalApp {
         opts.video_codecs_enabled = true;
         opts.hardware_codec_enabled = hardware_codec;
         opts.video_codec_preference = video_codec_preference;
+        opts.prefer_i444 = i444;
         opts.conn_type = if view_camera {
             restdesk_protocol::ConnType::ViewCamera
         } else if file_transfer {

@@ -61,6 +61,8 @@ pub enum EncodingProfiles {
 pub enum Vp9EncodingProfile {
     /// Profile 0 (8-bit 4:2:0)
     Profile0,
+    /// Profile 1 (8-bit 4:4:4)
+    Profile1,
     /// Profile 2 (10/12-bit 4:2:0)
     Profile2,
 }
@@ -100,6 +102,7 @@ fn encoding_info(codec: VideoCodecType) -> EncodingInfo {
         VideoCodecType::Vp8 => EncodingProfiles::Unsupported,
         VideoCodecType::Vp9 => EncodingProfiles::Vp9(vec![
             Vp9EncodingProfile::Profile0,
+            Vp9EncodingProfile::Profile1,
             Vp9EncodingProfile::Profile2,
         ]),
     };
@@ -160,6 +163,7 @@ mod tests {
                     hardware_accelerated: false,
                     profiles: EncodingProfiles::Vp9(vec![
                         Vp9EncodingProfile::Profile0,
+                        Vp9EncodingProfile::Profile1,
                         Vp9EncodingProfile::Profile2,
                     ]),
                 },

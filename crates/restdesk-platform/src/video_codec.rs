@@ -63,6 +63,21 @@ impl VideoCodec {
     pub fn is_software_video(self) -> bool {
         matches!(self, Self::Vp8 | Self::Vp9 | Self::Av1)
     }
+
+    /// 是否支持 4:4:4 真彩色编码（与 RustDesk 一致：仅 VP9、AV1 软件编码器）。
+    pub fn supports_i444(self) -> bool {
+        matches!(self, Self::Vp9 | Self::Av1)
+    }
+}
+
+/// 解码帧色度采样方式（用于 RustDesk 真彩色 4:4:4 状态显示与解码路径选择）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VideoChroma {
+    /// 4:2:0
+    #[default]
+    I420,
+    /// 4:4:4（RustDesk `i444` 真彩色）
+    I444,
 }
 
 /// 解码得到的一帧 RGB 图像（width * height * 3）。
@@ -71,6 +86,8 @@ pub struct DecodedRgb {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<u8>,
+    /// 压缩帧的色度采样方式（JPEG/硬件解码按 4:2:0 处理）
+    pub chroma: VideoChroma,
 }
 
 /// RustDesk 的分辨率基准码率预设（kbps），按像素数就近插值。
@@ -170,13 +187,15 @@ pub trait VideoDecoder {
 }
 
 /// 创建指定格式的视频编码器：H.264/H.265 走 Windows Media Foundation 硬件编码，
-/// VP8/VP9/AV1 走 libvpx/libaom 软件编码。不可用时返回中文错误。
+/// VP8/VP9/AV1 走 libvpx/libaom 软件编码。`prefer_i444` 对应 RustDesk `use_i444`：
+/// 仅 VP9/AV1 软件编码器支持 4:4:4 真彩色，其余格式忽略该选项。不可用时返回中文错误。
 pub fn create_video_encoder(
     codec: VideoCodec,
     width: u32,
     height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    prefer_i444: bool,
 ) -> Result<Box<dyn VideoEncoder>, String> {
     #[cfg(windows)]
     {
@@ -187,14 +206,16 @@ pub fn create_video_encoder(
                 height,
                 fps,
                 bitrate_kbps,
+                prefer_i444,
             )
         } else {
+            let _ = prefer_i444;
             crate::windows_video::create_hardware_encoder(codec, width, height, fps, bitrate_kbps)
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (codec, width, height, fps, bitrate_kbps);
+        let _ = (codec, width, height, fps, bitrate_kbps, prefer_i444);
         Err("当前平台暂不支持视频编码".to_string())
     }
 }
@@ -310,12 +331,16 @@ mod tests {
         assert!(VideoCodec::Av1.is_software_video());
         assert!(!VideoCodec::H264.is_software_video());
         assert!(!VideoCodec::Jpeg.is_software_video());
+        assert!(VideoCodec::Vp9.supports_i444());
+        assert!(VideoCodec::Av1.supports_i444());
+        assert!(!VideoCodec::Vp8.supports_i444());
+        assert!(!VideoCodec::H264.supports_i444());
     }
 
     #[test]
     fn 硬件编码器支持运行时调整码率() {
         // 无硬件 MFT 的环境跳过；有硬件时应能通过 ICodecAPI 修改平均码率
-        if let Ok(mut enc) = create_video_encoder(VideoCodec::H264, 640, 480, 30, 800) {
+        if let Ok(mut enc) = create_video_encoder(VideoCodec::H264, 640, 480, 30, 800, false) {
             enc.set_bitrate(1500)
                 .expect("硬件 H.264 编码器应支持运行时调整码率");
             enc.set_bitrate(600)

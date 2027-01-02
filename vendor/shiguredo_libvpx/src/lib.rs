@@ -229,10 +229,12 @@ impl Decoder {
             }
             let image = &*image;
 
-            // デコーダーは I420 または 16-bit I420 のみ対応
+            // デコーダーは I420 / 16-bit I420 / 8-bit I444 (Profile 1) に対応
             if !matches!(
                 image.fmt,
-                sys::vpx_img_fmt_VPX_IMG_FMT_I420 | sys::vpx_img_fmt_VPX_IMG_FMT_I42016
+                sys::vpx_img_fmt_VPX_IMG_FMT_I420
+                    | sys::vpx_img_fmt_VPX_IMG_FMT_I42016
+                    | sys::vpx_img_fmt_VPX_IMG_FMT_I444
             ) {
                 self.iter = std::ptr::null();
                 return Err(Error::with_reason(
@@ -279,6 +281,11 @@ impl DecodedFrame<'_> {
         self.0.fmt == sys::vpx_img_fmt_VPX_IMG_FMT_I42016
     }
 
+    /// 本地修补：解码帧是否为 8 位 4:4:4 格式（照搬 RustDesk 真彩色路径）。
+    pub fn is_i444(&self) -> bool {
+        self.0.fmt == sys::vpx_img_fmt_VPX_IMG_FMT_I444
+    }
+
     /// フレームの Y 成分のデータを返す
     pub fn y_plane(&self) -> &[u8] {
         unsafe {
@@ -288,22 +295,23 @@ impl DecodedFrame<'_> {
 
     /// フレームの U 成分のデータを返す
     pub fn u_plane(&self) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(
-                self.0.planes[1],
-                self.0.d_h.div_ceil(2) as usize * self.u_stride(),
-            )
-        }
+        // 本地修补：I444 色度平面与亮度同高，不再固定按 4:2:0 取半高
+        let rows = if self.is_i444() {
+            self.0.d_h as usize
+        } else {
+            self.0.d_h.div_ceil(2) as usize
+        };
+        unsafe { std::slice::from_raw_parts(self.0.planes[1], rows * self.u_stride()) }
     }
 
     /// フレームの V 成分のデータを返す
     pub fn v_plane(&self) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(
-                self.0.planes[2],
-                self.0.d_h.div_ceil(2) as usize * self.v_stride(),
-            )
-        }
+        let rows = if self.is_i444() {
+            self.0.d_h as usize
+        } else {
+            self.0.d_h.div_ceil(2) as usize
+        };
+        unsafe { std::slice::from_raw_parts(self.0.planes[2], rows * self.v_stride()) }
     }
 
     /// フレームの Y 成分のストライドを返す
@@ -608,6 +616,8 @@ pub enum Vp9Profile {
     /// Profile 0 (8-bit 4:2:0)
     #[default]
     Profile0,
+    /// 本地修补：Profile 1 (8-bit 4:4:4，照搬 RustDesk 真彩色路径)
+    Profile1,
     /// Profile 2 (10/12-bit 4:2:0)
     Profile2,
 }
@@ -950,6 +960,7 @@ impl Encoder {
         if let CodecConfig::Vp9(vp9_config) = &encoder_config.codec {
             vpx_config.g_profile = match vp9_config.profile {
                 Vp9Profile::Profile0 => 0,
+                Vp9Profile::Profile1 => 1,
                 Vp9Profile::Profile2 => 2,
             };
         }

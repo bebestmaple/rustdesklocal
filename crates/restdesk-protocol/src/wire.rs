@@ -268,6 +268,9 @@ struct AuthRequestWire {
     port_forward_host: String,
     #[prost(int32, tag = "17")]
     port_forward_port: i32,
+    /// 主控端请求 4:4:4 真彩色（兼容旧端：缺省 false）
+    #[prost(bool, tag = "18")]
+    video_i444: bool,
 }
 
 impl WireMessage for AuthRequest {
@@ -294,6 +297,7 @@ impl WireMessage for AuthRequest {
             terminal_persistent: self.terminal_persistent,
             port_forward_host: self.port_forward_host.clone(),
             port_forward_port: i32::try_from(self.port_forward_port).unwrap_or(0),
+            video_i444: self.video_i444,
         })
     }
 
@@ -322,6 +326,7 @@ impl WireMessage for AuthRequest {
             terminal_persistent: wire.terminal_persistent,
             port_forward_host: wire.port_forward_host,
             port_forward_port: u32::try_from(wire.port_forward_port).unwrap_or(0),
+            video_i444: wire.video_i444,
         })
     }
 }
@@ -2096,6 +2101,9 @@ impl WireMessage for CursorDataMsg {
 struct VideoCodecUpdateMsgWire {
     #[prost(uint32, repeated, tag = "1")]
     codecs: Vec<u32>,
+    /// 是否启用 4:4:4 真彩色（兼容旧端：缺省 false）
+    #[prost(bool, tag = "2")]
+    prefer_i444: bool,
 }
 
 impl WireMessage for VideoCodecUpdateMsg {
@@ -2111,6 +2119,7 @@ impl WireMessage for VideoCodecUpdateMsg {
                 .iter()
                 .map(|codec| u32::from(codec.code()))
                 .collect(),
+            prefer_i444: self.prefer_i444,
         })
     }
 
@@ -2128,7 +2137,10 @@ impl WireMessage for VideoCodecUpdateMsg {
                 .map_err(|_| ProtocolError::Protobuf(format!("字段 codec 的取值非法: {value}")))?;
             codecs.push(codec);
         }
-        let msg = Self { codecs };
+        let msg = Self {
+            codecs,
+            prefer_i444: wire.prefer_i444,
+        };
         if !msg.is_valid() {
             return Err(ProtocolError::Protobuf(
                 "VideoCodecUpdate 候选编码列表非法".to_string(),

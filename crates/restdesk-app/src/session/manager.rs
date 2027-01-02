@@ -17,6 +17,8 @@ pub struct DecodedFrame {
     pub height: u32,
     /// 解码后的 RGB 图像
     pub image: ColorImage,
+    /// 是否为 4:4:4 真彩色帧（参照 RustDesk 画质监测色度显示）
+    pub chroma_444: bool,
 }
 
 /// 把一帧原始 JPEG 解码为 [`DecodedFrame`]。
@@ -33,6 +35,7 @@ pub fn decode_jpeg_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String
         width: w as u32,
         height: h as u32,
         image,
+        chroma_444: false,
     })
 }
 
@@ -54,6 +57,7 @@ pub fn decode_frame(frame: &OwnedVideoFrame) -> Result<DecodedFrame, String> {
             width: frame.width as u32,
             height: frame.height as u32,
             image: ColorImage::from_rgb([w, h], rgb),
+            chroma_444: frame.chroma_444,
         });
     }
     decode_jpeg_frame(frame)
@@ -238,6 +242,7 @@ mod tests {
             codec: restdesk_protocol::VideoCodecKind::Jpeg,
             data: jpeg,
             rgb: None,
+            chroma_444: false,
         }
     }
 
@@ -276,6 +281,7 @@ mod tests {
             codec: restdesk_protocol::VideoCodecKind::Jpeg,
             data: vec![1, 2, 3, 4],
             rgb: None,
+            chroma_444: false,
         };
         assert!(decode_jpeg_frame(&bad).is_err());
         assert!(decode_frame(&bad).is_err());
@@ -360,11 +366,13 @@ mod tests {
             codec: restdesk_protocol::VideoCodecKind::H264,
             data: vec![0, 0, 0, 1, 0x27],
             rgb: Some(rgb.clone()),
+            chroma_444: true,
         };
         let decoded = decode_frame(&frame).unwrap();
         assert_eq!(decoded.width, 16);
         assert_eq!(decoded.height, 8);
         assert_eq!(decoded.image.pixels().len(), 128);
+        assert!(decoded.chroma_444);
         assert!(decode_jpeg_frame(&frame).is_err());
         let jpeg = encode_rgb_as_jpeg(&rgb, w, h).unwrap();
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
@@ -374,6 +382,7 @@ mod tests {
         pipeline.submit(frame);
         let got = wait_take(&pipeline, Duration::from_secs(3)).expect("应解码硬件帧");
         assert_eq!(got.image.resolution(), [16, 8]);
+        assert!(got.chroma_444);
         assert!(pipeline.latest_jpeg().is_some(), "硬件帧应生成截图用 JPEG");
         pipeline.stop();
 
@@ -385,6 +394,7 @@ mod tests {
             codec: restdesk_protocol::VideoCodecKind::H264,
             data: vec![1],
             rgb: Some(vec![0; 10]),
+            chroma_444: false,
         };
         assert!(decode_frame(&wrong).is_err());
     }

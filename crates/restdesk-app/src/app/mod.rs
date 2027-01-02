@@ -663,6 +663,12 @@ impl eframe::App for RustDeskLocalApp {
                         log::warn!("保存硬件编解码开关失败: {e}");
                     }
                 }
+                SessionAction::I444(enabled) => {
+                    self.cfg.i444 = enabled;
+                    if let Err(e) = self.cfg.save_scoped(&self.cfg_path, self.cfg_scope) {
+                        log::warn!("保存 4:4:4 真彩色开关失败: {e}");
+                    }
+                }
                 SessionAction::TerminalClipboardWrite(enabled) => {
                     let policy = if enabled {
                         TerminalClipboardWritePermission::Allowed

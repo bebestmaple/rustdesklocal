@@ -21,7 +21,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VT_BOOL, VT_UI4};
 use windows::core::{GUID, Interface};
 
-use super::video_codec::{DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder};
+use super::video_codec::{DecodedRgb, VideoChroma, VideoCodec, VideoDecoder, VideoEncoder};
 
 /// 本线程是否由我们成功调用了 CoInitializeEx（需要配对 CoUninitialize）。
 struct ComGuard {
@@ -705,6 +705,8 @@ impl VideoDecoder for MfDecoder {
             width: self.width,
             height: self.height,
             rgb,
+            // 硬件 H.264/H.265 输出 NV12（4:2:0）
+            chroma: VideoChroma::I420,
         }))
     }
 }

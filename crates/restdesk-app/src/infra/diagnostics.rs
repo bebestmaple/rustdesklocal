@@ -150,6 +150,7 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "adaptive_bitrate": cfg.adaptive_bitrate,
         "video_codec_preference": cfg.video_codec_preference,
         "hardware_codec": cfg.hardware_codec,
+        "i444": cfg.i444,
         "one_time_password_len": cfg.one_time_password_len,
         "numeric_one_time_password": cfg.allow_numeric_one_time_password,
         "verification_method": cfg.verification_method,

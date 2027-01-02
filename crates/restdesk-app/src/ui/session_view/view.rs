@@ -297,6 +297,17 @@ impl SessionView {
                                 action = next;
                             }
                         }
+                        let mut i444 = self.prefer_i444;
+                        if ui
+                            .checkbox(&mut i444, "真彩色 (4:4:4)")
+                            .on_hover_text("仅软件 VP9/AV1 支持，会话内即时生效")
+                            .changed()
+                        {
+                            let next = self.set_i444_enabled(i444);
+                            if next != SessionAction::None {
+                                action = next;
+                            }
+                        }
                         ui.label(theme::muted(format!(
                             "当前 {}",
                             self.current_video_codec.name()
@@ -1162,7 +1173,7 @@ impl SessionView {
         let delay = super::format_quality_delay(self.quality_delay_ms, self.stats.fps);
         let target_bitrate = super::format_quality_target_bitrate(self.quality_target_bitrate_kbps);
         let codec = self.current_video_codec.name().to_string();
-        let chroma = super::quality_chroma(self.current_video_codec);
+        let chroma = super::quality_chroma(self.current_video_codec, self.current_chroma_444);
         let width = 200.0_f32;
         let x = (canvas_rect.max.x - 10.0 - width).max(canvas_rect.min.x + 10.0);
         let y = canvas_rect.min.y + 10.0;

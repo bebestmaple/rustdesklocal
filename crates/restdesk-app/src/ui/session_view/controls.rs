@@ -519,6 +519,29 @@ impl SessionView {
         }
     }
 
+    /// 会话内切换 4:4:4 真彩色（参照 RustDesk 的 `i444` 选项与 `update_supported_decodings`）。
+    pub(super) fn set_i444_enabled(&mut self, enabled: bool) -> SessionAction {
+        if !self.video_codec_switchable || enabled == self.prefer_i444 {
+            return SessionAction::None;
+        }
+        match self.session.send_i444(enabled) {
+            Ok(()) => {
+                self.prefer_i444 = enabled;
+                self.set_notice(if enabled {
+                    "正在切换为 4:4:4 真彩色…".to_string()
+                } else {
+                    "正在切换为 4:2:0 色彩…".to_string()
+                });
+                SessionAction::I444(enabled)
+            }
+            Err(e) => {
+                log::warn!("切换 4:4:4 真彩色失败: {e}");
+                self.set_notice(format!("切换 4:4:4 真彩色失败：{e}"));
+                SessionAction::None
+            }
+        }
+    }
+
     /// 应用指定画质预设并通知被控端。
     pub(super) fn set_quality_preset(&mut self, index: usize) {
         let Some(&(_, f, q, s)) = QUALITY_PRESETS.get(index) else {

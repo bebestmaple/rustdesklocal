@@ -42,6 +42,7 @@ fn owned(ts_ms: u32, width: u16, height: u16, jpeg: Vec<u8>) -> OwnedVideoFrame 
         codec: restdesk_protocol::VideoCodecKind::Jpeg,
         data: jpeg,
         rgb: None,
+        chroma_444: false,
     }
 }
 
@@ -527,6 +528,7 @@ fn 硬件编码帧在录制开启时自动转成jpeg写入录像() {
         codec: restdesk_protocol::VideoCodecKind::H264,
         data: vec![0, 0, 0, 1, 0x27],
         rgb: Some(rgb.clone()),
+        chroma_444: false,
     };
     switch.write_frame(&hw_frame, 0);
     assert!(!switch.is_recording());

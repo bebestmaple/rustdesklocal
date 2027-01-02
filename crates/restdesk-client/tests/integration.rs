@@ -477,6 +477,7 @@ fn 通过公开_udp_端口的_conn_手工完成认证流程() {
         terminal_persistent: false,
         port_forward_host: String::new(),
         port_forward_port: 0,
+        video_i444: false,
     };
     conn.write_frame(FrameKind::Auth, &encode_msg(&req).unwrap())
         .unwrap();
@@ -5246,6 +5247,74 @@ fn 会话内切换视频编解码器无需重连并收到新编码解码帧() {
             .send_video_codec_preference(VideoCodecPreference::Vp8)
             .is_err()
     );
+    session.close();
+    host.stop();
+}
+
+#[test]
+fn 真彩色4_4_4连接协商与会话内切换回填帧色度() {
+    use restdesk_protocol::{VideoCodecKind, VideoCodecPreference};
+    let backend = TestBackend::new(96, 64);
+    let (mut host, _state, addr) = start_test_host(&backend, "880012");
+    let mut session = ClientSession::connect(
+        ConnectOptions::new(addr, "880012", "真彩色主控端")
+            .with_video_codecs(true)
+            .with_video_codec_preference(VideoCodecPreference::Vp9)
+            .with_i444(true),
+    )
+    .expect("请求 4:4:4 真彩色连接应成功");
+    assert!(session.prefer_i444());
+
+    let first = wait_for(&session, Duration::from_secs(15), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Frame(frame)
+                if frame.codec == VideoCodecKind::Vp9 && frame.rgb.is_some() && frame.chroma_444
+        )
+    });
+    match first {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, VideoCodecKind::Vp9);
+            assert!(frame.chroma_444, "4:4:4 连接的首帧应标记为真彩色");
+            assert_eq!(frame.rgb.as_ref().map(Vec::len), Some(96 * 64 * 3));
+        }
+        _ => panic!("启用 4:4:4 后应收到带 4:4:4 标记的 VP9 解码帧"),
+    }
+
+    // 会话内关闭真彩色：被控端重建 4:2:0 编码器，后续帧不再带 4:4:4 标记
+    session.send_i444(false).expect("会话内关闭 4:4:4 应成功");
+    assert!(!session.prefer_i444());
+    let downgraded = wait_for(&session, Duration::from_secs(15), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Frame(frame)
+                if frame.codec == VideoCodecKind::Vp9 && frame.rgb.is_some() && !frame.chroma_444
+        )
+    });
+    assert!(
+        matches!(downgraded, Some(ClientEvent::Frame(_))),
+        "关闭 4:4:4 后应收到 4:2:0 解码帧"
+    );
+
+    // 重新开启并切到 VP8：VP8 不支持 4:4:4，帧应回退为 4:2:0
+    session.send_i444(true).expect("会话内开启 4:4:4 应成功");
+    session
+        .send_video_codec_preference(VideoCodecPreference::Vp8)
+        .expect("切换为 VP8 应成功");
+    let vp8 = wait_for(&session, Duration::from_secs(15), |ev| {
+        matches!(
+            ev,
+            ClientEvent::Frame(frame) if frame.codec == VideoCodecKind::Vp8 && frame.rgb.is_some()
+        )
+    });
+    match vp8 {
+        Some(ClientEvent::Frame(frame)) => {
+            assert_eq!(frame.codec, VideoCodecKind::Vp8);
+            assert!(!frame.chroma_444, "VP8 不支持 4:4:4，帧应保持 4:2:0");
+        }
+        _ => panic!("切换为 VP8 后应收到 VP8 解码帧"),
+    }
+
     session.close();
     host.stop();
 }

@@ -207,6 +207,9 @@ pub struct AppConfig {
     /// 关闭后使用软件 AV1/VP9/VP8 编解码）
     #[serde(default = "default_true")]
     pub hardware_codec: bool,
+    /// 是否启用 4:4:4 真彩色（参照 RustDesk 的 `i444` 选项，默认关闭；仅 VP9/AV1 软件编码生效）
+    #[serde(default)]
+    pub i444: bool,
     /// 被控端音频输入设备名称；空字符串表示系统声音环回（参照 RustDesk 的 `audio-input`）
     #[serde(default)]
     pub audio_input: String,
@@ -355,6 +358,7 @@ impl Default for AppConfig {
             adaptive_bitrate: true,
             video_codec_preference: VideoCodecPreference::Auto,
             hardware_codec: true,
+            i444: false,
             audio_input: String::new(),
             auto_record_outgoing: false,
             auto_record_incoming: false,

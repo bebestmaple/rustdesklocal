@@ -210,6 +210,7 @@ fn 认证请求采用protobuf且缺省字段符合协议默认值() {
         terminal_persistent: true,
         port_forward_host: "localhost".into(),
         port_forward_port: 3389,
+        video_i444: true,
     };
     let bytes = encode_msg(&req).unwrap();
     assert_eq!(bytes[0], 0x0a, "首字段 client_name 使用标签 1");
@@ -1661,13 +1662,16 @@ fn 视频编解码器偏好选项顺序与名称保持稳定() {
 
 #[test]
 fn 会话内视频编码更新报文往返与校验() {
-    let msg = VideoCodecUpdateMsg::new(vec![
-        VideoCodecKind::Hevc,
-        VideoCodecKind::H264,
-        VideoCodecKind::Av1,
-        VideoCodecKind::Vp9,
-        VideoCodecKind::Vp8,
-    ]);
+    let msg = VideoCodecUpdateMsg::new(
+        vec![
+            VideoCodecKind::Hevc,
+            VideoCodecKind::H264,
+            VideoCodecKind::Av1,
+            VideoCodecKind::Vp9,
+            VideoCodecKind::Vp8,
+        ],
+        false,
+    );
     assert_eq!(
         msg.codecs,
         vec![
@@ -1678,25 +1682,35 @@ fn 会话内视频编码更新报文往返与校验() {
             VideoCodecKind::Vp8,
         ]
     );
+    assert!(!msg.prefer_i444);
     let bytes = msg.encode_protobuf().unwrap();
     // 字段 1 为 packed repeated uint32：tag=0x0a、长度=5、依次为 2/1/5/4/3
     assert_eq!(bytes, vec![0x0a, 5, 2, 1, 5, 4, 3]);
     assert_eq!(VideoCodecUpdateMsg::decode_protobuf(&bytes).unwrap(), msg);
 
+    // 启用 4:4:4 真彩色时附加字段 2（tag=0x10, true=0x01），旧端解码缺省为 false
+    let i444 = VideoCodecUpdateMsg::new(vec![VideoCodecKind::Vp9, VideoCodecKind::Av1], true);
+    let bytes = i444.encode_protobuf().unwrap();
+    assert_eq!(bytes, vec![0x0a, 2, 4, 5, 0x10, 0x01]);
+    assert_eq!(VideoCodecUpdateMsg::decode_protobuf(&bytes).unwrap(), i444);
+
     // 空候选列表合法，表示请求回退 JPEG
-    let empty = VideoCodecUpdateMsg::new(vec![]);
+    let empty = VideoCodecUpdateMsg::new(vec![], false);
     assert!(empty.is_valid());
     let bytes = empty.encode_protobuf().unwrap();
     assert_eq!(VideoCodecUpdateMsg::decode_protobuf(&bytes).unwrap(), empty);
 
     // 构造时会过滤 JPEG 与重复项
     assert_eq!(
-        VideoCodecUpdateMsg::new(vec![
-            VideoCodecKind::Jpeg,
-            VideoCodecKind::Vp8,
-            VideoCodecKind::Vp8,
-            VideoCodecKind::Av1,
-        ])
+        VideoCodecUpdateMsg::new(
+            vec![
+                VideoCodecKind::Jpeg,
+                VideoCodecKind::Vp8,
+                VideoCodecKind::Vp8,
+                VideoCodecKind::Av1,
+            ],
+            false,
+        )
         .codecs,
         vec![VideoCodecKind::Vp8, VideoCodecKind::Av1]
     );
@@ -1705,9 +1719,11 @@ fn 会话内视频编码更新报文往返与校验() {
     for bad in [
         VideoCodecUpdateMsg {
             codecs: vec![VideoCodecKind::Jpeg],
+            prefer_i444: false,
         },
         VideoCodecUpdateMsg {
             codecs: vec![VideoCodecKind::H264, VideoCodecKind::H264],
+            prefer_i444: false,
         },
         VideoCodecUpdateMsg {
             codecs: vec![
@@ -1719,6 +1735,7 @@ fn 会话内视频编码更新报文往返与校验() {
                 VideoCodecKind::H264,
                 VideoCodecKind::Hevc,
             ],
+            prefer_i444: true,
         },
     ] {
         assert!(!bad.is_valid());

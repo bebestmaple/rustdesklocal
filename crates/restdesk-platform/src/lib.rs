@@ -50,9 +50,9 @@ mod windows_software_video;
 mod windows_video;
 
 pub use video_codec::{
-    DecodedRgb, VideoCodec, VideoDecoder, VideoEncoder, base_bitrate_kbps, codec_bitrate_kbps,
-    create_video_decoder, create_video_encoder, hardware_bitrate_kbps, software_bitrate_kbps,
-    supported_video_decode_codecs, supported_video_encode_codecs,
+    DecodedRgb, VideoChroma, VideoCodec, VideoDecoder, VideoEncoder, base_bitrate_kbps,
+    codec_bitrate_kbps, create_video_decoder, create_video_encoder, hardware_bitrate_kbps,
+    software_bitrate_kbps, supported_video_decode_codecs, supported_video_encode_codecs,
 };
 
 use std::fmt;

@@ -344,6 +344,8 @@ pub struct AuthRequest {
     pub client_ephemeral_pub: String,
     /// 主控端支持的视频编码格式（按偏好排序；JPEG 始终作为回退，无需列出）
     pub video_codecs: Vec<VideoCodecKind>,
+    /// 主控端是否请求并支持 4:4:4 真彩色（对应 RustDesk `i444` 选项；仅 VP9/AV1 生效）
+    pub video_i444: bool,
     /// 远程终端持久服务编号（重连时携带上次 `TerminalOpened.service_id`，普通连接留空）
     pub terminal_service_id: String,
     /// 远程终端是否请求断线后保留会话（参照 RustDesk 的 terminal_persistent 选项）
@@ -766,6 +768,8 @@ impl VideoCodecKind {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VideoCodecUpdateMsg {
     pub codecs: Vec<VideoCodecKind>,
+    /// 是否启用 4:4:4 真彩色（与 RustDesk `i444` 会话选项一致，可热切换）
+    pub prefer_i444: bool,
 }
 
 impl VideoCodecUpdateMsg {
@@ -773,9 +777,10 @@ impl VideoCodecUpdateMsg {
     pub const MAX_CODECS: usize = 6;
 
     /// 构造更新请求，自动过滤 JPEG、重复项并限制长度。
-    pub fn new(codecs: Vec<VideoCodecKind>) -> Self {
+    pub fn new(codecs: Vec<VideoCodecKind>, prefer_i444: bool) -> Self {
         Self {
             codecs: Self::sanitize_codecs(codecs),
+            prefer_i444,
         }
     }
 
@@ -895,6 +900,7 @@ impl<'a> VideoFrameData<'a> {
             codec: self.codec,
             data: self.data.to_vec(),
             rgb: None,
+            chroma_444: false,
         }
     }
 }
@@ -912,6 +918,8 @@ pub struct OwnedVideoFrame {
     pub data: Vec<u8>,
     /// 主控端解码后的 RGB 像素（非 JPEG 帧由主控端回填）
     pub rgb: Option<Vec<u8>>,
+    /// 解码帧是否为 4:4:4 真彩色（主控端解码后回填，用于质量监测显示色度）
+    pub chroma_444: bool,
 }
 
 impl OwnedVideoFrame {
