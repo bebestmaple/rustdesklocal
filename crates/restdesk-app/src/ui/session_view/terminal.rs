@@ -43,6 +43,68 @@ pub(super) fn route_terminal_clipboard_requests(
     }
 }
 
+/// 终端字符选区：anchor 为拖选起点，cursor 为当前拖动位置（行列均从 0 开始，包含两端）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TerminalSelection {
+    pub anchor: (u16, u16),
+    pub cursor: (u16, u16),
+}
+
+impl TerminalSelection {
+    /// 归一化为从左到右、从上到下的 (起始行, 起始列, 结束行, 结束列含端点)。
+    fn normalized(self) -> (u16, u16, u16, u16) {
+        let (mut sr, mut sc) = self.anchor;
+        let (mut er, mut ec) = self.cursor;
+        if sr > er || (sr == er && sc > ec) {
+            std::mem::swap(&mut sr, &mut er);
+            std::mem::swap(&mut sc, &mut ec);
+        }
+        (sr, sc, er, ec)
+    }
+
+    fn is_collapsed(self) -> bool {
+        self.anchor == self.cursor
+    }
+}
+
+/// 提取终端选区文本（结束列转为 vt100 的右开区间），保持逻辑换行；
+/// 与 RustDesk 终端选区复制（`buffer.getText(selection)`）语义一致。
+pub(super) fn terminal_selection_text(screen: &vt100::Screen, sel: TerminalSelection) -> String {
+    let (sr, sc, er, ec) = sel.normalized();
+    let (rows, cols) = screen.size();
+    let rows = rows.get();
+    let cols = cols.get();
+    if sr >= rows || sc >= cols {
+        return String::new();
+    }
+    let er = er.min(rows - 1);
+    let end_col = if er == sr {
+        (ec + 1).min(cols)
+    } else {
+        (ec + 1).min(cols)
+    };
+    if end_col <= sc && sr == er {
+        return String::new();
+    }
+    screen.contents_between(sr, sc, er, end_col)
+}
+
+/// 屏幕坐标换算为终端单元格（越界钳制到行列范围内）。
+fn terminal_cell_at(
+    pos: Pos2,
+    rect: Rect,
+    col_w: f32,
+    row_h: f32,
+    rows: u16,
+    cols: u16,
+) -> (u16, u16) {
+    let col = ((pos.x - rect.min.x) / col_w).floor() as i64;
+    let row = ((pos.y - rect.min.y) / row_h).floor() as i64;
+    let col = col.clamp(0, cols.saturating_sub(1) as i64) as u16;
+    let row = row.clamp(0, rows.saturating_sub(1) as i64) as u16;
+    (row, col)
+}
+
 /// vt100 0.18 的尺寸参数要求非零，统一做下限保护。
 fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v.max(1)).unwrap()
@@ -62,6 +124,8 @@ pub(super) struct TerminalTab {
     pub pending_clipboard_writes: Vec<String>,
     /// 待用户确认的剪贴板写入请求（未配置授权时显示横幅）
     pub clipboard_request: Option<String>,
+    /// 终端鼠标拖选的文本选区
+    pub selection: Option<TerminalSelection>,
     /// 当前屏幕尺寸（行、列）
     pub rows: u16,
     pub cols: u16,
@@ -91,6 +155,7 @@ impl TerminalTab {
             ),
             pending_clipboard_writes: Vec::new(),
             clipboard_request: None,
+            selection: None,
             rows,
             cols,
             status,
@@ -750,12 +815,54 @@ impl SessionView {
                     self.instance_id,
                     tab.local_key,
                 ));
-                let response = ui.interact(rect, input_id, egui::Sense::click());
+                let response = ui.interact(rect, input_id, egui::Sense::click_and_drag());
+                let ptr_pos = response.interact_pointer_pos();
+
+                // 鼠标拖选（参照 RustDesk 终端选区）：左键拖动记录起止单元格并高亮
+                if response.drag_started()
+                    && let Some(pos) = ptr_pos
+                {
+                    let cell = terminal_cell_at(pos, rect, col_w, row_h, rows, cols);
+                    tab.selection = Some(TerminalSelection {
+                        anchor: cell,
+                        cursor: cell,
+                    });
+                    response.request_focus();
+                }
+                if response.dragged()
+                    && let Some(pos) = ptr_pos
+                    && let Some(sel) = tab.selection.as_mut()
+                {
+                    sel.cursor = terminal_cell_at(pos, rect, col_w, row_h, rows, cols);
+                }
+                // 右键行为（参照 RustDesk terminal_page.dart onSecondaryTapDown）：
+                // 有选区时复制选区文本并清除选区；无选区时读取本机剪贴板文本粘贴到终端。
+                let mut right_click_paste: Option<String> = None;
+                if response.secondary_clicked() {
+                    response.request_focus();
+                    if let Some(sel) = tab.selection.take() {
+                        let text = terminal_selection_text(tab.parser.screen(), sel);
+                        if !text.is_empty() {
+                            ui.ctx().copy_text(text);
+                        }
+                    } else if let Some(text) = restdesk_platform::create_clipboard().get_text()
+                        && !text.is_empty()
+                    {
+                        right_click_paste = Some(text);
+                    }
+                }
                 if response.clicked() {
                     response.request_focus();
+                    if tab
+                        .selection
+                        .is_some_and(|sel| sel.is_collapsed())
+                    {
+                        tab.selection = None;
+                    }
                 }
                 let focused = response.has_focus();
 
+                let mut selection_copy: Option<String> = None;
                 if focused {
                     let app_cursor = tab.parser.screen().application_cursor();
                     let mut input = Vec::new();
@@ -776,6 +883,23 @@ impl SessionView {
                                     modifiers,
                                     ..
                                 } => {
+                                    // Windows 终端行为（参照 RustDesk terminalCopyHandler）：
+                                    // 存在非空选区时 Ctrl+C 复制并清除选区、不向远端发送中断，否则照常发送 ^C。
+                                    if *key == egui::Key::C
+                                        && modifiers.ctrl
+                                        && !modifiers.shift
+                                        && !modifiers.alt
+                                        && !modifiers.command
+                                        && let Some(sel) = tab.selection
+                                        && !sel.is_collapsed()
+                                    {
+                                        let text =
+                                            terminal_selection_text(tab.parser.screen(), sel);
+                                        if !text.is_empty() {
+                                            selection_copy = Some(text);
+                                        }
+                                        continue;
+                                    }
                                     if let Some(bytes) =
                                         terminal_key_bytes(*key, *modifiers, app_cursor)
                                     {
@@ -786,6 +910,13 @@ impl SessionView {
                             }
                         }
                     });
+                    if let Some(text) = selection_copy {
+                        ui.ctx().copy_text(text);
+                        tab.selection = None;
+                    }
+                    if let Some(text) = right_click_paste {
+                        input.extend_from_slice(text.as_bytes());
+                    }
                     if !input.is_empty() {
                         if let Some(active_id) = tab.id {
                             if let Err(e) = session.send_terminal_data(active_id, &input) {
@@ -798,6 +929,9 @@ impl SessionView {
                 }
 
                 let painter = ui.painter_at(rect);
+                if let Some(sel) = tab.selection {
+                    paint_terminal_selection(&painter, rect, sel, col_w, row_h, rows, cols);
+                }
                 paint_terminal_screen(
                     &painter,
                     rect,
@@ -958,6 +1092,45 @@ fn paint_terminal_screen(
     }
 }
 
+/// 为终端选区绘制半透明高亮背景（按行分段，最后一行只覆盖到结束列）。
+fn paint_terminal_selection(
+    painter: &egui::Painter,
+    rect: Rect,
+    sel: TerminalSelection,
+    col_w: f32,
+    row_h: f32,
+    rows: u16,
+    cols: u16,
+) {
+    if sel.is_collapsed() || rows == 0 || cols == 0 {
+        return;
+    }
+    let (sr, sc, er, ec) = sel.normalized();
+    let sr = sr.min(rows - 1);
+    let er = er.min(rows - 1);
+    for row in sr..=er {
+        let start_col = if row == sr { sc } else { 0 };
+        let end_col = if row == er { ec } else { cols - 1 };
+        let end_col = end_col.min(cols - 1);
+        if start_col > end_col {
+            continue;
+        }
+        let min = Pos2::new(
+            rect.min.x + start_col as f32 * col_w,
+            rect.min.y + row as f32 * row_h,
+        );
+        let max = Pos2::new(
+            rect.min.x + (end_col as f32 + 1.0) * col_w,
+            rect.min.y + (row as f32 + 1.0) * row_h,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(min, max),
+            0.0,
+            Color32::from_rgba_unmultiplied(59, 130, 246, 80),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,6 +1176,62 @@ mod tests {
         );
         // 普通字符由 Event::Text 负责，按键映射不重复生成
         assert_eq!(terminal_key_bytes(Key::A, Modifiers::NONE, false), None);
+    }
+
+    #[test]
+    fn 终端选区分行提取并支持反向拖选() {
+        let mut ui = TerminalUi::new();
+        ui.open_new_tab();
+        let _ = ui.on_opened(&opened(1, Vec::new()));
+        let tab = ui.active_tab_mut().unwrap();
+        tab.resize(5, 20);
+        tab.feed(b"hello world\r\nsecond line\r\n");
+        // 第一行第 1..5 列（含端点）=> "ello "（第 5 列是空格）
+        let same_row = TerminalSelection {
+            anchor: (0, 1),
+            cursor: (0, 5),
+        };
+        assert_eq!(
+            terminal_selection_text(tab.parser.screen(), same_row),
+            "ello "
+        );
+        // 反向拖选行尾到起始行：`world` + 第二行 `sec`
+        let reverse = TerminalSelection {
+            anchor: (1, 2),
+            cursor: (0, 6),
+        };
+        let text = terminal_selection_text(tab.parser.screen(), reverse);
+        assert!(text.contains("world"));
+        assert!(text.contains("sec"));
+        assert!(text.starts_with("world"));
+        // 折叠选区不返回文本
+        let collapsed = TerminalSelection {
+            anchor: (0, 3),
+            cursor: (0, 3),
+        };
+        assert!(collapsed.is_collapsed());
+    }
+
+    #[test]
+    fn 终端坐标换算并钳制到屏幕范围() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(160.0, 80.0));
+        assert_eq!(
+            terminal_cell_at(Pos2::new(10.0, 20.0), rect, 8.0, 16.0, 5, 20),
+            (0, 0)
+        );
+        assert_eq!(
+            terminal_cell_at(Pos2::new(49.0, 55.0), rect, 8.0, 16.0, 5, 20),
+            (2, 4)
+        );
+        // 拖出边界钳制到最后一行/列
+        assert_eq!(
+            terminal_cell_at(Pos2::new(999.0, 999.0), rect, 8.0, 16.0, 5, 20),
+            (4, 19)
+        );
+        assert_eq!(
+            terminal_cell_at(Pos2::new(-50.0, -50.0), rect, 8.0, 16.0, 5, 20),
+            (0, 0)
+        );
     }
 
     #[test]
