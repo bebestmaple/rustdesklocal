@@ -16,6 +16,33 @@ impl SessionView {
         self.send_raw(event);
     }
 
+    /// 切换“交换鼠标左右键”；切换前先按旧映射释放已按下的鼠标键，避免远端卡键。
+    pub(super) fn set_swap_left_right_mouse(&mut self, enabled: bool) {
+        if self.swap_left_right_mouse == enabled {
+            return;
+        }
+        self.release_all();
+        self.swap_left_right_mouse = enabled;
+        self.set_notice(if enabled {
+            "已交换鼠标左右键"
+        } else {
+            "已恢复鼠标左右键"
+        });
+    }
+
+    /// 切换“鼠标滚轮反向”（参照 RustDesk `reverse mouse wheel`）。
+    pub(super) fn set_reverse_mouse_wheel(&mut self, enabled: bool) {
+        if self.reverse_mouse_wheel == enabled {
+            return;
+        }
+        self.reverse_mouse_wheel = enabled;
+        self.set_notice(if enabled {
+            "已开启鼠标滚轮反向"
+        } else {
+            "已恢复鼠标滚轮方向"
+        });
+    }
+
     /// 打开文字聊天窗口并清除未读计数。
     pub(super) fn open_chat(&mut self) {
         self.chat_open = true;

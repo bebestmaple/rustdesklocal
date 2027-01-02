@@ -334,6 +334,35 @@ impl SessionView {
                         if rec_resp.clicked() {
                             toggle_recording = true;
                         }
+                        ui.menu_button("鼠标", |ui| {
+                            let enabled = !self.read_only;
+                            let mut swap = self.swap_left_right_mouse;
+                            let swap_resp = ui.add_enabled(
+                                enabled,
+                                egui::Checkbox::new(&mut swap, "交换鼠标左右键"),
+                            );
+                            let swap_resp = if enabled {
+                                swap_resp
+                            } else {
+                                swap_resp.on_disabled_hover_text("只读模式下不可用")
+                            };
+                            if swap_resp.changed() {
+                                self.set_swap_left_right_mouse(swap);
+                            }
+                            let mut reverse = self.reverse_mouse_wheel;
+                            let reverse_resp = ui.add_enabled(
+                                enabled,
+                                egui::Checkbox::new(&mut reverse, "鼠标滚轮反向"),
+                            );
+                            let reverse_resp = if enabled {
+                                reverse_resp
+                            } else {
+                                reverse_resp.on_disabled_hover_text("只读模式下不可用")
+                            };
+                            if reverse_resp.changed() {
+                                self.set_reverse_mouse_wheel(reverse);
+                            }
+                        });
                         ui.menu_button("操作", |ui| {
                             if ui.button("切换控制端…").clicked() {
                                 self.switch_confirm = true;
@@ -420,14 +449,7 @@ impl SessionView {
                         file_copy_paste_resp.on_disabled_hover_text("被控端未授予文件传输权限")
                     };
                     if file_copy_paste_resp.changed() {
-                        self.file_copy_paste = file_copy_paste;
-                        self.last_synced_files = None;
-                        if !self.file_copy_paste {
-                            self.remote_clipboard = None;
-                        } else if self.file_copy_paste_active() {
-                            // 重新开启时立即同步当前剪贴板里的文件列表，与 RustDesk 启用文件剪贴板上下文一致
-                            self.sync_local_clipboard();
-                        }
+                        self.set_file_copy_paste(file_copy_paste);
                     }
                     ui.checkbox(&mut self.show_remote_cursor, "显示远端光标");
                     let mut show_my_cursor = self.show_my_cursor;
@@ -852,6 +874,8 @@ impl SessionView {
                     let Some(mb) = map_pointer_button(button) else {
                         continue;
                     };
+                    // 交换鼠标左右键时按物理键位在发送前映射，held_buttons 记录映射后的按键保证抬起成对
+                    let mb = swap_mouse_button(mb, self.swap_left_right_mouse);
                     if pressed {
                         if let Some((rx, ry)) = map_pos_to_view(
                             pos,
@@ -897,7 +921,10 @@ impl SessionView {
                 }
                 egui::Event::MouseWheel { unit, delta, .. } => {
                     if response.hovered() || has_focus {
-                        let d = wheel_to_delta(unit, delta.y);
+                        let d = reverse_wheel_delta(
+                            wheel_to_delta(unit, delta.y),
+                            self.reverse_mouse_wheel,
+                        );
                         if d != 0 {
                             let pos = self.last_mouse.get(&window_key).copied().or_else(|| {
                                 response.hover_pos().and_then(|p| {

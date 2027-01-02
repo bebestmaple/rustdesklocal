@@ -331,6 +331,40 @@ fn 多格式剪贴板签名覆盖所有格式且提示列出同时同步格式()
 }
 
 #[test]
+fn 鼠标左右键交换与滚轮反向映射() {
+    // 关闭时保持原按键与方向
+    assert_eq!(
+        swap_mouse_button(MouseButton::Left, false),
+        MouseButton::Left
+    );
+    assert_eq!(
+        swap_mouse_button(MouseButton::Right, false),
+        MouseButton::Right
+    );
+    assert_eq!(
+        swap_mouse_button(MouseButton::Middle, false),
+        MouseButton::Middle
+    );
+    assert_eq!(reverse_wheel_delta(120, false), 120);
+    // 开启后仅互换左/右键，中键不变，滚轮增量取反
+    assert_eq!(
+        swap_mouse_button(MouseButton::Left, true),
+        MouseButton::Right
+    );
+    assert_eq!(
+        swap_mouse_button(MouseButton::Right, true),
+        MouseButton::Left
+    );
+    assert_eq!(
+        swap_mouse_button(MouseButton::Middle, true),
+        MouseButton::Middle
+    );
+    assert_eq!(reverse_wheel_delta(120, true), -120);
+    assert_eq!(reverse_wheel_delta(-240, true), 240);
+    assert_eq!(reverse_wheel_delta(0, true), 0);
+}
+
+#[test]
 fn 剪贴板轮询在文本同步或剪贴板文件启用时运行() {
     let poll = super::clipboard::should_poll_local_clipboard;
     // 文本同步与剪贴板文件复制粘贴互相独立，任一可用且会话活动时就轮询本机剪贴板

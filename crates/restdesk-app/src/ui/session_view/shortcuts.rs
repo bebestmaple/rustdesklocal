@@ -64,6 +64,25 @@ impl SessionView {
             ShortcutAction::ToggleShowMyCursor => {
                 self.set_show_my_cursor(!self.show_my_cursor);
             }
+            ShortcutAction::ToggleReverseMouseWheel => {
+                if !self.read_only {
+                    self.set_reverse_mouse_wheel(!self.reverse_mouse_wheel);
+                }
+            }
+            ShortcutAction::ToggleSwapLeftRightMouse => {
+                if !self.read_only {
+                    self.set_swap_left_right_mouse(!self.swap_left_right_mouse);
+                }
+            }
+            ShortcutAction::ToggleEnableFileCopyPaste => {
+                if self.read_only {
+                    self.set_notice("只读模式下不可用");
+                } else if !self.file_transfer_allowed {
+                    self.set_notice("被控端未授予文件传输权限");
+                } else {
+                    self.set_file_copy_paste(!self.file_copy_paste);
+                }
+            }
             ShortcutAction::ToggleBlockInput => self.toggle_block_input(),
             ShortcutAction::ToggleMute => self.toggle_audio(),
             ShortcutAction::ToggleLockAfterSessionEnd => {

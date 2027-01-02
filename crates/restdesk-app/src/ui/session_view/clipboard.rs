@@ -17,6 +17,25 @@ impl SessionView {
         self.file_copy_paste && self.file_transfer_allowed && !self.read_only
     }
 
+    /// 切换剪贴板文件复制粘贴（参照 RustDesk `enable-file-copy-paste` 工具条开关）。
+    pub(super) fn set_file_copy_paste(&mut self, enabled: bool) {
+        if self.file_copy_paste == enabled {
+            return;
+        }
+        self.file_copy_paste = enabled;
+        self.last_synced_files = None;
+        if enabled {
+            self.set_notice("已允许复制粘贴文件");
+            if self.file_copy_paste_active() {
+                // 重新开启时立即同步当前剪贴板里的文件列表，与 RustDesk 启用文件剪贴板上下文一致
+                self.sync_local_clipboard();
+            }
+        } else {
+            self.remote_clipboard = None;
+            self.set_notice("已关闭剪贴板文件复制粘贴");
+        }
+    }
+
     /// 本机剪贴板发生变化：把当前剪贴板中同时存在的文本、HTML、RTF、SVG、Excel XML 与图片
     /// 打包为一条 MultiClipboards 同时发往被控端；文件列表优先单独走远程文件剪贴板通道，
     /// 受会话内“文件复制粘贴”开关与文件传输权限约束。

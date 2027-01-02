@@ -229,6 +229,23 @@ pub fn wheel_to_delta(unit: egui::MouseWheelUnit, delta_y: f32) -> i32 {
     (notches * 120.0).round() as i32
 }
 
+/// 反转鼠标滚轮方向（参照 RustDesk `reverse-mouse-wheel`：发送前把滚轮增量取反）。
+pub fn reverse_wheel_delta(delta: i32, reverse: bool) -> i32 {
+    if reverse { -delta } else { delta }
+}
+
+/// 交换鼠标左右键（参照 RustDesk `swap-left-right-mouse`：仅互换主键与次键，中键不变）。
+pub fn swap_mouse_button(button: MouseButton, swap: bool) -> MouseButton {
+    if !swap {
+        return button;
+    }
+    match button {
+        MouseButton::Left => MouseButton::Right,
+        MouseButton::Right => MouseButton::Left,
+        MouseButton::Middle => MouseButton::Middle,
+    }
+}
+
 /// 需要同步给远端的修饰键状态（meta 表示 Win 键粘滞状态）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModState {
@@ -788,6 +805,10 @@ pub struct SessionView {
     remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
     /// 会话内显示远端光标开关（快捷键 toggle_show_remote_cursor 切换）
     show_remote_cursor: bool,
+    /// 交换鼠标左右键（参照 RustDesk `swap-left-right-mouse`，工具条“鼠标”菜单与快捷键切换）
+    swap_left_right_mouse: bool,
+    /// 反转鼠标滚轮方向（参照 RustDesk `reverse mouse wheel`，工具条“鼠标”菜单与快捷键切换）
+    reverse_mouse_wheel: bool,
     /// 本机模态窗口（如新建连接对话框）打开时暂停向远端转发键鼠输入
     input_blocked: bool,
     /// 是否在被控端本机屏幕显示“我的光标”白板覆盖层（快捷键 toggle_show_my_cursor 切换）
@@ -1081,6 +1102,8 @@ impl SessionView {
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
             show_remote_cursor: true,
+            swap_left_right_mouse: false,
+            reverse_mouse_wheel: false,
             input_blocked: false,
             show_my_cursor: false,
             shortcuts,
