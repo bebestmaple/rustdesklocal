@@ -1256,6 +1256,17 @@ impl SessionView {
                     ui.label(theme::muted(format!("{:.0} fps", self.stats.fps)));
                     ui.label(theme::muted(format!("{:.0} kbps", self.stats.kbps)));
                     ui.label(theme::muted(format!("延迟 {} ms", self.stats.latency_ms)));
+                    // 与桌面会话共用 show-quality-monitor 本地选项（参照 RustDesk 摄像头页 QualityMonitor）
+                    let mut show_quality_monitor = self.show_quality_monitor;
+                    if ui
+                        .checkbox(&mut show_quality_monitor, "质量监测")
+                        .on_hover_text(
+                            "显示质量监测面板（实时速率、帧率、延迟、目标码率与编码格式）",
+                        )
+                        .changed()
+                    {
+                        self.show_quality_monitor = show_quality_monitor;
+                    }
                     if let Some((text, until)) = &self.notice {
                         if Instant::now() < *until {
                             ui.label(RichText::new(text.clone()).color(colors::WARN).small());
@@ -1333,6 +1344,10 @@ impl SessionView {
                     Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
+                // 摄像头画面右上角同样显示画质监测浮层（参照 RustDesk view_camera_page.dart）
+                if self.show_quality_monitor {
+                    self.show_quality_monitor_overlay(ui.ctx(), canvas_rect, 0);
+                }
             });
 
         action
