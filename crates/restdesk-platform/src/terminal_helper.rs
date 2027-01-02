@@ -963,14 +963,10 @@ mod tests {
         let mut input = 连接测试管道(input_handle, &input_name);
         let output = 连接测试管道(output_handle, &output_name);
 
-        // 发送命令后正常退出 shell，验证 helper 能自然退出并把回显透传给输出管道
+        // 在辅助线程读取输出，边读边周期性重发命令：PowerShell 启动阶段可能清空早期输入，
+        // 固定只写一次在冷启动较慢的 CI 机器上可能丢失。
         let marker = "RESTDESK_HELPER_EXIT_OK_4821";
         let script = format!("echo {marker}\r\nexit\r\n");
-        input
-            .write_all(&encode_data_message(script.as_bytes()))
-            .unwrap();
-        input.flush().unwrap();
-
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let reader = thread::spawn(move || {
             let mut output = output;
@@ -989,10 +985,29 @@ mod tests {
         });
 
         let mut collected = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_marker = false;
+        let mut last_sent: Option<Instant> = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline && !helper.is_finished() {
-            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
+            let now = Instant::now();
+            if !saw_marker
+                && last_sent
+                    .is_none_or(|sent| now.duration_since(sent) >= Duration::from_millis(200))
+            {
+                if input
+                    .write_all(&encode_data_message(script.as_bytes()))
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = input.flush();
+                last_sent = Some(now);
+            }
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(20)) {
                 collected.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&collected).contains(marker) {
+                    saw_marker = true;
+                }
             }
         }
         let result = helper.join().expect("helper 线程不应 panic");

@@ -1172,6 +1172,51 @@ fn spawn_pty_shell(rows: u16, cols: u16) -> Result<PtyShell, String> {
 mod tests {
     use super::*;
 
+    /// 周期性向真实 shell 重发 `echo <marker>` 并收集输出，直到收到回显或超时。
+    ///
+    /// PowerShell 启动阶段会先输出光标位置查询并可能清空早期输入，CI 冷启动较慢时
+    /// 单次写入可能被丢弃，因此按固定间隔重试，直到 shell 就绪并完成回显。
+    fn wait_for_shell_marker(
+        manager: &mut TerminalManager,
+        id: i32,
+        marker: &str,
+        timeout: Duration,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        let cmd = format!("echo {marker}\r\n");
+        let mut collected = Vec::new();
+        let mut last_sent: Option<Instant> = None;
+        loop {
+            for resp in manager.poll_outputs() {
+                if let TerminalResponseMsg::Data(data) = resp {
+                    let raw = if data.compressed {
+                        decompress_terminal_data(&data.data).unwrap_or_default()
+                    } else {
+                        data.data
+                    };
+                    collected.extend_from_slice(&raw);
+                }
+            }
+            if String::from_utf8_lossy(&collected).contains(marker) {
+                return String::from_utf8_lossy(&collected).into_owned();
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return String::from_utf8_lossy(&collected).into_owned();
+            }
+            if last_sent.is_none_or(|sent| now.duration_since(sent) >= Duration::from_millis(200)) {
+                let resp = manager.handle_action(TerminalActionMsg::Data(TerminalData {
+                    terminal_id: id,
+                    data: cmd.clone().into_bytes(),
+                    compressed: false,
+                }));
+                assert!(resp.is_none(), "输入不应立即返回错误: {resp:?}");
+                last_sent = Some(now);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn 输出缓存按行追加并限制大小() {
         let mut buffer = OutputBuffer::new();
@@ -1243,53 +1288,9 @@ mod tests {
         assert!(opened.pid > 0);
         assert_eq!(manager.session_count(), 1);
 
-        // 先等待 shell 产生首批输出（提示符/横幅）再写入命令，
-        // 避免并行跑测试时固定等待 300ms 不够导致输入被丢弃。
-        let mut collected = Vec::new();
-        let ready_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < ready_deadline {
-            for resp in manager.poll_outputs() {
-                if let TerminalResponseMsg::Data(data) = resp {
-                    let raw = if data.compressed {
-                        decompress_terminal_data(&data.data).unwrap()
-                    } else {
-                        data.data
-                    };
-                    collected.extend_from_slice(&raw);
-                }
-            }
-            if !collected.is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        // 等待 shell 完成初始化并回显命令（启动阶段可能清空早期输入，内部会重发命令）
         let marker = "RESTDESK_TERM_OK_9527";
-        let cmd = format!("echo {marker}\r\n");
-        let resp = manager.handle_action(TerminalActionMsg::Data(TerminalData {
-            terminal_id: id,
-            data: cmd.into_bytes(),
-            compressed: false,
-        }));
-        assert!(resp.is_none(), "输入不应立即返回错误: {resp:?}");
-
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline {
-            for resp in manager.poll_outputs() {
-                if let TerminalResponseMsg::Data(data) = resp {
-                    let raw = if data.compressed {
-                        decompress_terminal_data(&data.data).unwrap()
-                    } else {
-                        data.data
-                    };
-                    collected.extend_from_slice(&raw);
-                }
-            }
-            if String::from_utf8_lossy(&collected).contains(marker) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let text = String::from_utf8_lossy(&collected);
+        let text = wait_for_shell_marker(&mut manager, id, marker, Duration::from_secs(45));
         assert!(
             text.contains(marker),
             "终端输出中未找到回显标记，已收到: {text:?}"
@@ -1328,34 +1329,11 @@ mod tests {
         let id = opened.terminal_id;
         let pid = opened.pid;
 
-        thread::sleep(Duration::from_millis(300));
         let marker = "RESTDESK_TERM_PERSIST_7319";
-        manager.handle_action(TerminalActionMsg::Data(TerminalData {
-            terminal_id: id,
-            data: format!("echo {marker}\r\n").into_bytes(),
-            compressed: false,
-        }));
-        let mut collected = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline {
-            for resp in manager.poll_outputs() {
-                if let TerminalResponseMsg::Data(data) = resp {
-                    let raw = if data.compressed {
-                        decompress_terminal_data(&data.data).unwrap()
-                    } else {
-                        data.data
-                    };
-                    collected.extend_from_slice(&raw);
-                }
-            }
-            if String::from_utf8_lossy(&collected).contains(marker) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        let text = wait_for_shell_marker(&mut manager, id, marker, Duration::from_secs(45));
         assert!(
-            String::from_utf8_lossy(&collected).contains(marker),
-            "首次连接应收到命令回显"
+            text.contains(marker),
+            "首次连接应收到命令回显，已收到: {text:?}"
         );
 
         // 模拟断开后以同一持久服务重新连接：open(0) 恢复原终端并重放缓存输出
@@ -1392,30 +1370,11 @@ mod tests {
 
         // 重连后仍可继续向同一个 shell 发送命令
         let marker2 = "RESTDESK_TERM_PERSIST_AFTER";
-        manager.handle_action(TerminalActionMsg::Data(TerminalData {
-            terminal_id: id,
-            data: format!("echo {marker2}\r\n").into_bytes(),
-            compressed: false,
-        }));
-        let mut after = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline {
-            for resp in manager.poll_outputs() {
-                if let TerminalResponseMsg::Data(data) = resp {
-                    let raw = if data.compressed {
-                        decompress_terminal_data(&data.data).unwrap()
-                    } else {
-                        data.data
-                    };
-                    after.extend_from_slice(&raw);
-                }
-            }
-            if String::from_utf8_lossy(&after).contains(marker2) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(String::from_utf8_lossy(&after).contains(marker2));
+        let text = wait_for_shell_marker(&mut manager, id, marker2, Duration::from_secs(30));
+        assert!(
+            text.contains(marker2),
+            "重连后的同一 shell 应继续输出命令回显，已收到: {text:?}"
+        );
         manager.shutdown_all();
     }
 

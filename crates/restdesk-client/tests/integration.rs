@@ -4366,6 +4366,56 @@ fn terminal_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 周期性向真实 shell 重发 `echo <marker>` 并收集输出，直到收到回显标记或超时。
+///
+/// Windows PowerShell/PSReadLine 启动时会先发出光标位置查询（ESC[6n），并可能清空
+/// 初始化阶段写入的输入；在 CI 等冷启动较慢或负载较高的机器上，等首块输出后只发送
+/// 一次命令可能被丢弃。这里按固定间隔重发同一条命令，直到 shell 就绪并完成回显。
+fn wait_for_shell_echo(
+    session: &ClientSession,
+    terminal_id: i32,
+    marker: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    let command = format!("echo {marker}\r\n");
+    let mut collected = Vec::new();
+    let mut last_sent: Option<Instant> = None;
+    loop {
+        loop {
+            match session.events().try_recv() {
+                Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
+                    assert_eq!(data.terminal_id, terminal_id);
+                    assert!(!data.compressed, "主控端读线程应完成解压");
+                    collected.extend_from_slice(&data.data);
+                    if String::from_utf8_lossy(&collected).contains(marker) {
+                        return String::from_utf8_lossy(&collected).into_owned();
+                    }
+                }
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    return String::from_utf8_lossy(&collected).into_owned();
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return String::from_utf8_lossy(&collected).into_owned();
+        }
+        if last_sent.is_none_or(|sent| now.duration_since(sent) >= Duration::from_millis(200)) {
+            if session
+                .send_terminal_data(terminal_id, command.as_bytes())
+                .is_err()
+            {
+                return String::from_utf8_lossy(&collected).into_owned();
+            }
+            last_sent = Some(now);
+        }
+        sleep(Duration::from_millis(10));
+    }
+}
+
 /// 构造远程终端连接参数。
 fn terminal_options(
     addr: std::net::SocketAddr,
@@ -4444,38 +4494,10 @@ fn 远程终端连接仅开放终端权限并可交互与收回权限() {
     assert!(terminal_id > 0, "被控端应分配终端编号");
     assert!(opened.pid > 0, "被控端应返回 shell 进程号");
 
-    // 等待 shell 初始提示符输出后再发送命令：PowerShell 加载 profile 期间可能清空输入缓冲，
-    // 固定延时在系统高负载时容易让命令丢失。
-    assert!(
-        wait_for(&session, Duration::from_secs(8), |ev| {
-            matches!(ev, ClientEvent::Terminal(TerminalResponseMsg::Data(_)))
-        })
-        .is_some(),
-        "应收到终端初始输出"
-    );
-    sleep(Duration::from_millis(100));
+    // PowerShell/PSReadLine 启动阶段会先输出光标位置查询并可能清空此时写入的输入；
+    // 周期重发命令直到收到回显，避免 CI 冷启动较慢或高负载时单次发送被丢弃。
     let marker = "RESTDESK_TERMINAL_E2E_8842";
-    session
-        .send_terminal_data(terminal_id, format!("echo {marker}\r\n").as_bytes())
-        .expect("发送终端输入应成功");
-    let mut collected = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        match session.events().try_recv() {
-            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
-                assert!(!data.compressed, "主控端读线程应完成解压");
-                assert_eq!(data.terminal_id, terminal_id);
-                collected.extend_from_slice(&data.data);
-                if String::from_utf8_lossy(&collected).contains(marker) {
-                    break;
-                }
-            }
-            Ok(_) => sleep(Duration::from_millis(5)),
-            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
-            Err(TryRecvError::Disconnected) => break,
-        }
-    }
-    let text = String::from_utf8_lossy(&collected);
+    let text = wait_for_shell_echo(&session, terminal_id, marker, Duration::from_secs(45));
     assert!(
         text.contains(marker),
         "终端输出中未找到回显标记，已收到: {text:?}"
@@ -5339,36 +5361,12 @@ fn 持久远程终端断线后重连恢复同一会话并重放输出() {
     let terminal_id = opened.terminal_id;
     let pid = opened.pid;
 
-    assert!(
-        wait_for(&first, Duration::from_secs(8), |ev| {
-            matches!(ev, ClientEvent::Terminal(TerminalResponseMsg::Data(_)))
-        })
-        .is_some(),
-        "应收到持久终端初始输出"
-    );
-    sleep(Duration::from_millis(100));
+    // 首次连接同样等待真实 shell 完成初始化并回显标记
     let marker = "RESTDESK_PERSIST_E2E_5173";
-    first
-        .send_terminal_data(terminal_id, format!("echo {marker}\r\n").as_bytes())
-        .expect("发送终端输入应成功");
-    let mut collected = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        match first.events().try_recv() {
-            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
-                collected.extend_from_slice(&data.data);
-                if String::from_utf8_lossy(&collected).contains(marker) {
-                    break;
-                }
-            }
-            Ok(_) => sleep(Duration::from_millis(5)),
-            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
-            Err(TryRecvError::Disconnected) => break,
-        }
-    }
+    let text = wait_for_shell_echo(&first, terminal_id, marker, Duration::from_secs(45));
     assert!(
-        String::from_utf8_lossy(&collected).contains(marker),
-        "首次连接应收到命令回显"
+        text.contains(marker),
+        "首次连接应收到命令回显，已收到: {text:?}"
     );
 
     // 断开连接但请求保留持久终端
@@ -5421,27 +5419,10 @@ fn 持久远程终端断线后重连恢复同一会话并重放输出() {
 
     // 重连后继续在同一 shell 中执行命令
     let marker2 = "RESTDESK_PERSIST_E2E_AFTER";
-    second
-        .send_terminal_data(terminal_id, format!("echo {marker2}\r\n").as_bytes())
-        .expect("重连后发送输入应成功");
-    let mut after = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        match second.events().try_recv() {
-            Ok(ClientEvent::Terminal(TerminalResponseMsg::Data(data))) => {
-                after.extend_from_slice(&data.data);
-                if String::from_utf8_lossy(&after).contains(marker2) {
-                    break;
-                }
-            }
-            Ok(_) => sleep(Duration::from_millis(5)),
-            Err(TryRecvError::Empty) => sleep(Duration::from_millis(10)),
-            Err(TryRecvError::Disconnected) => break,
-        }
-    }
+    let text = wait_for_shell_echo(&second, terminal_id, marker2, Duration::from_secs(30));
     assert!(
-        String::from_utf8_lossy(&after).contains(marker2),
-        "重连后的同一 shell 应继续输出命令回显"
+        text.contains(marker2),
+        "重连后的同一 shell 应继续输出命令回显，已收到: {text:?}"
     );
 
     // 显式关闭终端结束持久会话
