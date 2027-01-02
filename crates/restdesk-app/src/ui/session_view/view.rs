@@ -39,6 +39,7 @@ impl SessionView {
             (shape.hot_x, shape.hot_y),
             (shape.width, shape.height),
             img_rect,
+            self.zoom_cursor,
         ) else {
             return false;
         };
@@ -378,6 +379,15 @@ impl SessionView {
                                 {
                                     self.set_follow_remote_window(follow_window);
                                 }
+                            }
+                            ui.separator();
+                            let mut zoom_cursor = self.zoom_cursor;
+                            if ui
+                                .checkbox(&mut zoom_cursor, "缩放光标")
+                                .on_hover_text("光标随远程画面缩放；关闭时保持本机大小")
+                                .changed()
+                            {
+                                self.set_zoom_cursor(zoom_cursor);
                             }
                         });
                         ui.menu_button("操作", |ui| {
@@ -1334,6 +1344,8 @@ impl SessionView {
 /// 的虚拟桌面原点，`view.offset_x/y` 为视图相对采集画面的偏移（“全部显示器”裁剪或单屏
 /// 显示），再按画面缩放比例与热点换算到界面坐标；不可见、形状无效或落在视图外时返回
 /// `None`。
+/// `zoom_cursor` 为 `true` 时光标随画面缩放（参照 RustDesk `zoom-cursor`）；
+/// 为 `false` 时保持本机像素尺寸，仅把热点对齐到远端光标位置。
 pub(super) fn remote_cursor_rect(
     cursor: (i32, i32, bool),
     capture_origin: (i32, i32),
@@ -1341,6 +1353,7 @@ pub(super) fn remote_cursor_rect(
     hot: (u32, u32),
     size: (u32, u32),
     img_rect: Rect,
+    zoom_cursor: bool,
 ) -> Option<Rect> {
     let (x, y, visible) = cursor;
     if !visible || size.0 == 0 || size.1 == 0 || view.view_w == 0 || view.view_h == 0 {
@@ -1354,11 +1367,18 @@ pub(super) fn remote_cursor_rect(
     }
     let scale_x = img_rect.width() / view.view_w as f32;
     let scale_y = img_rect.height() / view.view_h as f32;
-    let min = img_rect.min
-        + egui::vec2(
-            local_x as f32 * scale_x - hot.0 as f32 * scale_x,
-            local_y as f32 * scale_y - hot.1 as f32 * scale_y,
-        );
-    let rect_size = egui::vec2(size.0 as f32 * scale_x, size.1 as f32 * scale_y);
+    let pointer_x = img_rect.min.x + local_x as f32 * scale_x;
+    let pointer_y = img_rect.min.y + local_y as f32 * scale_y;
+    let (hot_x, hot_y) = if zoom_cursor {
+        (hot.0 as f32 * scale_x, hot.1 as f32 * scale_y)
+    } else {
+        (hot.0 as f32, hot.1 as f32)
+    };
+    let min = egui::pos2(pointer_x - hot_x, pointer_y - hot_y);
+    let rect_size = if zoom_cursor {
+        egui::vec2(size.0 as f32 * scale_x, size.1 as f32 * scale_y)
+    } else {
+        egui::vec2(size.0 as f32, size.1 as f32)
+    };
     Some(Rect::from_min_size(min, rect_size))
 }

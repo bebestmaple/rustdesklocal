@@ -571,6 +571,20 @@ impl SessionView {
         });
     }
 
+    /// 切换“缩放光标”（参照 RustDesk `zoom-cursor`）：开启后远端光标随画面缩放，
+    /// 关闭时保持本机大小。
+    pub(super) fn set_zoom_cursor(&mut self, enabled: bool) {
+        if self.zoom_cursor == enabled {
+            return;
+        }
+        self.zoom_cursor = enabled;
+        self.set_notice(if enabled {
+            "已开启缩放光标：光标随远程画面缩放"
+        } else {
+            "已关闭缩放光标：光标保持本机大小"
+        });
+    }
+
     /// 是否显示并允许切换“跟随远端光标/远端窗口焦点”（参照 RustDesk `toolbarCursor` 条件：
     /// 多显示器、当前不是“全部显示器”、非独立显示器多窗口模式）。
     pub(super) fn can_follow_remote_display(&self) -> bool {

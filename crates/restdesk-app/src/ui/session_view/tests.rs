@@ -588,6 +588,7 @@ fn 远端光标按视图原点缩放与热点换算() {
         (2, 3),
         (32, 32),
         frame,
+        true,
     )
     .expect("视图内的可见光标应可绘制");
     let scale = 800.0 / 1920.0;
@@ -595,6 +596,21 @@ fn 远端光标按视图原点缩放与热点换算() {
     assert!((rect.height() - 32.0 * scale).abs() < 0.001);
     assert!((rect.min.x - (frame.min.x + (960.0 - 2.0) * scale)).abs() < 0.001);
     assert!((rect.min.y - (frame.min.y + (540.0 - 3.0) * scale)).abs() < 0.001);
+    // 关闭缩放光标：尺寸保持本机像素，仅把热点对齐到远端光标位置
+    let fixed = remote_cursor_rect(
+        (100 + 960, 50 + 540, true),
+        (100, 50),
+        &view,
+        (2, 3),
+        (32, 32),
+        frame,
+        false,
+    )
+    .expect("视图内的可见光标应可绘制");
+    assert!((fixed.width() - 32.0).abs() < 0.001);
+    assert!((fixed.height() - 32.0).abs() < 0.001);
+    assert!((fixed.min.x - (frame.min.x + 960.0 * scale - 2.0)).abs() < 0.001);
+    assert!((fixed.min.y - (frame.min.y + 540.0 * scale - 3.0)).abs() < 0.001);
     // 负坐标（左侧副屏）同样按虚拟桌面原点换算
     let crop_view = RemoteCanvasView {
         uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(0.5, 1.0)),
@@ -611,6 +627,7 @@ fn 远端光标按视图原点缩放与热点换算() {
         (0, 0),
         (10, 10),
         frame_left,
+        true,
     )
     .expect("负坐标视图内光标应可绘制");
     assert!((left.min.x - (frame_left.min.x + 10.0 * (frame_left.width() / 960.0))).abs() < 0.001);
@@ -622,14 +639,35 @@ fn 远端光标按视图原点缩放与热点换算() {
             &view,
             (0, 0),
             (8, 8),
-            frame
+            frame,
+            true
         )
         .is_none()
     );
     assert!(
-        remote_cursor_rect((100, 50, false), (100, 50), &view, (0, 0), (8, 8), frame).is_none()
+        remote_cursor_rect(
+            (100, 50, false),
+            (100, 50),
+            &view,
+            (0, 0),
+            (8, 8),
+            frame,
+            true
+        )
+        .is_none()
     );
-    assert!(remote_cursor_rect((100, 50, true), (100, 50), &view, (0, 0), (0, 8), frame).is_none());
+    assert!(
+        remote_cursor_rect(
+            (100, 50, true),
+            (100, 50),
+            &view,
+            (0, 0),
+            (0, 8),
+            frame,
+            true
+        )
+        .is_none()
+    );
     let zero_view = RemoteCanvasView {
         uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         view_w: 0,
@@ -644,7 +682,8 @@ fn 远端光标按视图原点缩放与热点换算() {
             &zero_view,
             (0, 0),
             (8, 8),
-            frame
+            frame,
+            true
         )
         .is_none()
     );

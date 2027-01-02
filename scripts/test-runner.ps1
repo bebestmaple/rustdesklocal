@@ -32,6 +32,12 @@ New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 $stableBase = $base -replace '-[0-9a-fA-F]{16}$', ''
 $dest = Join-Path $destDir ($stableBase + '.exe')
 
+# 限制并行测试数：项目集成测试会并发拉起大量被控端推流线程与软件编解码器，
+# 默认按全部逻辑核并发时容易在握手/回显处超时；外部已显式配置时不覆盖。
+if (-not $env:RUST_TEST_THREADS) {
+    $env:RUST_TEST_THREADS = [string][Math]::Max(1, [Math]::Min(4, [Environment]::ProcessorCount))
+}
+
 Copy-Item -LiteralPath $exe -Destination $dest -Force
 & $dest @rest
 exit $LASTEXITCODE

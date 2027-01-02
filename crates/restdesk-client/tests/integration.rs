@@ -133,6 +133,27 @@ fn collect_events_for(session: &ClientSession, duration: Duration) -> Vec<Client
     out
 }
 
+/// 收集会话事件直到满足条件或超时，保留满足条件前到达的全部事件。
+fn collect_events_until<F: Fn(&[ClientEvent]) -> bool>(
+    session: &ClientSession,
+    timeout: Duration,
+    done: F,
+) -> Vec<ClientEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    while Instant::now() < deadline {
+        if done(&out) {
+            break;
+        }
+        match session.events().try_recv() {
+            Ok(ev) => out.push(ev),
+            Err(TryRecvError::Empty) => sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    out
+}
+
 /// 在超时时间内等待某个条件成立。
 fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
     let deadline = Instant::now() + timeout;
@@ -4336,6 +4357,15 @@ fn 文件传输连接在未授权时返回明确原因() {
     host.stop();
 }
 
+/// 真实终端 shell 测试串行锁：与平台层终端测试一致，避免并行拉起多个 ConPTY/PowerShell
+/// 时系统负载过高导致命令回显在超时前未能到达。
+fn terminal_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 构造远程终端连接参数。
 fn terminal_options(
     addr: std::net::SocketAddr,
@@ -4349,6 +4379,7 @@ fn terminal_options(
 
 #[test]
 fn 远程终端连接仅开放终端权限并可交互与收回权限() {
+    let _guard = terminal_test_guard();
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880026");
     let mut session = ClientSession::connect(terminal_options(addr, "880026", "终端主控端"))
@@ -4413,7 +4444,16 @@ fn 远程终端连接仅开放终端权限并可交互与收回权限() {
     assert!(terminal_id > 0, "被控端应分配终端编号");
     assert!(opened.pid > 0, "被控端应返回 shell 进程号");
 
-    sleep(Duration::from_millis(600));
+    // 等待 shell 初始提示符输出后再发送命令：PowerShell 加载 profile 期间可能清空输入缓冲，
+    // 固定延时在系统高负载时容易让命令丢失。
+    assert!(
+        wait_for(&session, Duration::from_secs(8), |ev| {
+            matches!(ev, ClientEvent::Terminal(TerminalResponseMsg::Data(_)))
+        })
+        .is_some(),
+        "应收到终端初始输出"
+    );
+    sleep(Duration::from_millis(100));
     let marker = "RESTDESK_TERMINAL_E2E_8842";
     session
         .send_terminal_data(terminal_id, format!("echo {marker}\r\n").as_bytes())
@@ -4567,7 +4607,16 @@ fn 远端光标位置与形状按变化增量同步() {
         .expect("连接被控端失败");
 
     // 首次同步：发送一次当前位置与一次完整形状，之后位置/形状不变时不重复发送
-    let events = collect_events_for(&session, Duration::from_millis(300));
+    let mut events = collect_events_until(&session, Duration::from_secs(3), |events| {
+        let has_pos = events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorPosition { .. }));
+        let has_shape = events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorData(_)));
+        has_pos && has_shape
+    });
+    events.extend(collect_events_for(&session, Duration::from_millis(150)));
     let positions: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -4592,7 +4641,12 @@ fn 远端光标位置与形状按变化增量同步() {
 
     // 仅位置变化（包含负坐标，覆盖多显示器虚拟桌面左侧）：只发位置，不重发形状
     backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(-12, 500, true)));
-    let events = collect_events_for(&session, Duration::from_millis(250));
+    let mut events = collect_events_until(&session, Duration::from_secs(3), |events| {
+        events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorPosition { .. }))
+    });
+    events.extend(collect_events_for(&session, Duration::from_millis(150)));
     let positions: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -4610,7 +4664,12 @@ fn 远端光标位置与形状按变化增量同步() {
 
     // 隐藏光标：visible=false，不发送形状
     backend.set_cursor_snapshot(Some(TestBackend::synthetic_cursor(40, 30, false)));
-    let events = collect_events_for(&session, Duration::from_millis(250));
+    let mut events = collect_events_until(&session, Duration::from_secs(3), |events| {
+        events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorPosition { .. }))
+    });
+    events.extend(collect_events_for(&session, Duration::from_millis(150)));
     let positions: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -4641,7 +4700,16 @@ fn 远端光标位置与形状按变化增量同步() {
     };
     let changed_id = changed.shape.as_ref().unwrap().content_id();
     backend.set_cursor_snapshot(Some(changed));
-    let events = collect_events_for(&session, Duration::from_millis(250));
+    let mut events = collect_events_until(&session, Duration::from_secs(3), |events| {
+        let has_pos = events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorPosition { .. }));
+        let has_shape = events
+            .iter()
+            .any(|ev| matches!(ev, ClientEvent::CursorData(_)));
+        has_pos && has_shape
+    });
+    events.extend(collect_events_for(&session, Duration::from_millis(150)));
     let positions: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -4664,7 +4732,7 @@ fn 远端光标位置与形状按变化增量同步() {
     assert_eq!(shapes[0].rgba, vec![10, 20, 30, 255]);
 
     // 位置与形状均稳定：不再产生任何光标帧
-    let events = collect_events_for(&session, Duration::from_millis(200));
+    let events = collect_events_for(&session, Duration::from_millis(150));
     assert!(
         !events.iter().any(|ev| matches!(
             ev,
@@ -5247,6 +5315,7 @@ fn 会话内热切换硬件编解码开关并收到解码帧() {
 
 #[test]
 fn 持久远程终端断线后重连恢复同一会话并重放输出() {
+    let _guard = terminal_test_guard();
     let backend = TestBackend::new(64, 48);
     let (mut host, state, addr) = start_test_host(&backend, "880028");
 
@@ -5270,7 +5339,14 @@ fn 持久远程终端断线后重连恢复同一会话并重放输出() {
     let terminal_id = opened.terminal_id;
     let pid = opened.pid;
 
-    sleep(Duration::from_millis(600));
+    assert!(
+        wait_for(&first, Duration::from_secs(8), |ev| {
+            matches!(ev, ClientEvent::Terminal(TerminalResponseMsg::Data(_)))
+        })
+        .is_some(),
+        "应收到持久终端初始输出"
+    );
+    sleep(Duration::from_millis(100));
     let marker = "RESTDESK_PERSIST_E2E_5173";
     first
         .send_terminal_data(terminal_id, format!("echo {marker}\r\n").as_bytes())

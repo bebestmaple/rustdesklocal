@@ -65,6 +65,9 @@ impl SessionView {
                     });
                 }
             }
+            ShortcutAction::ToggleZoomCursor => {
+                self.set_zoom_cursor(!self.zoom_cursor);
+            }
             ShortcutAction::ToggleFollowRemoteCursor => {
                 self.set_follow_remote_cursor(!self.follow_remote_cursor);
             }

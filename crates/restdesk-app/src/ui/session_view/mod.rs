@@ -839,6 +839,8 @@ pub struct SessionView {
     remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
     /// 会话内显示远端光标开关（快捷键 toggle_show_remote_cursor 切换）
     show_remote_cursor: bool,
+    /// 远端光标是否随画面缩放（参照 RustDesk `zoom-cursor`，默认关闭保持本机大小）
+    zoom_cursor: bool,
     /// 是否显示画质监测浮层（参照 RustDesk `show-quality-monitor`）
     show_quality_monitor: bool,
     /// 被控端延迟探针回传的最近延迟（毫秒）
@@ -1146,6 +1148,7 @@ impl SessionView {
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
             show_remote_cursor: true,
+            zoom_cursor: false,
             show_quality_monitor: false,
             quality_delay_ms: None,
             quality_target_bitrate_kbps: None,
