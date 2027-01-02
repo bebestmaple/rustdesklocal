@@ -3,6 +3,42 @@ use base64::Engine as _;
 use restdesk_protocol::TerminalOpened;
 use std::num::NonZeroU16;
 
+/// 终端 OSC 52 剪贴板负载上限（与 RustDesk `RustDeskTerminal` 一致：16 MiB 解码后字节数）
+const OSC52_MAX_CLIPBOARD_WRITE_BYTES: usize = 16 * 1024 * 1024;
+
+/// 校验并解码终端 OSC 52 请求（参照 RustDesk `RustDeskTerminal._handlePrivateOsc`）：
+/// 选择器仅允许 `[cpqs0-7]*`，非空时必须包含系统剪贴板 `c`；拒绝查询 `?` 与超限负载。
+pub(super) fn decode_osc52_request(ty: &[u8], data: &[u8]) -> Option<String> {
+    let selection = std::str::from_utf8(ty).ok()?;
+    if !selection
+        .bytes()
+        .all(|b| matches!(b, b'c' | b'p' | b'q' | b's' | b'0'..=b'7'))
+    {
+        return None;
+    }
+    if !selection.is_empty() && !selection.contains('c') {
+        return None;
+    }
+    if data == b"?" {
+        return None;
+    }
+    let max_encoded = OSC52_MAX_CLIPBOARD_WRITE_BYTES.div_ceil(3) * 4;
+    if data.len() > max_encoded {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    if bytes.len() > OSC52_MAX_CLIPBOARD_WRITE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
 /// vt100 回调：捕获终端应用通过 OSC 52 发起的剪贴板写入请求。
 #[derive(Default)]
 pub(super) struct TerminalCallbacks {
@@ -11,14 +47,8 @@ pub(super) struct TerminalCallbacks {
 }
 
 impl vt100::Callbacks for TerminalCallbacks {
-    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
-            return;
-        };
-        let Ok(text) = String::from_utf8(bytes) else {
-            return;
-        };
-        if !text.is_empty() {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        if let Some(text) = decode_osc52_request(ty, data) {
             self.clipboard_writes.push(text);
         }
     }
@@ -1330,7 +1360,19 @@ mod tests {
         // 非 UTF-8 与空内容请求被忽略
         tab.feed(b"\x1b]52;c;//8=\x07");
         tab.feed(b"\x1b]52;c;\x07");
+        // 不支持的剪贴板选择器（不含 c）、非法选择器、查询请求都被拒绝
+        tab.feed(b"\x1b]52;p;aGVsbG8=\x07");
+        tab.feed(b"\x1b]52;c0x;aGVsbG8=\x07");
+        tab.feed(b"\x1b]52;c;?\x07");
         assert_eq!(tab.pending_clipboard_writes.len(), 2);
+        // 多选择器包含 c 时接受（如 cp）
+        assert_eq!(
+            decode_osc52_request(b"cp", b"aGVsbG8=").as_deref(),
+            Some("hello")
+        );
+        // 超过 16 MiB 上限的 base64 负载直接拒绝
+        let oversized = vec![b'A'; OSC52_MAX_CLIPBOARD_WRITE_BYTES.div_ceil(3) * 4 + 4];
+        assert!(decode_osc52_request(b"c", &oversized).is_none());
         // 允许：直接写入最后一次请求
         let (write, notice) = route_terminal_clipboard_requests(
             TerminalClipboardWritePermission::Allowed,
