@@ -690,6 +690,8 @@ pub enum ClientEvent {
     },
     /// 心跳往返延迟（毫秒）
     Latency(u32),
+    /// 被控端延迟探针回传的画质状态（参照 RustDesk TestDelay 中的延迟与目标码率）
+    QualityStatus { delay_ms: u32, target_bitrate: u32 },
     /// 隐私屏实际生效状态（被控端回发；系统不支持时即使请求开启也为 `false`）
     Privacy(bool),
     /// 隐私屏详细状态（本机键鼠锁定情况与提示文字）
@@ -3084,6 +3086,12 @@ fn reader_loop(
                         // 被控端发来的延迟探针立即原样回显，使其能测量视频帧之前的队列延迟。
                         if let Ok(probe) = decode_msg::<TestDelayMsg>(&payload) {
                             if !probe.from_client {
+                                // 探针携带被控端最近测得的延迟与目标码率（参照 RustDesk
+                                // `handle_test_delay` 更新画质状态），供质量监测面板显示。
+                                let _ = tx.send(ClientEvent::QualityStatus {
+                                    delay_ms: probe.last_delay,
+                                    target_bitrate: probe.target_bitrate,
+                                });
                                 if let Ok(bytes) = encode_msg(&probe) {
                                     let _ = write_locked(&writer, FrameKind::TestDelay, &bytes);
                                 }

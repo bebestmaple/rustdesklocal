@@ -439,6 +439,34 @@ fn 会话统计按秒结算帧率与码率() {
 }
 
 #[test]
+fn 质量监测浮层格式化与_rustdesk_一致() {
+    assert_eq!(format_quality_speed(0.0), "0.00kB/s");
+    // 819.2 kbps = 102400 B/s = 100 kB/s
+    assert_eq!(format_quality_speed(819.2), "100.00kB/s");
+
+    assert_eq!(format_quality_delay(None, 30.0), "-");
+    // 帧率为 0（四舍五入后）时延迟显示 0，与 RustDesk 浮层一致
+    assert_eq!(format_quality_delay(Some(18), 0.0), "0ms");
+    assert_eq!(format_quality_delay(Some(18), 0.4), "0ms");
+    assert_eq!(format_quality_delay(Some(18), 0.6), "18ms");
+    assert_eq!(format_quality_delay(Some(18), 30.0), "18ms");
+
+    assert_eq!(format_quality_target_bitrate(None), "-");
+    assert_eq!(format_quality_target_bitrate(Some(2073)), "2073kb");
+
+    assert_eq!(quality_chroma(VideoCodecKind::Jpeg), "-");
+    for codec in [
+        VideoCodecKind::H264,
+        VideoCodecKind::Hevc,
+        VideoCodecKind::Vp8,
+        VideoCodecKind::Vp9,
+        VideoCodecKind::Av1,
+    ] {
+        assert_eq!(quality_chroma(codec), "4:2:0");
+    }
+}
+
+#[test]
 fn 文件列表签名稳定且随列表与文件变化() {
     let dir = std::env::temp_dir().join(format!("restdesk-sig-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

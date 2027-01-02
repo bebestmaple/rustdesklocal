@@ -4754,6 +4754,34 @@ fn 跟随远端光标与窗口焦点在跨显示器时下发切换通知() {
 }
 
 #[test]
+fn 延迟探针回传画质状态含目标码率() {
+    let backend = TestBackend::new(64, 48);
+    let (mut host, state, addr) = start_test_host(&backend, "880106");
+    let mut session = ClientSession::connect(ConnectOptions::new(addr, "880106", "画质监测主控端"))
+        .expect("连接被控端失败");
+    let ev = wait_for(&session, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientEvent::QualityStatus { .. })
+    })
+    .expect("应在收到被控端 TestDelay 探针后上报画质状态");
+    match ev {
+        ClientEvent::QualityStatus {
+            delay_ms,
+            target_bitrate,
+        } => {
+            assert!(delay_ms < 10_000, "延迟应处于合理范围，实际 {delay_ms}ms");
+            assert!(
+                target_bitrate > 0,
+                "目标码率应大于 0，实际 {target_bitrate}"
+            );
+        }
+        _ => unreachable!(),
+    }
+    session.close();
+    assert!(wait_until(Duration::from_secs(4), || !state.is_busy()));
+    host.stop();
+}
+
+#[test]
 fn 文件传输与摄像头会话不发送远端光标帧() {
     // 独立文件传输会话：被控端不启动光标线程
     let backend = TestBackend::new(64, 48).with_cursor(TestBackend::synthetic_cursor(10, 10, true));

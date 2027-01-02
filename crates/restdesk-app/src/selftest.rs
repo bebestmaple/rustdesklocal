@@ -93,6 +93,7 @@ pub fn run_selftest(out_dir: &Path) -> Result<SelfTestReport, String> {
         match session.events().try_recv() {
             Ok(ClientEvent::Frame(f)) => frames.push(f),
             Ok(ClientEvent::Latency(_))
+            | Ok(ClientEvent::QualityStatus { .. })
             | Ok(ClientEvent::Clipboards(_))
             | Ok(ClientEvent::RemoteClipboardFiles { .. })
             | Ok(ClientEvent::Privacy(_))

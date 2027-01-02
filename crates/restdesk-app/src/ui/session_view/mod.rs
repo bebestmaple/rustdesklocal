@@ -495,6 +495,40 @@ impl SessionStats {
 }
 
 // ============================================================
+// 画质监测格式化（参照 RustDesk QualityMonitor 浮层）
+// ============================================================
+
+/// 将统计窗口的千比特每秒换算为 RustDesk 画质监测显示的 `kB/s`（1 kB = 1024 B，保留两位小数）。
+fn format_quality_speed(kbps: f32) -> String {
+    format!("{:.2}kB/s", kbps / 8.0 * 1000.0 / 1024.0)
+}
+
+/// 延迟显示：未收到探针时为 `-`；帧率为 0（四舍五入后）时延迟显示为 0，与 RustDesk 一致。
+fn format_quality_delay(delay_ms: Option<u32>, fps: f32) -> String {
+    match delay_ms {
+        None => "-".to_string(),
+        Some(_) if fps.round() < 1.0 => "0ms".to_string(),
+        Some(ms) => format!("{ms}ms"),
+    }
+}
+
+/// 目标码率显示：未收到探针时为 `-`，否则为 `<kbps>kb`（数值单位与 RustDesk 浮层一致）。
+fn format_quality_target_bitrate(kbps: Option<u32>) -> String {
+    match kbps {
+        None => "-".to_string(),
+        Some(v) => format!("{v}kb"),
+    }
+}
+
+/// 色度采样显示：本项目的压缩编码器均为 4:2:0，JPEG 无固定色度信息显示 `-`。
+fn quality_chroma(codec: VideoCodecKind) -> &'static str {
+    match codec {
+        VideoCodecKind::Jpeg => "-",
+        _ => "4:2:0",
+    }
+}
+
+// ============================================================
 // 文件传输进度行
 // ============================================================
 
@@ -805,6 +839,12 @@ pub struct SessionView {
     remote_cursor_shapes: HashMap<u64, RemoteCursorShape>,
     /// 会话内显示远端光标开关（快捷键 toggle_show_remote_cursor 切换）
     show_remote_cursor: bool,
+    /// 是否显示画质监测浮层（参照 RustDesk `show-quality-monitor`）
+    show_quality_monitor: bool,
+    /// 被控端延迟探针回传的最近延迟（毫秒）
+    quality_delay_ms: Option<u32>,
+    /// 被控端延迟探针回传的目标码率（kbps）
+    quality_target_bitrate_kbps: Option<u32>,
     /// 跟随远端光标所在显示器（参照 RustDesk `follow-remote-cursor`）
     follow_remote_cursor: bool,
     /// 跟随远端前台窗口所在显示器（参照 RustDesk `follow-remote-window`）
@@ -1106,6 +1146,9 @@ impl SessionView {
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
             show_remote_cursor: true,
+            show_quality_monitor: false,
+            quality_delay_ms: None,
+            quality_target_bitrate_kbps: None,
             follow_remote_cursor: false,
             follow_remote_window: false,
             swap_left_right_mouse: false,
@@ -1835,6 +1878,13 @@ impl SessionView {
                     }
                 }
                 Ok(ClientEvent::Latency(ms)) => self.stats.latency_ms = ms,
+                Ok(ClientEvent::QualityStatus {
+                    delay_ms,
+                    target_bitrate,
+                }) => {
+                    self.quality_delay_ms = Some(delay_ms);
+                    self.quality_target_bitrate_kbps = Some(target_bitrate);
+                }
                 Ok(ClientEvent::Terminal(resp)) => match resp {
                     TerminalResponseMsg::Opened(o) => {
                         let outcome = self.terminal_ui.on_opened(&o);

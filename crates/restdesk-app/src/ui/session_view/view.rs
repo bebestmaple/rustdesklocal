@@ -491,6 +491,16 @@ impl SessionView {
                     {
                         self.set_show_my_cursor(show_my_cursor);
                     }
+                    let mut show_quality_monitor = self.show_quality_monitor;
+                    if ui
+                        .checkbox(&mut show_quality_monitor, "质量监测")
+                        .on_hover_text(
+                            "显示质量监测面板（实时速率、帧率、延迟、目标码率与编码格式）",
+                        )
+                        .changed()
+                    {
+                        self.show_quality_monitor = show_quality_monitor;
+                    }
                     let audio_resp = ui
                         .add_enabled_ui(self.audio_allowed, |ui| {
                             ui.selectable_label(self.audio_enabled, "声音")
@@ -1077,6 +1087,12 @@ impl SessionView {
             }
         }
 
+        // 画质监测浮层（参照 RustDesk QualityMonitor）：画面右上角显示速率、帧率、延迟、
+        // 目标码率、编码格式与色度采样；不拦截鼠标操作。
+        if self.show_quality_monitor {
+            self.show_quality_monitor_overlay(ui.ctx(), canvas_rect, window_key);
+        }
+
         // 仅在主窗口画面底部显示简短状态提示
         if detached_display.is_none() && has_focus {
             let hint = if self.read_only {
@@ -1096,6 +1112,61 @@ impl SessionView {
                 Color32::from_rgba_unmultiplied(148, 163, 184, 150),
             );
         }
+    }
+
+    /// 在远程画面右上角绘制画质监测浮层（参照 RustDesk `QualityMonitor` 浮层）。
+    fn show_quality_monitor_overlay(
+        &self,
+        ctx: &egui::Context,
+        canvas_rect: Rect,
+        window_key: u64,
+    ) {
+        let speed = super::format_quality_speed(self.stats.kbps);
+        let fps = format!("{:.0}", self.stats.fps);
+        let delay = super::format_quality_delay(self.quality_delay_ms, self.stats.fps);
+        let target_bitrate = super::format_quality_target_bitrate(self.quality_target_bitrate_kbps);
+        let codec = self.current_video_codec.name().to_string();
+        let chroma = super::quality_chroma(self.current_video_codec);
+        let width = 200.0_f32;
+        let x = (canvas_rect.max.x - 10.0 - width).max(canvas_rect.min.x + 10.0);
+        let y = canvas_rect.min.y + 10.0;
+        egui::Area::new(egui::Id::unique(("restdesk-quality-monitor", window_key)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(30, 34, 42, 150))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        let row = |ui: &mut egui::Ui,
+                                   name: &str,
+                                   value: String,
+                                   color: Option<Color32>| {
+                            ui.label(RichText::new(name).color(colors::MUTED).small());
+                            let value_text = match color {
+                                Some(color) => RichText::new(value).color(color).small().strong(),
+                                None => RichText::new(value).small(),
+                            };
+                            ui.label(value_text);
+                            ui.end_row();
+                        };
+                        egui::Grid::new(egui::Id::unique((
+                            "restdesk-quality-monitor-grid",
+                            window_key,
+                        )))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            row(ui, "Speed", speed.clone(), None);
+                            row(ui, "FPS", fps.clone(), None);
+                            row(ui, "Delay", delay, Some(colors::SUCCESS));
+                            row(ui, "Target Bitrate", target_bitrate, None);
+                            row(ui, "Codec", codec.clone(), None);
+                            row(ui, "Chroma", chroma.to_string(), None);
+                        });
+                    });
+            });
     }
 
     /// 查看摄像头会话界面（参照 RustDesk View Camera）：仅显示画面、摄像头切换、录制与截图。

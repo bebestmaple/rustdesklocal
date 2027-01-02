@@ -71,6 +71,14 @@ impl SessionView {
             ShortcutAction::ToggleFollowRemoteWindow => {
                 self.set_follow_remote_window(!self.follow_remote_window);
             }
+            ShortcutAction::ToggleQualityMonitor => {
+                self.show_quality_monitor = !self.show_quality_monitor;
+                self.set_notice(if self.show_quality_monitor {
+                    "已显示质量监测"
+                } else {
+                    "已关闭质量监测"
+                });
+            }
             ShortcutAction::ToggleShowMyCursor => {
                 self.set_show_my_cursor(!self.show_my_cursor);
             }
