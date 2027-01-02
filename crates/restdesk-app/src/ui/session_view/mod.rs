@@ -109,15 +109,6 @@ pub fn preset_index(fps: u8, quality: u8, scale: u8) -> usize {
 // 纯函数辅助（可单元测试）
 // ============================================================
 
-/// 计算把 `frame_w × frame_h` 的画面按比例完整显示在 `canvas` 中并居中时的显示矩形。
-pub fn fit_rect(canvas: Rect, frame_w: u32, frame_h: u32) -> Rect {
-    let fw = frame_w.max(1) as f32;
-    let fh = frame_h.max(1) as f32;
-    let scale = (canvas.width() / fw).min(canvas.height() / fh);
-    let size = egui::vec2(fw * scale, fh * scale);
-    Rect::from_center_size(canvas.center(), size)
-}
-
 /// RustDesk 滚动条厚度常量 `kScrollbarThickness`。
 pub const REMOTE_SCROLLBAR_THICKNESS: f32 = 12.0;
 

@@ -6,6 +6,20 @@ fn canvas() -> Rect {
     Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0))
 }
 
+/// 旧测试使用的自适应居中布局快捷方式（等价于自适应 + 自动滚动的默认布局）。
+fn fit_rect(canvas: Rect, frame_w: u32, frame_h: u32) -> Rect {
+    layout_remote_image(
+        canvas,
+        frame_w,
+        frame_h,
+        RemoteViewStyle::Adaptive,
+        RemoteScrollStyle::Auto,
+        1.0,
+        egui::Vec2::ZERO,
+    )
+    .0
+}
+
 #[test]
 fn 画面等比适配并居中() {
     let r = fit_rect(canvas(), 1920, 1080);
