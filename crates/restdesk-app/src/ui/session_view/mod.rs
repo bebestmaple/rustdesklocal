@@ -909,6 +909,8 @@ pub struct SessionView {
     main_display: u32,
     /// 是否启用“在独立窗口中显示每个显示器”（参照 RustDesk）
     displays_as_individual_windows: bool,
+    /// 主工具栏是否显示显示器循环切换按钮（参照 RustDesk `allow-monitor-switch-main-toolbar`）
+    allow_monitor_switch_main_toolbar: bool,
     /// 已打开的独立显示器窗口（显示器序号）
     detached_displays: Vec<u32>,
     /// 处于全屏状态的独立显示器窗口
@@ -1036,6 +1038,7 @@ impl SessionView {
         privacy_lock_input: bool,
         recording_dir: PathBuf,
         displays_as_individual_windows: bool,
+        allow_monitor_switch_main_toolbar: bool,
         shortcuts: ShortcutConfig,
         terminal_clipboard_write: TerminalClipboardWritePermission,
         initial_port_forward_rules: Vec<PortForwardRule>,
@@ -1186,6 +1189,7 @@ impl SessionView {
             current_display,
             main_display: current_display,
             displays_as_individual_windows,
+            allow_monitor_switch_main_toolbar,
             detached_displays: Vec::new(),
             detached_fullscreen: HashSet::new(),
             egui_ctx: ctx.clone(),
@@ -1273,6 +1277,11 @@ impl SessionView {
         }
         self.terminal_clipboard_write = policy;
         self.terminal_ui.clear_clipboard_requests();
+    }
+
+    /// 同步主工具栏显示器切换按钮选项（设置页保存后调用）。
+    pub fn set_allow_monitor_switch_main_toolbar(&mut self, enabled: bool) {
+        self.allow_monitor_switch_main_toolbar = enabled;
     }
 
     /// 在工具条上显示一条短暂提示（4 秒后自动消失）。

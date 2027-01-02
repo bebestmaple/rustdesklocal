@@ -137,7 +137,7 @@ impl SessionView {
     }
 
     /// 在真实显示器之间循环切换（“全部显示器”不算单独一项）。
-    fn cycle_display(&mut self, ctx: &egui::Context, forward: bool) {
+    pub(super) fn cycle_display(&mut self, ctx: &egui::Context, forward: bool) {
         let indices: Vec<u32> = self
             .displays
             .iter()

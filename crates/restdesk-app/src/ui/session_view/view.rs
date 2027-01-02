@@ -142,6 +142,32 @@ impl SessionView {
                     } else {
                         self.current_display
                     };
+                    // 主工具栏显示器切换按钮（参照 RustDesk `_MainMonitorSwitchButton`）：
+                    // 仅在开启本地选项且被控端有多个显示器时显示，点击循环切换显示器；合并视图显示 `*`。
+                    let real_displays: Vec<u32> = displays
+                        .iter()
+                        .filter(|d| d.index != restdesk_protocol::ALL_DISPLAYS_INDEX)
+                        .map(|d| d.index)
+                        .collect();
+                    if self.allow_monitor_switch_main_toolbar && real_displays.len() > 1 {
+                        let label = if self.current_display == restdesk_protocol::ALL_DISPLAYS_INDEX {
+                            "*".to_string()
+                        } else {
+                            real_displays
+                                .iter()
+                                .position(|&index| index == selected_display)
+                                .map(|i| (i + 1).to_string())
+                                .unwrap_or_else(|| "?".to_string())
+                        };
+                        let tip = format!("切换显示器 ({}/{})", label, real_displays.len());
+                        if ui
+                            .button(format!("🖥 {label}"))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.cycle_display(ui.ctx(), true);
+                        }
+                    }
                     let cur_label = displays
                         .iter()
                         .find(|d| d.index == selected_display)

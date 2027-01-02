@@ -256,6 +256,9 @@ pub struct AppConfig {
     /// 远程会话中在每个显示器各自的独立窗口显示（参照 RustDesk 的 `displays-as-individual-windows`）
     #[serde(default)]
     pub displays_as_individual_windows: bool,
+    /// 在主工具栏显示显示器循环切换按钮（参照 RustDesk `allow-monitor-switch-main-toolbar`，默认关闭）
+    #[serde(default)]
+    pub allow_monitor_switch_main_toolbar: bool,
     /// 远程会话默认键盘输入模式（1:1 传输 / 翻译模式 / 传统模式）
     #[serde(default)]
     pub keyboard_mode: KeyboardMode,
@@ -368,6 +371,7 @@ impl Default for AppConfig {
             encryption_mode: EncryptionMode::Preferred,
             privacy_lock_input: false,
             displays_as_individual_windows: false,
+            allow_monitor_switch_main_toolbar: false,
             keyboard_mode: KeyboardMode::Translate,
             text_input_mode: true,
             keep_awake_outgoing: true,
@@ -1356,6 +1360,7 @@ mod tests {
         assert_eq!(cfg.encryption_mode, EncryptionMode::Preferred);
         assert!(!cfg.privacy_lock_input);
         assert!(!cfg.displays_as_individual_windows);
+        assert!(!cfg.allow_monitor_switch_main_toolbar);
         assert!(cfg.text_input_mode);
         assert!(cfg.minimize_to_tray);
         assert!(!cfg.start_minimized);

@@ -670,6 +670,7 @@ impl RustDeskLocalApp {
         } else {
             crate::config::TerminalClipboardWritePermission::Denied
         };
+        new_cfg.allow_monitor_switch_main_toolbar = self.settings_allow_monitor_switch_main_toolbar;
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();
@@ -711,6 +712,8 @@ impl RustDeskLocalApp {
         for tab in &mut self.sessions {
             tab.view
                 .set_terminal_clipboard_write_policy(new_cfg.terminal_clipboard_write);
+            tab.view
+                .set_allow_monitor_switch_main_toolbar(new_cfg.allow_monitor_switch_main_toolbar);
         }
 
         // 服务模式：把配置提交给 worker 重新加载，由 worker 热应用或重建监听

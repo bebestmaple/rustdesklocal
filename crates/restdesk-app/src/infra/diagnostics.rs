@@ -158,6 +158,7 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "encryption_mode": cfg.encryption_mode,
         "privacy_lock_input": cfg.privacy_lock_input,
         "displays_as_individual_windows": cfg.displays_as_individual_windows,
+        "allow_monitor_switch_main_toolbar": cfg.allow_monitor_switch_main_toolbar,
         "keyboard_mode": cfg.keyboard_mode,
         "text_input_mode": cfg.text_input_mode,
         "keep_awake_outgoing": cfg.keep_awake_outgoing,

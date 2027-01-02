@@ -219,6 +219,16 @@ impl RustDeskLocalApp {
                                     "终端中的应用通过 OSC 52 请求复制文本时写入本机剪贴板；未配置时首次请求会弹出启用/拒绝提示。",
                                 );
                             });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_allow_monitor_switch_main_toolbar,
+                                    "在主工具栏显示显示器切换按钮",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "参照 RustDesk：被控端有多个显示器时，在主工具栏显示循环切换显示器的按钮。",
+                                );
+                            });
                         });
                         ui.end_row();
                     });

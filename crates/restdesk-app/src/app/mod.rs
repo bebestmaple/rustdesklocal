@@ -297,6 +297,8 @@ pub struct RustDeskLocalApp {
     settings_sync_clipboard_between_sessions: bool,
     /// 设置页：允许终端应用通过 OSC 52 复制到剪贴板（对应 RustDesk `allow-terminal-clipboard-write`）
     settings_terminal_clipboard_write: bool,
+    /// 设置页：主工具栏显示显示器切换按钮（对应 RustDesk `allow-monitor-switch-main-toolbar`）
+    settings_allow_monitor_switch_main_toolbar: bool,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -461,6 +463,7 @@ impl RustDeskLocalApp {
                 cfg.terminal_clipboard_write,
                 TerminalClipboardWritePermission::Allowed
             ),
+            settings_allow_monitor_switch_main_toolbar: cfg.allow_monitor_switch_main_toolbar,
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),
