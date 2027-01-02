@@ -511,6 +511,10 @@ impl SessionView {
             return;
         }
         self.read_only = read_only;
+        if read_only {
+            // 只读模式不可使用剪贴板文件复制粘贴，清掉已收到的远端剪贴板文件列表
+            self.remote_clipboard = None;
+        }
         self.release_all();
         self.last_mouse.clear();
         self.sync_lock_after_session_end();

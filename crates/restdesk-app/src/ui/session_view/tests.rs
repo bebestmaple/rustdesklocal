@@ -331,6 +331,19 @@ fn 多格式剪贴板签名覆盖所有格式且提示列出同时同步格式()
 }
 
 #[test]
+fn 剪贴板轮询在文本同步或剪贴板文件启用时运行() {
+    let poll = super::clipboard::should_poll_local_clipboard;
+    // 文本同步与剪贴板文件复制粘贴互相独立，任一可用且会话活动时就轮询本机剪贴板
+    assert!(poll(true, false, true, false));
+    assert!(poll(true, false, false, true));
+    assert!(poll(true, false, true, true));
+    // 两者都不可用、非活动标签或摄像头会话都不轮询
+    assert!(!poll(true, false, false, false));
+    assert!(!poll(false, false, true, true));
+    assert!(!poll(true, true, true, true));
+}
+
+#[test]
 fn 会话间剪贴板转发条目覆盖全部格式且跳过空内容() {
     let content = MultiClipboardsContent {
         text: Some("文本".into()),

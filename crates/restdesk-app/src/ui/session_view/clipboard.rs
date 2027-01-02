@@ -1,11 +1,31 @@
 use super::*;
 
+/// 活动标签是否需要轮询本机剪贴板：文本同步与剪贴板文件复制粘贴任一可用即可。
+pub(super) fn should_poll_local_clipboard(
+    active: bool,
+    view_camera: bool,
+    clipboard_sync: bool,
+    file_copy_paste_active: bool,
+) -> bool {
+    active && !view_camera && (clipboard_sync || file_copy_paste_active)
+}
+
 impl SessionView {
+    /// 剪贴板文件复制粘贴当前是否可用（参照 RustDesk `is_file_clipboard_required`：
+    /// 需主控端开启该选项、被控端允许文件传输且不处于只读模式）。
+    pub(super) fn file_copy_paste_active(&self) -> bool {
+        self.file_copy_paste && self.file_transfer_allowed && !self.read_only
+    }
+
     /// 本机剪贴板发生变化：把当前剪贴板中同时存在的文本、HTML、RTF、SVG、Excel XML 与图片
-    /// 打包为一条 MultiClipboards 同时发往被控端；文件列表优先单独走远程文件剪贴板通道。
+    /// 打包为一条 MultiClipboards 同时发往被控端；文件列表优先单独走远程文件剪贴板通道，
+    /// 受会话内“文件复制粘贴”开关与文件传输权限约束。
     pub(super) fn sync_local_clipboard(&mut self) {
         let files = self.local_clipboard.get_files();
         if !files.is_empty() {
+            if !self.file_copy_paste_active() {
+                return;
+            }
             let sig = files_signature(&files);
             if self.last_synced_files.as_deref() == Some(sig.as_str()) {
                 return;
@@ -29,6 +49,10 @@ impl SessionView {
                     self.set_notice(format!("发送剪贴板文件失败：{e}"));
                 }
             }
+            return;
+        }
+
+        if !self.clipboard_sync {
             return;
         }
 

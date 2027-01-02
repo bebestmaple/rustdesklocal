@@ -764,6 +764,10 @@ pub struct SessionView {
     stats: SessionStats,
     /// 剪贴板双向同步开关
     clipboard_sync: bool,
+    /// 是否允许通过剪贴板复制/粘贴文件（参照 RustDesk `enable-file-copy-paste`，默认开启）
+    file_copy_paste: bool,
+    /// 被控端是否授予文件传输权限（剪贴板文件复制粘贴需同时具备该权限）
+    file_transfer_allowed: bool,
     local_clipboard: Box<dyn ClipboardAccess>,
     /// 上次观察到的本机剪贴板序列号
     last_clip_seq: u32,
@@ -1021,6 +1025,9 @@ impl SessionView {
         let quality = info.quality.clamp(10, 95);
         let current_display = info.display_index;
         let session_permissions = session.permissions();
+        let desktop_session = !view_camera && !file_transfer && !terminal && !port_forward;
+        let clipboard_sync = desktop_session && session_permissions.clipboard;
+        let file_transfer_allowed = desktop_session && session_permissions.file_transfer;
         // 远程音频默认与被控端授权一致：授予权限时默认播放系统声音；摄像头、文件传输与终端会话不启用
         let audio_allowed = !view_camera
             && !file_transfer
@@ -1060,7 +1067,9 @@ impl SessionView {
             texture_size: (0, 0),
             error: None,
             stats: SessionStats::new(Instant::now()),
-            clipboard_sync: !view_camera && !file_transfer && !terminal && !port_forward,
+            clipboard_sync,
+            file_copy_paste: true,
+            file_transfer_allowed,
             local_clipboard,
             last_clip_seq,
             last_synced_multi: None,
@@ -1509,7 +1518,10 @@ impl SessionView {
                     }
                 }
                 Ok(ClientEvent::RemoteClipboardFiles { batch, files }) => {
-                    if files.is_empty() {
+                    if !self.file_copy_paste_active() {
+                        // 关闭文件复制粘贴或处于只读模式时忽略被控端的剪贴板文件列表
+                        self.remote_clipboard = None;
+                    } else if files.is_empty() {
                         self.remote_clipboard = None;
                     } else {
                         let n = files.len();
@@ -1658,11 +1670,22 @@ impl SessionView {
                         && !self.terminal
                         && !self.port_forward
                         && perms.recording;
-                    self.clipboard_sync = !self.view_camera
+                    let desktop_session = !self.view_camera
                         && !self.file_transfer
                         && !self.terminal
-                        && !self.port_forward
-                        && perms.clipboard;
+                        && !self.port_forward;
+                    self.clipboard_sync = desktop_session && perms.clipboard;
+                    let was_file_transfer_allowed = self.file_transfer_allowed;
+                    self.file_transfer_allowed = desktop_session && perms.file_transfer;
+                    if was_file_transfer_allowed && !self.file_transfer_allowed {
+                        // 被控端收回文件传输权限：停止剪贴板文件同步并丢弃待写入的远端文件列表
+                        self.remote_clipboard = None;
+                        self.pending_clipboard_dl.clear();
+                        self.pending_clipboard_roots.clear();
+                        self.pending_clipboard_paths.clear();
+                        self.pending_clipboard_failed.clear();
+                        self.set_notice("被控端已收回文件传输权限，已停止剪贴板文件同步");
+                    }
                     let was_audio_allowed = self.audio_allowed;
                     self.audio_allowed = !self.view_camera
                         && !self.file_transfer
@@ -1873,7 +1896,12 @@ impl SessionView {
         if now.saturating_duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
             self.last_clip_poll = now;
             let seq = self.local_clipboard.sequence_number();
-            if active && self.clipboard_sync && !self.view_camera {
+            if clipboard::should_poll_local_clipboard(
+                active,
+                self.view_camera,
+                self.clipboard_sync,
+                self.file_copy_paste_active(),
+            ) {
                 if seq != self.last_clip_seq {
                     self.last_clip_seq = seq;
                     self.sync_local_clipboard();

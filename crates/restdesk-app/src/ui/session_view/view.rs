@@ -405,6 +405,30 @@ impl SessionView {
                     }
                     ui.separator();
                     ui.checkbox(&mut self.clipboard_sync, "剪贴板同步");
+                    let file_copy_paste_enabled = !self.read_only && self.file_transfer_allowed;
+                    let mut file_copy_paste = self.file_copy_paste;
+                    let file_copy_paste_resp = ui
+                        .add_enabled_ui(file_copy_paste_enabled, |ui| {
+                            ui.checkbox(&mut file_copy_paste, "文件复制粘贴")
+                        })
+                        .inner;
+                    let file_copy_paste_resp = if file_copy_paste_enabled {
+                        file_copy_paste_resp.on_hover_text("允许通过剪贴板在两台电脑之间复制和粘贴文件")
+                    } else if self.read_only {
+                        file_copy_paste_resp.on_disabled_hover_text("只读模式下不可用")
+                    } else {
+                        file_copy_paste_resp.on_disabled_hover_text("被控端未授予文件传输权限")
+                    };
+                    if file_copy_paste_resp.changed() {
+                        self.file_copy_paste = file_copy_paste;
+                        self.last_synced_files = None;
+                        if !self.file_copy_paste {
+                            self.remote_clipboard = None;
+                        } else if self.file_copy_paste_active() {
+                            // 重新开启时立即同步当前剪贴板里的文件列表，与 RustDesk 启用文件剪贴板上下文一致
+                            self.sync_local_clipboard();
+                        }
+                    }
                     ui.checkbox(&mut self.show_remote_cursor, "显示远端光标");
                     let mut show_my_cursor = self.show_my_cursor;
                     if ui
