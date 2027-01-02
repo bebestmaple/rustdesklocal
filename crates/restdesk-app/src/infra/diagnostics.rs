@@ -169,6 +169,7 @@ fn redacted_config_json(cfg: &AppConfig) -> Value {
         "auto_disconnect_timeout_minutes": cfg.auto_disconnect_timeout_minutes,
         "only_allow_conn_window_open": cfg.only_allow_conn_window_open,
         "confirm_closing_tabs": cfg.confirm_closing_tabs,
+        "sync_clipboard_between_sessions": cfg.sync_clipboard_between_sessions,
         "fixed_password_configured": !cfg.fixed_password.is_empty(),
         "two_factor_enabled": !cfg.totp_secret.is_empty(),
         "unlock_pin_configured": !cfg.unlock_pin.is_empty(),
@@ -568,6 +569,7 @@ mod tests {
         cfg.favorites.push("10.0.0.9:21118".to_string());
         cfg.audio_input = "麦克风阵列".to_string();
         cfg.recording_dir = r"C:\Users\tester\Videos".to_string();
+        cfg.sync_clipboard_between_sessions = true;
 
         let out = dir.join("nested").join("diag.zip");
         let report = export_diagnostics_zip_with(
@@ -619,6 +621,7 @@ mod tests {
         assert!(text.contains("\"ip_whitelist_count\": 1"));
         assert!(text.contains("\"id_whitelist_count\": 1"));
         assert!(text.contains("\"unlock_pin_configured\": true"));
+        assert!(text.contains("\"sync_clipboard_between_sessions\": true"));
         assert!(text.contains("C:\\Users\\[用户]\\x"));
         let _ = fs::remove_dir_all(&dir);
     }

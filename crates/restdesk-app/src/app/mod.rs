@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Id, Margin, RichText, Stroke};
-use restdesk_client::{ClientSession, ConnectError, ConnectOptions};
+use restdesk_client::{ClientSession, ConnectError, ConnectOptions, MultiClipboardsContent};
 use restdesk_host::{HostService, SystemBackend};
 use restdesk_protocol::{
     ApprovalMode, AuthFail, DEFAULT_CONTROL_PORT, EncryptionMode, KeyboardMode, PermissionKind,
@@ -293,6 +293,8 @@ pub struct RustDeskLocalApp {
     settings_only_allow_conn_window_open: bool,
     /// 设置页：关闭多个远程标签前确认（对应 RustDesk `enable-confirm-closing-tabs`）
     settings_confirm_closing_tabs: bool,
+    /// 设置页：会话间同步剪贴板（对应 RustDesk `allow-sync-clipboard-between-sessions`）
+    settings_sync_clipboard_between_sessions: bool,
     /// 设置页“启用 RDP 会话共享”开关
     settings_share_rdp: bool,
     /// 设置页：传出会话连接成功后自动录制
@@ -452,6 +454,7 @@ impl RustDeskLocalApp {
             },
             settings_only_allow_conn_window_open: cfg.only_allow_conn_window_open,
             settings_confirm_closing_tabs: cfg.confirm_closing_tabs,
+            settings_sync_clipboard_between_sessions: cfg.sync_clipboard_between_sessions,
             settings_share_rdp: cfg.share_rdp,
             settings_recording_dir: cfg.recording_dir.clone(),
             settings_service_recording_dir: cfg.service_recording_dir.clone(),

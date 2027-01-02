@@ -774,6 +774,8 @@ pub struct SessionView {
     last_clip_poll: Instant,
     /// 最近一次收到远端剪贴板的时刻（用于短暂提示）
     clipboard_flash: Option<Instant>,
+    /// 本会话收到的远端剪贴板内容，供主应用按“会话间同步剪贴板”选项转发给其他会话
+    pending_clipboard_broadcasts: Vec<MultiClipboardsContent>,
     /// 远端鼠标光标位置与可见性（虚拟桌面绝对坐标，参照 RustDesk CursorPosition）
     remote_cursor: Option<(i32, i32, bool)>,
     /// 当前使用的远端光标形状 id
@@ -1065,6 +1067,7 @@ impl SessionView {
             last_synced_files: None,
             last_clip_poll: Instant::now(),
             clipboard_flash: None,
+            pending_clipboard_broadcasts: Vec::new(),
             remote_cursor: None,
             remote_cursor_shape_id: None,
             remote_cursor_shapes: HashMap::new(),
@@ -1323,6 +1326,11 @@ impl SessionView {
     }
 
     /// 取走会话异常结束原因（若已断开则返回 `Some`）。
+    /// 取出本会话收到的远端剪贴板内容（用于转发到其他已连接会话）。
+    pub fn take_clipboard_broadcasts(&mut self) -> Vec<MultiClipboardsContent> {
+        std::mem::take(&mut self.pending_clipboard_broadcasts)
+    }
+
     pub fn take_error(&mut self) -> Option<String> {
         self.error.take()
     }
@@ -1470,6 +1478,9 @@ impl SessionView {
                     self.voice_pending = false;
                 }
                 Ok(ClientEvent::Clipboards(content)) => {
+                    if self.clipboard_sync && !content.is_empty() {
+                        self.pending_clipboard_broadcasts.push(content.clone());
+                    }
                     if active && self.clipboard_sync {
                         let ok = self.local_clipboard.set_multi(
                             content.text.as_deref(),

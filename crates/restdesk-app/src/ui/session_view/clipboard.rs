@@ -128,4 +128,78 @@ impl SessionView {
     pub(super) fn record_clipboard_seq(&mut self) {
         self.last_clip_seq = self.local_clipboard.sequence_number();
     }
+
+    /// 把一个远程会话收到的剪贴板内容转发到本会话的被控端（会话间同步剪贴板）。
+    pub fn forward_clipboard_from_peer(&mut self, content: &MultiClipboardsContent) -> bool {
+        if !self.clipboard_sync || content.is_empty() {
+            return false;
+        }
+        let sig = multi_clipboard_signature(
+            content.text.as_deref(),
+            content.html.as_deref(),
+            content.rtf.as_deref(),
+            content.svg.as_deref(),
+            content.excel_xml.as_deref(),
+            content.image_png.as_deref(),
+        );
+        if self.last_synced_multi == Some(sig) {
+            return false;
+        }
+        let entries = clipboard_entries_from_content(content);
+        if entries.is_empty() {
+            return false;
+        }
+        match self.session.send_multi_clipboards(entries) {
+            Ok(()) => {
+                self.last_synced_multi = Some(sig);
+                self.last_synced_files = None;
+                log::debug!(
+                    "已将会话剪贴板同步到其他远程会话（{} 种格式）",
+                    content.format_count()
+                );
+                true
+            }
+            Err(e) => {
+                log::debug!("转发会话剪贴板失败: {e}");
+                false
+            }
+        }
+    }
+}
+
+/// 将解码后的多格式剪贴板内容重新打包为发送条目（格式顺序与本机/被控端一致）。
+pub(super) fn clipboard_entries_from_content(
+    content: &MultiClipboardsContent,
+) -> Vec<ClipboardEntry> {
+    let mut entries = Vec::new();
+    if let Some(text) = content.text.as_deref().filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Text, text));
+    }
+    if let Some(rtf) = content.rtf.as_deref().filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Rtf, rtf));
+    }
+    if let Some(html) = content.html.as_deref().filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::Html, html));
+    }
+    if let Some(png) = content.image_png.as_deref().filter(|p| !p.is_empty()) {
+        let (w, h) = if content.image_width > 0 && content.image_height > 0 {
+            (content.image_width, content.image_height)
+        } else {
+            image::load_from_memory(png)
+                .map(|img| (img.width(), img.height()))
+                .unwrap_or((0, 0))
+        };
+        entries.push(ClipboardEntry::png(png.to_vec(), w, h));
+    }
+    if let Some(svg) = content.svg.as_deref().filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::text(ClipboardFormat::ImageSvg, svg));
+    }
+    if let Some(xml) = content.excel_xml.as_deref().filter(|s| !s.is_empty()) {
+        entries.push(ClipboardEntry::bytes(
+            ClipboardFormat::Special,
+            xml.as_bytes().to_vec(),
+            restdesk_protocol::CLIPBOARD_FORMAT_EXCEL_XML,
+        ));
+    }
+    entries
 }

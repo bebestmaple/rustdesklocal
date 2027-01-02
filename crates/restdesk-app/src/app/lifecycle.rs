@@ -169,13 +169,28 @@ impl RustDeskLocalApp {
         let active = self.active_session;
         let mut ended_sessions: Vec<(u64, String)> = Vec::new();
         let mut switch_back_ids: Vec<u64> = Vec::new();
+        let mut clipboard_broadcasts: Vec<(u64, MultiClipboardsContent)> = Vec::new();
         for tab in &mut self.sessions {
             tab.view.poll(ctx, active == Some(tab.id));
+            for content in tab.view.take_clipboard_broadcasts() {
+                clipboard_broadcasts.push((tab.id, content));
+            }
             if let Some(reason) = tab.view.take_error() {
                 ended_sessions.push((tab.id, reason));
             }
             if tab.view.take_switch_back() {
                 switch_back_ids.push(tab.id);
+            }
+        }
+        // 参照 RustDesk `allow-sync-clipboard-between-sessions`：
+        // 任一远程会话收到的剪贴板同步给其余已连接会话（不回传给来源会话）
+        if self.cfg.sync_clipboard_between_sessions {
+            for (source_id, content) in clipboard_broadcasts {
+                for tab in &mut self.sessions {
+                    if tab.id != source_id {
+                        tab.view.forward_clipboard_from_peer(&content);
+                    }
+                }
             }
         }
         // 保存远程终端会话分配的持久服务编号，下次连接同一地址时自动恢复原 shell；
@@ -649,6 +664,7 @@ impl RustDeskLocalApp {
         };
         new_cfg.only_allow_conn_window_open = self.settings_only_allow_conn_window_open;
         new_cfg.confirm_closing_tabs = self.settings_confirm_closing_tabs;
+        new_cfg.sync_clipboard_between_sessions = self.settings_sync_clipboard_between_sessions;
         new_cfg.share_rdp = self.settings_share_rdp;
         new_cfg.recording_dir = self.settings_recording_dir.trim().to_string();
         new_cfg.service_recording_dir = self.settings_service_recording_dir.trim().to_string();

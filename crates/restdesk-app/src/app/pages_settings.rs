@@ -199,6 +199,16 @@ impl RustDeskLocalApp {
                                     );
                                 });
                             }
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.settings_sync_clipboard_between_sessions,
+                                    "会话间同步剪贴板",
+                                );
+                                theme::help_icon(
+                                    ui,
+                                    "在一个远程会话中复制的文本或图片也会发送到其他已连接会话的剪贴板。",
+                                );
+                            });
                         });
                         ui.end_row();
                     });

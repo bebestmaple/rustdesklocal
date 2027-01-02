@@ -331,6 +331,44 @@ fn 多格式剪贴板签名覆盖所有格式且提示列出同时同步格式()
 }
 
 #[test]
+fn 会话间剪贴板转发条目覆盖全部格式且跳过空内容() {
+    let content = MultiClipboardsContent {
+        text: Some("文本".into()),
+        html: Some("<b>x</b>".into()),
+        rtf: Some(r"{\rtf1 x}".into()),
+        svg: Some("<svg/>".into()),
+        excel_xml: Some("<Workbook/>".into()),
+        image_png: Some(vec![1, 2, 3]),
+        image_width: 10,
+        image_height: 20,
+        ..Default::default()
+    };
+    let entries = super::clipboard::clipboard_entries_from_content(&content);
+    let formats: Vec<ClipboardFormat> = entries.iter().map(|e| e.format).collect();
+    assert_eq!(
+        formats,
+        vec![
+            ClipboardFormat::Text,
+            ClipboardFormat::Rtf,
+            ClipboardFormat::Html,
+            ClipboardFormat::ImagePng,
+            ClipboardFormat::ImageSvg,
+            ClipboardFormat::Special,
+        ]
+    );
+    assert_eq!(entries[3].width, 10);
+    assert_eq!(entries[3].height, 20);
+    assert_eq!(
+        entries[5].special_name,
+        restdesk_protocol::CLIPBOARD_FORMAT_EXCEL_XML
+    );
+    assert!(
+        super::clipboard::clipboard_entries_from_content(&MultiClipboardsContent::default())
+            .is_empty()
+    );
+}
+
+#[test]
 fn 会话统计按秒结算帧率与码率() {
     let t0 = Instant::now();
     let mut stats = SessionStats::new(t0);

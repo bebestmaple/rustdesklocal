@@ -207,6 +207,10 @@ pub struct AppConfig {
     /// 关闭多个远程标签前确认（参照 RustDesk 的 `enable-confirm-closing-tabs`，默认开启）
     #[serde(default = "default_true")]
     pub confirm_closing_tabs: bool,
+    /// 会话间同步剪贴板（参照 RustDesk 的 `allow-sync-clipboard-between-sessions`：
+    /// 在一个远程会话中复制的文本或图片也发送到其他已连接会话的剪贴板，默认关闭）
+    #[serde(default)]
+    pub sync_clipboard_between_sessions: bool,
     /// 启用 RDP 会话共享（参照 RustDesk `share_rdp`：Windows 后台服务模式下允许多个登录会话，
     /// 主控端连接后可选择要共享的会话；默认开启）
     #[serde(default = "default_true")]
@@ -329,6 +333,7 @@ impl Default for AppConfig {
             auto_disconnect_timeout_minutes: 10,
             only_allow_conn_window_open: false,
             confirm_closing_tabs: true,
+            sync_clipboard_between_sessions: false,
             share_rdp: true,
             recording_dir: String::new(),
             service_recording_dir: String::new(),
@@ -1345,6 +1350,7 @@ mod tests {
         assert_eq!(cfg.auto_disconnect_timeout_minutes, 10);
         assert!(!cfg.only_allow_conn_window_open);
         assert!(cfg.confirm_closing_tabs);
+        assert!(!cfg.sync_clipboard_between_sessions);
         assert!(cfg.recording_dir.is_empty());
         assert!(cfg.service_recording_dir.is_empty());
     }
