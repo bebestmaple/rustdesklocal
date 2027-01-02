@@ -963,7 +963,8 @@ mod tests {
         let mut input = 连接测试管道(input_handle, &input_name);
         let output = 连接测试管道(output_handle, &output_name);
 
-        // 在辅助线程读取输出，边读边周期性重发命令：PowerShell 启动阶段可能清空早期输入，
+        // 在辅助线程读取输出，边读边周期性重发命令：ConPTY/PowerShell 启动时可能发出
+        // 光标位置查询（ESC[6n）等待终端回复，且初始化阶段可能清空早期输入，
         // 固定只写一次在冷启动较慢的 CI 机器上可能丢失。
         let marker = "RESTDESK_HELPER_EXIT_OK_4821";
         let script = format!("echo {marker}\r\nexit\r\n");
@@ -987,8 +988,26 @@ mod tests {
         let mut collected = Vec::new();
         let mut saw_marker = false;
         let mut last_sent: Option<Instant> = None;
+        let mut answered_dsr = 0usize;
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline && !helper.is_finished() {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(20)) {
+                collected.extend_from_slice(&chunk);
+                let dsr_count = collected
+                    .windows(4)
+                    .filter(|window| *window == b"\x1b[6n")
+                    .count();
+                while answered_dsr < dsr_count {
+                    if input.write_all(&encode_data_message(b"\x1b[1;1R")).is_err() {
+                        break;
+                    }
+                    let _ = input.flush();
+                    answered_dsr += 1;
+                }
+                if String::from_utf8_lossy(&collected).contains(marker) {
+                    saw_marker = true;
+                }
+            }
             let now = Instant::now();
             if !saw_marker
                 && last_sent
@@ -1002,12 +1021,6 @@ mod tests {
                 }
                 let _ = input.flush();
                 last_sent = Some(now);
-            }
-            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(20)) {
-                collected.extend_from_slice(&chunk);
-                if String::from_utf8_lossy(&collected).contains(marker) {
-                    saw_marker = true;
-                }
             }
         }
         let result = helper.join().expect("helper 线程不应 panic");

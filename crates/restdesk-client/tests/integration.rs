@@ -4368,9 +4368,11 @@ fn terminal_test_guard() -> std::sync::MutexGuard<'static, ()> {
 
 /// 周期性向真实 shell 重发 `echo <marker>` 并收集输出，直到收到回显标记或超时。
 ///
-/// Windows PowerShell/PSReadLine 启动时会先发出光标位置查询（ESC[6n），并可能清空
-/// 初始化阶段写入的输入；在 CI 等冷启动较慢或负载较高的机器上，等首块输出后只发送
-/// 一次命令可能被丢弃。这里按固定间隔重发同一条命令，直到 shell 就绪并完成回显。
+/// Windows ConPTY/PowerShell 启动时会发出光标位置查询（ESC[6n），需像终端模拟器一样
+/// 回复光标位置报告（ESC[1;1R），否则在部分 Windows 版本上 shell 会一直等待而无法处理
+/// 后续输入；初始化阶段可能清空早期输入，因此从开始就按固定间隔重发命令，直到 shell
+/// 就绪并完成回显。不能等收到新输出后才发命令：重连场景下既有输出已被重放消费完，
+/// 新 shell 提示符也在重放缓存里，等待新输出会互相等待直到超时。
 fn wait_for_shell_echo(
     session: &ClientSession,
     terminal_id: i32,
@@ -4381,6 +4383,7 @@ fn wait_for_shell_echo(
     let command = format!("echo {marker}\r\n");
     let mut collected = Vec::new();
     let mut last_sent: Option<Instant> = None;
+    let mut answered_dsr = 0usize;
     loop {
         loop {
             match session.events().try_recv() {
@@ -4388,6 +4391,19 @@ fn wait_for_shell_echo(
                     assert_eq!(data.terminal_id, terminal_id);
                     assert!(!data.compressed, "主控端读线程应完成解压");
                     collected.extend_from_slice(&data.data);
+                    let dsr_count = collected
+                        .windows(4)
+                        .filter(|window| *window == b"\x1b[6n")
+                        .count();
+                    while answered_dsr < dsr_count {
+                        if session
+                            .send_terminal_data(terminal_id, b"\x1b[1;1R")
+                            .is_err()
+                        {
+                            return String::from_utf8_lossy(&collected).into_owned();
+                        }
+                        answered_dsr += 1;
+                    }
                     if String::from_utf8_lossy(&collected).contains(marker) {
                         return String::from_utf8_lossy(&collected).into_owned();
                     }

@@ -1174,8 +1174,10 @@ mod tests {
 
     /// 周期性向真实 shell 重发 `echo <marker>` 并收集输出，直到收到回显或超时。
     ///
-    /// PowerShell 启动阶段会先输出光标位置查询并可能清空早期输入，CI 冷启动较慢时
-    /// 单次写入可能被丢弃，因此按固定间隔重试，直到 shell 就绪并完成回显。
+    /// ConPTY/PowerShell 启动时会发出光标位置查询（ESC[6n），需像终端模拟器一样回复
+    /// 光标位置报告（ESC[1;1R），否则部分 Windows 版本上 shell 会一直等待；初始化阶段
+    /// 还可能清空早期输入，因此从开始就按固定间隔重发命令直到完成回显，不能等收到
+    /// 新输出才发送（重连重放场景下旧输出已被消费，会互相等待直到超时）。
     fn wait_for_shell_marker(
         manager: &mut TerminalManager,
         id: i32,
@@ -1186,6 +1188,7 @@ mod tests {
         let cmd = format!("echo {marker}\r\n");
         let mut collected = Vec::new();
         let mut last_sent: Option<Instant> = None;
+        let mut answered_dsr = 0usize;
         loop {
             for resp in manager.poll_outputs() {
                 if let TerminalResponseMsg::Data(data) = resp {
@@ -1195,6 +1198,19 @@ mod tests {
                         data.data
                     };
                     collected.extend_from_slice(&raw);
+                    let dsr_count = collected
+                        .windows(4)
+                        .filter(|window| *window == b"\x1b[6n")
+                        .count();
+                    while answered_dsr < dsr_count {
+                        let resp = manager.handle_action(TerminalActionMsg::Data(TerminalData {
+                            terminal_id: id,
+                            data: b"\x1b[1;1R".to_vec(),
+                            compressed: false,
+                        }));
+                        assert!(resp.is_none(), "回复光标位置查询不应返回错误: {resp:?}");
+                        answered_dsr += 1;
+                    }
                 }
             }
             if String::from_utf8_lossy(&collected).contains(marker) {
